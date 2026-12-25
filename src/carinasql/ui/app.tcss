@@ -1052,3 +1052,188 @@ ModalScreen {
     color: $teal;
     margin-bottom: 0;
 }
+
+.modal-table-designer {
+    height: auto;
+    max-height: 98%;
+    padding: 0 2;
+}
+
+.modal-table-designer .modal-title {
+    margin-bottom: 0;
+}
+
+.modal-table-designer .modal-meta {
+    margin-bottom: 0;
+}
+
+.modal-table-designer .modal-buttons {
+    margin-top: 0;
+    padding-top: 0;
+}
+
+.td-table-row {
+    height: 1;
+    align: left middle;
+    margin-bottom: 0;
+}
+
+.td-inline-label {
+    width: auto;
+    height: 1;
+    color: $text-muted;
+    margin-right: 1;
+}
+
+.td-scope-meta {
+    width: auto;
+    height: 1;
+    color: $text-muted;
+    margin-left: 2;
+}
+
+.td-tabs {
+    height: 13;
+    width: 1fr;
+}
+
+.td-tabs > ContentTabs {
+    background: $surface;
+    border-bottom: solid $border;
+    height: 2;
+}
+
+.td-tabs > ContentTabs Tab {
+    color: $text-muted;
+    padding: 0 2;
+    height: 2;
+}
+
+.td-tabs > ContentTabs Tab.-active {
+    color: $text;
+    background: $surface-elevated;
+    text-style: bold;
+}
+
+.td-tabs > ContentTabs Underline > .underline--bar {
+    color: $teal;
+    background: $border;
+}
+
+.td-tabs TabPane {
+    padding: 0;
+}
+
+#td-cols-table,
+#td-idx-table {
+    height: 6;
+    border: round $border;
+    background: $bg;
+}
+
+#td-fk-table {
+    height: 5;
+    border: round $border;
+    background: $bg;
+}
+
+.td-form-row {
+    height: 1;
+    width: 1fr;
+    align: left middle;
+    margin-top: 0;
+}
+
+.td-action-row {
+    height: 1;
+    width: 1fr;
+    align: left middle;
+    margin-top: 1;
+}
+
+.td-action-row Button,
+.td-action-row Button.-style-default,
+.td-action-row Button.-style-flat {
+    height: 1;
+    min-width: 0;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+.td-compact-input {
+    height: 1;
+    border: none;
+    background: $bg;
+    color: $text;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+.td-compact-input:focus {
+    border: none;
+    background: $accent-soft;
+}
+
+#td-table-name {
+    width: 30;
+}
+
+.td-w-name {
+    width: 22;
+}
+
+.td-w-type {
+    width: 20;
+}
+
+.td-w-default {
+    width: 1fr;
+}
+
+.td-w-cols {
+    width: 1fr;
+}
+
+.td-w-fk {
+    width: 1fr;
+}
+
+.td-form-row Checkbox {
+    margin: 0 1 0 0;
+}
+
+.td-compact-select {
+    width: 1fr;
+    height: 1;
+    margin-right: 1;
+}
+
+.td-compact-select > SelectCurrent {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $surface-elevated;
+}
+
+.td-compact-select:focus > SelectCurrent {
+    border: none;
+    background: $accent-soft;
+}
+
+#td-fk-unsupported {
+    margin-top: 1;
+    color: $warning;
+}
+
+#td-sql-preview {
+    height: 5;
+    max-height: 5;
+}
+
+.modal-table-designer .modal-buttons Button,
+.modal-table-designer .modal-buttons Button.-style-default,
+.modal-table-designer .modal-buttons Button.-style-flat {
+    width: auto;
+    min-width: 0;
+    padding: 0 1;
+}

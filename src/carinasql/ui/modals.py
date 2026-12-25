@@ -23,6 +23,8 @@ from textual.widgets import (
     OptionList,
     Select,
     Static,
+    TabbedContent,
+    TabPane,
     TextArea,
 )
 from textual.widgets.option_list import Option
@@ -32,15 +34,28 @@ from carinasql.db import (
     ColumnInfo,
     DatabaseDriver,
     DatabaseError,
+    ForeignKeyInfo,
     ImportResult,
+    IndexInfo,
     QueryCancelledError,
     SessionInfo,
     create_driver,
 )
 from carinasql.sql_utils import (
+    ColumnDef,
+    ForeignKeyDef,
+    IndexDef,
+    build_add_column_statement,
+    build_add_foreign_key_statement,
     build_batch_insert_statement,
     build_cancel_session_statement,
+    build_create_index_statement,
+    build_create_table_statements,
+    build_drop_column_statement,
+    build_drop_foreign_key_statement,
+    build_drop_index_statement,
     build_insert_statement,
+    build_rename_column_statement,
     build_row_update_statement,
     format_cell,
     qualify_table,
@@ -1960,3 +1975,741 @@ class CsvImportModal(BaseModal[ImportResult | None]):
             self.run_worker(self._load_csv_file(), exclusive=True)
         elif event.button.id == "btn-csv-ok":
             self.run_worker(self._run_import(), exclusive=True)
+
+
+@dataclass(slots=True)
+class TableDesignResult:
+    table_name: str
+    statements: list[str]
+    preview_sql: str
+    dropped_columns: set[str]
+    renamed_columns: dict[str, str]
+
+
+_FK_ACTION_OPTIONS_DEL: list[tuple[str, str]] = [
+    ("DEL: default", ""),
+    ("CASCADE", "CASCADE"),
+    ("RESTRICT", "RESTRICT"),
+    ("SET NULL", "SET NULL"),
+    ("NO ACTION", "NO ACTION"),
+    ("SET DEFAULT", "SET DEFAULT"),
+]
+_FK_ACTION_OPTIONS_UPD: list[tuple[str, str]] = [
+    ("UPD: default", ""),
+    ("CASCADE", "CASCADE"),
+    ("RESTRICT", "RESTRICT"),
+    ("SET NULL", "SET NULL"),
+    ("NO ACTION", "NO ACTION"),
+    ("SET DEFAULT", "SET DEFAULT"),
+]
+
+
+class TableDesignerModal(BaseModal[TableDesignResult | None]):
+    """Dialog to design CREATE TABLE or ALTER TABLE DDL with live SQL preview."""
+
+    dialog_classes = "modal-dialog modal-xl modal-table-designer"
+
+    def __init__(
+        self,
+        *,
+        mode: Literal["create", "alter"],
+        dialect: str,
+        schema: str,
+        table: str = "",
+        columns: list[ColumnInfo] | None = None,
+        indexes: list[IndexInfo] | None = None,
+        foreign_keys: list[ForeignKeyInfo] | None = None,
+    ) -> None:
+        title = "Create Table" if mode == "create" else f"Alter Table: {table}"
+        super().__init__(title)
+        self._mode = mode
+        self._dialect = dialect
+        self._schema = schema
+        self._table = table
+        self._orig_cols = list(columns or [])
+        self._orig_idxs = list(indexes or [])
+        self._orig_fks = list(foreign_keys or [])
+
+        self._create_cols: list[ColumnDef] = []
+        self._create_idxs: list[IndexDef] = []
+        self._create_fks: list[ForeignKeyDef] = []
+        self._alter_ops: list[tuple[str, Any]] = []
+
+        self._col_row_meta: list[tuple[str, str, int | None]] = []
+        self._idx_row_meta: list[tuple[str, str, int | None]] = []
+        self._fk_row_meta: list[tuple[str, str, int | None]] = []
+        self._pending_result: TableDesignResult | None = None
+
+    def compose_body(self) -> ComposeResult:
+        if self._mode == "create":
+            with Horizontal(classes="td-table-row"):
+                yield Static("Table:", classes="td-inline-label")
+                yield Input(
+                    value=self._table,
+                    placeholder="new_table_name",
+                    id="td-table-name",
+                    classes="td-compact-input",
+                )
+                yield Static(
+                    Text(f"{self._schema} ({self._dialect})"),
+                    classes="td-scope-meta",
+                )
+        else:
+            target = qualify_table(self._schema, self._table, self._dialect)
+            yield Static(Text(f"Target: {target} ({self._dialect})"), classes="modal-meta")
+
+        with TabbedContent(id="td-tabs", classes="td-tabs"):
+            with TabPane("Columns", id="td-tab-columns"):
+                yield DataTable(id="td-cols-table", cursor_type="row", zebra_stripes=True)
+                with Horizontal(classes="td-form-row"):
+                    yield Input(
+                        placeholder="column_name",
+                        id="td-col-name",
+                        classes="td-compact-input td-w-name",
+                    )
+                    yield Input(
+                        placeholder="INTEGER / TEXT",
+                        id="td-col-type",
+                        classes="td-compact-input td-w-type",
+                    )
+                    yield Input(
+                        placeholder="default expr",
+                        id="td-col-default",
+                        classes="td-compact-input td-w-default",
+                    )
+                    yield Checkbox("Null", value=True, id="td-col-nullable")
+                    if self._mode == "create":
+                        yield Checkbox("PK", value=False, id="td-col-pk")
+                with Horizontal(classes="td-action-row"):
+                    yield Button("+ Add Col", id="btn-td-add-col")
+                    if self._mode == "alter":
+                        yield Button("Rename Col", id="btn-td-rename-col")
+                    yield Button(
+                        "Drop Col" if self._mode == "alter" else "Remove Col",
+                        id="btn-td-del-col",
+                        classes="btn-danger",
+                    )
+            with TabPane("Indexes", id="td-tab-indexes"):
+                yield DataTable(id="td-idx-table", cursor_type="row", zebra_stripes=True)
+                with Horizontal(classes="td-form-row"):
+                    yield Input(
+                        placeholder="idx_name",
+                        id="td-idx-name",
+                        classes="td-compact-input td-w-name",
+                    )
+                    yield Input(
+                        placeholder="col1, col2",
+                        id="td-idx-cols",
+                        classes="td-compact-input td-w-cols",
+                    )
+                    yield Checkbox("Unique", value=False, id="td-idx-unique")
+                with Horizontal(classes="td-action-row"):
+                    yield Button("+ Add Index", id="btn-td-add-idx")
+                    yield Button(
+                        "Drop Index" if self._mode == "alter" else "Remove Index",
+                        id="btn-td-del-idx",
+                        classes="btn-danger",
+                    )
+            with TabPane("Foreign Keys", id="td-tab-fks"):
+                yield DataTable(id="td-fk-table", cursor_type="row", zebra_stripes=True)
+                if self._mode == "alter" and self._dialect == "sqlite":
+                    yield Static(
+                        "SQLite does not support ALTER TABLE ADD/DROP FOREIGN KEY.",
+                        id="td-fk-unsupported",
+                        classes="modal-status error",
+                    )
+                else:
+                    with Horizontal(classes="td-form-row"):
+                        yield Input(
+                            placeholder="column",
+                            id="td-fk-col",
+                            classes="td-compact-input td-w-fk",
+                        )
+                        yield Input(
+                            placeholder="ref_table",
+                            id="td-fk-ref-table",
+                            classes="td-compact-input td-w-fk",
+                        )
+                        yield Input(
+                            placeholder="ref_col",
+                            id="td-fk-ref-col",
+                            classes="td-compact-input td-w-fk",
+                        )
+                    with Horizontal(classes="td-form-row"):
+                        yield Input(
+                            placeholder="fk_name (opt)",
+                            id="td-fk-name",
+                            classes="td-compact-input td-w-fk",
+                        )
+                        yield Select[str](
+                            _FK_ACTION_OPTIONS_DEL,
+                            value="",
+                            allow_blank=False,
+                            id="td-fk-on-delete",
+                            classes="td-compact-select",
+                        )
+                        yield Select[str](
+                            _FK_ACTION_OPTIONS_UPD,
+                            value="",
+                            allow_blank=False,
+                            id="td-fk-on-update",
+                            classes="td-compact-select",
+                        )
+                    with Horizontal(classes="td-action-row"):
+                        yield Button("+ Add FK", id="btn-td-add-fk")
+                        yield Button(
+                            "Drop FK" if self._mode == "alter" else "Remove FK",
+                            id="btn-td-del-fk",
+                            classes="btn-danger",
+                        )
+
+        yield Label("SQL Preview", classes="modal-label")
+        yield Static("", id="td-sql-preview", classes="modal-preview")
+        yield Static("", id="td-status", classes="modal-status")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id="btn-td-cancel")
+        if self._mode == "alter":
+            yield Button("Reset", id="btn-td-reset")
+        yield Button(
+            "Preview & Execute",
+            id="btn-td-ok",
+            classes="btn-primary",
+            disabled=True,
+        )
+
+    def on_mount(self) -> None:
+        self._init_tables()
+        self._refresh_all()
+        if self._mode == "create":
+            self.query_one("#td-table-name", Input).focus()
+        else:
+            self.query_one("#td-col-name", Input).focus()
+
+    def _init_tables(self) -> None:
+        cols_tbl = self.query_one("#td-cols-table", DataTable)
+        if self._mode == "alter":
+            cols_tbl.add_columns("Status", "Name", "Type", "Null", "Default", "PK")
+        else:
+            cols_tbl.add_columns("Name", "Type", "Null", "Default", "PK")
+
+        idx_tbl = self.query_one("#td-idx-table", DataTable)
+        if self._mode == "alter":
+            idx_tbl.add_columns("Status", "Index", "Unique", "Columns")
+        else:
+            idx_tbl.add_columns("Index", "Unique", "Columns")
+
+        fk_tbl = self.query_one("#td-fk-table", DataTable)
+        if self._mode == "alter":
+            fk_tbl.add_columns("Status", "Name", "Column", "References", "On Update", "On Delete")
+        else:
+            fk_tbl.add_columns("Name", "Column", "References", "On Update", "On Delete")
+
+    def _set_status(self, message: str, kind: str = "") -> None:
+        status = self.query_one("#td-status", Static)
+        status.update(Text(message))
+        status.remove_class("error")
+        status.remove_class("ok")
+        if kind:
+            status.add_class(kind)
+
+    def _project_alter_state(
+        self,
+    ) -> tuple[
+        list[tuple[str, ColumnDef, int | None]],
+        list[tuple[str, IndexDef, int | None]],
+        list[tuple[str, ForeignKeyDef, int | None]],
+        list[str],
+        set[str],
+        dict[str, str],
+    ]:
+        col_rows: list[tuple[str, ColumnDef, int | None]] = [
+            (
+                "",
+                ColumnDef(
+                    name=c.name,
+                    data_type=c.data_type,
+                    nullable=c.nullable,
+                    default="" if c.default is None else c.default,
+                    is_primary_key=c.is_primary_key,
+                ),
+                None,
+            )
+            for c in self._orig_cols
+        ]
+        idx_rows: list[tuple[str, IndexDef, int | None]] = [
+            ("", IndexDef(name=ix.name, columns=list(ix.columns), unique=ix.unique), None)
+            for ix in self._orig_idxs
+        ]
+        fk_rows: list[tuple[str, ForeignKeyDef, int | None]] = [
+            (
+                "",
+                ForeignKeyDef(
+                    column=fk.column,
+                    ref_table=fk.ref_table,
+                    ref_column=fk.ref_column,
+                    on_update=fk.on_update,
+                    on_delete=fk.on_delete,
+                    name=fk.constraint_name,
+                    ref_schema=fk.ref_schema,
+                ),
+                None,
+            )
+            for fk in self._orig_fks
+        ]
+        statements: list[str] = []
+        dropped_cols: set[str] = set()
+        renamed_cols: dict[str, str] = {}
+
+        for op_idx, (kind, payload) in enumerate(self._alter_ops):
+            if kind == "add_col":
+                col_rows.append(("ADD", payload, op_idx))
+                sql, _ = build_add_column_statement(
+                    self._dialect, self._schema, self._table, payload
+                )
+                statements.append(sql)
+            elif kind == "drop_col":
+                target = str(payload)
+                for i, (st, cdef, oidx) in enumerate(col_rows):
+                    if st != "DROP" and cdef.name == target:
+                        col_rows[i] = ("DROP", cdef, oidx)
+                        break
+                dropped_cols.add(target)
+                sql, _ = build_drop_column_statement(
+                    self._dialect, self._schema, self._table, target
+                )
+                statements.append(sql)
+            elif kind == "rename_col":
+                old_name, new_name = payload
+                for i, (st, cdef, oidx) in enumerate(col_rows):
+                    if st != "DROP" and cdef.name == old_name:
+                        col_rows[i] = (
+                            "ADD" if st == "ADD" else "REN",
+                            ColumnDef(
+                                name=new_name,
+                                data_type=cdef.data_type,
+                                nullable=cdef.nullable,
+                                default=cdef.default,
+                                is_primary_key=cdef.is_primary_key,
+                            ),
+                            oidx,
+                        )
+                        break
+                # Track chained renames from original column name
+                remapped = False
+                for orig_name, cur_name in list(renamed_cols.items()):
+                    if cur_name == old_name:
+                        renamed_cols[orig_name] = new_name
+                        remapped = True
+                if not remapped:
+                    renamed_cols[old_name] = new_name
+                sql, _ = build_rename_column_statement(
+                    self._dialect, self._schema, self._table, old_name, new_name
+                )
+                statements.append(sql)
+            elif kind == "add_idx":
+                idx_rows.append(("ADD", payload, op_idx))
+                sql, _ = build_create_index_statement(
+                    self._dialect, self._schema, self._table, payload
+                )
+                statements.append(sql)
+            elif kind == "drop_idx":
+                idx_name = str(payload)
+                for i, (st, idef, oidx) in enumerate(idx_rows):
+                    if st != "DROP" and idef.name == idx_name:
+                        idx_rows[i] = ("DROP", idef, oidx)
+                        break
+                sql, _ = build_drop_index_statement(
+                    self._dialect, self._schema, self._table, idx_name
+                )
+                statements.append(sql)
+            elif kind == "add_fk":
+                fk_rows.append(("ADD", payload, op_idx))
+                sql, _ = build_add_foreign_key_statement(
+                    self._dialect, self._schema, self._table, payload
+                )
+                statements.append(sql)
+            elif kind == "drop_fk":
+                cname = str(payload)
+                for i, (st, fdef, oidx) in enumerate(fk_rows):
+                    if st != "DROP" and fdef.name == cname:
+                        fk_rows[i] = ("DROP", fdef, oidx)
+                        break
+                sql, _ = build_drop_foreign_key_statement(
+                    self._dialect, self._schema, self._table, cname
+                )
+                statements.append(sql)
+
+        return col_rows, idx_rows, fk_rows, statements, dropped_cols, renamed_cols
+
+    def _refresh_all(self) -> None:
+        cols_tbl = self.query_one("#td-cols-table", DataTable)
+        idx_tbl = self.query_one("#td-idx-table", DataTable)
+        fk_tbl = self.query_one("#td-fk-table", DataTable)
+        cols_tbl.clear(columns=False)
+        idx_tbl.clear(columns=False)
+        fk_tbl.clear(columns=False)
+        self._col_row_meta = []
+        self._idx_row_meta = []
+        self._fk_row_meta = []
+
+        preview_box = self.query_one("#td-sql-preview", Static)
+        ok_btn = self.query_one("#btn-td-ok", Button)
+
+        if self._mode == "create":
+            for i, col in enumerate(self._create_cols):
+                cols_tbl.add_row(
+                    Text(col.name),
+                    Text(col.data_type),
+                    Text("YES" if col.nullable else "NO"),
+                    Text(col.default),
+                    Text("PK" if col.is_primary_key else ""),
+                )
+                self._col_row_meta.append(("", col.name, i))
+            for i, idx in enumerate(self._create_idxs):
+                idx_tbl.add_row(
+                    Text(idx.name),
+                    Text("YES" if idx.unique else "NO"),
+                    Text(", ".join(idx.columns)),
+                )
+                self._idx_row_meta.append(("", idx.name, i))
+            for i, fk in enumerate(self._create_fks):
+                fk_tbl.add_row(
+                    Text(fk.name),
+                    Text(fk.column),
+                    Text(f"{fk.ref_table}({fk.ref_column})"),
+                    Text(fk.on_update),
+                    Text(fk.on_delete),
+                )
+                self._fk_row_meta.append(("", fk.name, i))
+
+            table_name = self.query_one("#td-table-name", Input).value.strip()
+            if not table_name or not self._create_cols:
+                self._pending_result = None
+                preview_box.update(
+                    Text("-- Enter a table name and add at least one column.")
+                )
+                ok_btn.disabled = True
+                return
+            try:
+                stmts, preview = build_create_table_statements(
+                    self._dialect,
+                    self._schema,
+                    table_name,
+                    self._create_cols,
+                    indexes=self._create_idxs,
+                    foreign_keys=self._create_fks,
+                )
+            except ValueError as exc:
+                self._pending_result = None
+                preview_box.update(Text(f"-- {exc}"))
+                ok_btn.disabled = True
+                return
+            self._pending_result = TableDesignResult(
+                table_name=table_name,
+                statements=stmts,
+                preview_sql=preview,
+                dropped_columns=set(),
+                renamed_columns={},
+            )
+            preview_box.update(Text(preview))
+            ok_btn.disabled = False
+            return
+
+        col_rows, idx_rows, fk_rows, stmts, dropped_cols, renamed_cols = (
+            self._project_alter_state()
+        )
+        for st, cdef, oidx in col_rows:
+            cols_tbl.add_row(
+                Text(st),
+                Text(cdef.name),
+                Text(cdef.data_type),
+                Text("YES" if cdef.nullable else "NO"),
+                Text(cdef.default),
+                Text("PK" if cdef.is_primary_key else ""),
+            )
+            self._col_row_meta.append((st, cdef.name, oidx))
+        for st, idef, oidx in idx_rows:
+            idx_tbl.add_row(
+                Text(st),
+                Text(idef.name),
+                Text("YES" if idef.unique else "NO"),
+                Text(", ".join(idef.columns)),
+            )
+            self._idx_row_meta.append((st, idef.name, oidx))
+        for st, fdef, oidx in fk_rows:
+            fk_tbl.add_row(
+                Text(st),
+                Text(fdef.name),
+                Text(fdef.column),
+                Text(f"{fdef.ref_table}({fdef.ref_column})"),
+                Text(fdef.on_update),
+                Text(fdef.on_delete),
+            )
+            self._fk_row_meta.append((st, fdef.name, oidx))
+
+        if not stmts:
+            self._pending_result = None
+            preview_box.update(Text("-- No pending changes."))
+            ok_btn.disabled = True
+            return
+        preview = "\n\n".join(f"{s};" for s in stmts)
+        self._pending_result = TableDesignResult(
+            table_name=self._table,
+            statements=stmts,
+            preview_sql=preview,
+            dropped_columns=dropped_cols,
+            renamed_columns=renamed_cols,
+        )
+        preview_box.update(Text(preview))
+        ok_btn.disabled = False
+
+    def _active_column_names(self) -> set[str]:
+        if self._mode == "create":
+            return {c.name.lower() for c in self._create_cols}
+        col_rows, _, _, _, _, _ = self._project_alter_state()
+        return {cdef.name.lower() for st, cdef, _ in col_rows if st != "DROP"}
+
+    def _active_index_names(self) -> set[str]:
+        if self._mode == "create":
+            return {ix.name.lower() for ix in self._create_idxs}
+        _, idx_rows, _, _, _, _ = self._project_alter_state()
+        return {idef.name.lower() for st, idef, _ in idx_rows if st != "DROP"}
+
+    def _add_column(self) -> None:
+        name = self.query_one("#td-col-name", Input).value.strip()
+        dtype = self.query_one("#td-col-type", Input).value.strip()
+        default = self.query_one("#td-col-default", Input).value.strip()
+        nullable = self.query_one("#td-col-nullable", Checkbox).value
+        is_pk = (
+            self.query_one("#td-col-pk", Checkbox).value if self._mode == "create" else False
+        )
+        if not name or not dtype:
+            self._set_status("Column name and data type are required.", "error")
+            return
+        if name.lower() in self._active_column_names():
+            self._set_status(f"Column {name!r} already exists.", "error")
+            return
+        cdef = ColumnDef(
+            name=name,
+            data_type=dtype,
+            nullable=nullable,
+            default=default,
+            is_primary_key=is_pk,
+        )
+        if self._mode == "create":
+            self._create_cols.append(cdef)
+        else:
+            self._alter_ops.append(("add_col", cdef))
+        self.query_one("#td-col-name", Input).value = ""
+        self.query_one("#td-col-type", Input).value = ""
+        self.query_one("#td-col-default", Input).value = ""
+        if self._mode == "create":
+            self.query_one("#td-col-pk", Checkbox).value = False
+        self._set_status(f"Added column {name}.", "ok")
+        self._refresh_all()
+
+    def _rename_column(self) -> None:
+        if self._mode != "alter":
+            return
+        row_idx = self.query_one("#td-cols-table", DataTable).cursor_row
+        if row_idx is None or not (0 <= row_idx < len(self._col_row_meta)):
+            self._set_status("Select a column row to rename.", "error")
+            return
+        status, old_name, _ = self._col_row_meta[row_idx]
+        if status == "DROP":
+            self._set_status(f"Cannot rename dropped column {old_name!r}.", "error")
+            return
+        new_name = self.query_one("#td-col-name", Input).value.strip()
+        if not new_name or new_name == old_name:
+            self._set_status(
+                "Enter new column name in the first field before clicking Rename Col.",
+                "error",
+            )
+            return
+        if new_name.lower() in self._active_column_names():
+            self._set_status(f"Column {new_name!r} already exists.", "error")
+            return
+        self._alter_ops.append(("rename_col", (old_name, new_name)))
+        self.query_one("#td-col-name", Input).value = ""
+        self._set_status(f"Queued rename {old_name} -> {new_name}.", "ok")
+        self._refresh_all()
+
+    def _delete_column(self) -> None:
+        row_idx = self.query_one("#td-cols-table", DataTable).cursor_row
+        if row_idx is None or not (0 <= row_idx < len(self._col_row_meta)):
+            self._set_status("Select a column row to remove/drop.", "error")
+            return
+        status, name, op_idx = self._col_row_meta[row_idx]
+        if self._mode == "create":
+            if op_idx is not None:
+                self._create_cols.pop(op_idx)
+            self._set_status(f"Removed column {name}.", "ok")
+        elif status == "DROP":
+            self._set_status(f"Column {name!r} is already marked DROP.", "error")
+            return
+        elif status == "ADD" and op_idx is not None:
+            # Drop newly added column only if no later op references it
+            later_refs = any(
+                (k == "rename_col" and p[0] == name)
+                or (k == "drop_col" and p == name)
+                for k, p in self._alter_ops[op_idx + 1 :]
+            )
+            if later_refs:
+                self._set_status(
+                    f"Column {name!r} has later queued ops; use Reset to clear.",
+                    "error",
+                )
+                return
+            self._alter_ops.pop(op_idx)
+            self._set_status(f"Removed pending column {name}.", "ok")
+        else:
+            self._alter_ops.append(("drop_col", name))
+            self._set_status(f"Queued DROP COLUMN {name}.", "ok")
+        self._refresh_all()
+
+    def _add_index(self) -> None:
+        idx_name = self.query_one("#td-idx-name", Input).value.strip()
+        raw_cols = self.query_one("#td-idx-cols", Input).value
+        unique = self.query_one("#td-idx-unique", Checkbox).value
+        cols = [c.strip() for c in raw_cols.split(",") if c.strip()]
+        if not idx_name or not cols:
+            self._set_status("Index name and column(s) are required.", "error")
+            return
+        if idx_name.lower() in self._active_index_names():
+            self._set_status(f"Index {idx_name!r} already exists.", "error")
+            return
+        idef = IndexDef(name=idx_name, columns=cols, unique=unique)
+        if self._mode == "create":
+            self._create_idxs.append(idef)
+        else:
+            self._alter_ops.append(("add_idx", idef))
+        self.query_one("#td-idx-name", Input).value = ""
+        self.query_one("#td-idx-cols", Input).value = ""
+        self.query_one("#td-idx-unique", Checkbox).value = False
+        self._set_status(f"Added index {idx_name}.", "ok")
+        self._refresh_all()
+
+    def _delete_index(self) -> None:
+        row_idx = self.query_one("#td-idx-table", DataTable).cursor_row
+        if row_idx is None or not (0 <= row_idx < len(self._idx_row_meta)):
+            self._set_status("Select an index row to remove/drop.", "error")
+            return
+        status, idx_name, op_idx = self._idx_row_meta[row_idx]
+        if self._mode == "create":
+            if op_idx is not None:
+                self._create_idxs.pop(op_idx)
+            self._set_status(f"Removed index {idx_name}.", "ok")
+        elif status == "DROP":
+            self._set_status(f"Index {idx_name!r} is already marked DROP.", "error")
+            return
+        elif status == "ADD" and op_idx is not None:
+            self._alter_ops.pop(op_idx)
+            self._set_status(f"Removed pending index {idx_name}.", "ok")
+        else:
+            if (self._dialect == "mysql" and idx_name.upper() == "PRIMARY") or (
+                self._dialect == "sqlite" and idx_name.startswith("sqlite_autoindex_")
+            ):
+                self._set_status(
+                    f"Cannot drop internal/primary index {idx_name!r}.", "error"
+                )
+                return
+            self._alter_ops.append(("drop_idx", idx_name))
+            self._set_status(f"Queued DROP INDEX {idx_name}.", "ok")
+        self._refresh_all()
+
+    def _add_fk(self) -> None:
+        if self._mode == "alter" and self._dialect == "sqlite":
+            self._set_status("SQLite does not support ALTER TABLE ADD FOREIGN KEY.", "error")
+            return
+        col = self.query_one("#td-fk-col", Input).value.strip()
+        ref_table = self.query_one("#td-fk-ref-table", Input).value.strip()
+        ref_col = self.query_one("#td-fk-ref-col", Input).value.strip()
+        fk_name = self.query_one("#td-fk-name", Input).value.strip()
+        on_delete = str(self.query_one("#td-fk-on-delete", Select).value)
+        on_update = str(self.query_one("#td-fk-on-update", Select).value)
+        if not col or not ref_table or not ref_col:
+            self._set_status(
+                "FK column, referenced table, and referenced column are required.", "error"
+            )
+            return
+        fdef = ForeignKeyDef(
+            column=col,
+            ref_table=ref_table,
+            ref_column=ref_col,
+            on_update=on_update,
+            on_delete=on_delete,
+            name=fk_name,
+        )
+        if self._mode == "create":
+            self._create_fks.append(fdef)
+        else:
+            self._alter_ops.append(("add_fk", fdef))
+        self.query_one("#td-fk-col", Input).value = ""
+        self.query_one("#td-fk-ref-table", Input).value = ""
+        self.query_one("#td-fk-ref-col", Input).value = ""
+        self.query_one("#td-fk-name", Input).value = ""
+        self._set_status(f"Added FK on {col}.", "ok")
+        self._refresh_all()
+
+    def _delete_fk(self) -> None:
+        if self._mode == "alter" and self._dialect == "sqlite":
+            self._set_status("SQLite does not support ALTER TABLE DROP FOREIGN KEY.", "error")
+            return
+        row_idx = self.query_one("#td-fk-table", DataTable).cursor_row
+        if row_idx is None or not (0 <= row_idx < len(self._fk_row_meta)):
+            self._set_status("Select a foreign key row to remove/drop.", "error")
+            return
+        status, cname, op_idx = self._fk_row_meta[row_idx]
+        if self._mode == "create":
+            if op_idx is not None:
+                self._create_fks.pop(op_idx)
+            self._set_status("Removed foreign key.", "ok")
+        elif status == "DROP":
+            self._set_status(f"Foreign key {cname!r} is already marked DROP.", "error")
+            return
+        elif status == "ADD" and op_idx is not None:
+            self._alter_ops.pop(op_idx)
+            self._set_status("Removed pending foreign key.", "ok")
+        else:
+            if not cname:
+                self._set_status(
+                    "Constraint name is unavailable; cannot generate DROP FOREIGN KEY.",
+                    "error",
+                )
+                return
+            self._alter_ops.append(("drop_fk", cname))
+            self._set_status(f"Queued drop FK {cname}.", "ok")
+        self._refresh_all()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "td-table-name":
+            self._refresh_all()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id
+        if btn_id == "btn-td-cancel":
+            self.dismiss(None)
+        elif btn_id == "btn-td-reset":
+            self._alter_ops.clear()
+            self._set_status("Cleared pending changes.")
+            self._refresh_all()
+        elif btn_id == "btn-td-add-col":
+            self._add_column()
+        elif btn_id == "btn-td-rename-col":
+            self._rename_column()
+        elif btn_id == "btn-td-del-col":
+            self._delete_column()
+        elif btn_id == "btn-td-add-idx":
+            self._add_index()
+        elif btn_id == "btn-td-del-idx":
+            self._delete_index()
+        elif btn_id == "btn-td-add-fk":
+            self._add_fk()
+        elif btn_id == "btn-td-del-fk":
+            self._delete_fk()
+        elif btn_id == "btn-td-ok":
+            if self._pending_result is None:
+                self._set_status("No valid DDL changes to execute.", "error")
+                return
+            self.dismiss(self._pending_result)

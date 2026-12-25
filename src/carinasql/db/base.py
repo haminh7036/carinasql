@@ -73,6 +73,7 @@ class ForeignKeyInfo:
     on_update: str
     on_delete: str
     ref_schema: str = ""
+    constraint_name: str = ""
 
 
 ExtendedObjectType = Literal[

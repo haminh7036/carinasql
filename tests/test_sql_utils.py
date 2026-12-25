@@ -8,15 +8,26 @@ import re
 import pytest
 
 from carinasql.sql_utils import (
+    ColumnDef,
+    ForeignKeyDef,
+    IndexDef,
+    build_add_column_statement,
+    build_add_foreign_key_statement,
     build_batch_insert_statement,
     build_cancel_session_statement,
     build_create_database_statement,
+    build_create_index_statement,
+    build_create_table_statements,
     build_delete_statement,
+    build_drop_column_statement,
     build_drop_database_statement,
+    build_drop_foreign_key_statement,
+    build_drop_index_statement,
     build_drop_object_statement,
     build_explain_statement,
     build_insert_statement,
     build_insert_template,
+    build_rename_column_statement,
     build_rename_table_statement,
     build_row_update_statement,
     build_select_template,
@@ -440,3 +451,118 @@ def test_iter_sql_statements_parity_and_dialects(chunk_size: int) -> None:
         )
     )
     assert got_bom == ["SELECT 1", "SELECT 2"]
+
+
+def test_table_designer_ddl_builders_across_dialects() -> None:
+    cols = [
+        ColumnDef("id", "INTEGER", nullable=False, is_primary_key=True),
+        ColumnDef("tenant_id", "INTEGER", nullable=False, is_primary_key=True),
+        ColumnDef("email", "TEXT", nullable=False, default="''"),
+    ]
+    idxs = [IndexDef("idx_users_email", ["email"], unique=True)]
+    fks = [
+        ForeignKeyDef(
+            column="tenant_id",
+            ref_table="tenants",
+            ref_column="id",
+            on_update="CASCADE",
+            on_delete="RESTRICT",
+            name="fk_users_tenant",
+            ref_schema="core",
+        )
+    ]
+
+    # SQLite: index schema on index name, not ON table; no duplicate PRIMARY KEY clause
+    sq_stmts, sq_preview = build_create_table_statements(
+        "sqlite", "main", "users", cols, indexes=idxs, foreign_keys=fks
+    )
+    assert len(sq_stmts) == 2
+    assert 'CREATE TABLE "main"."users"' in sq_stmts[0]
+    assert 'PRIMARY KEY ("id", "tenant_id")' in sq_stmts[0]
+    assert (
+        'CONSTRAINT "fk_users_tenant" FOREIGN KEY ("tenant_id") '
+        'REFERENCES "core"."tenants" ("id") ON UPDATE CASCADE ON DELETE RESTRICT'
+    ) in sq_stmts[0]
+    assert sq_stmts[1] == 'CREATE UNIQUE INDEX "main"."idx_users_email" ON "users" ("email")'
+    assert sq_preview.endswith(";")
+
+    inline_pk, _ = build_create_table_statements(
+        "sqlite",
+        "main",
+        "notes",
+        [ColumnDef("id", "INTEGER PRIMARY KEY AUTOINCREMENT", nullable=False, is_primary_key=True)],
+    )
+    assert inline_pk[0].count("PRIMARY KEY") == 1
+
+    # PostgreSQL
+    pg_stmts, _ = build_create_table_statements(
+        "postgresql", "public", "users", cols, indexes=idxs, foreign_keys=fks
+    )
+    assert pg_stmts[1] == 'CREATE UNIQUE INDEX "idx_users_email" ON "public"."users" ("email")'
+    assert build_drop_index_statement("postgresql", "public", "users", "idx_users_email") == (
+        'DROP INDEX "public"."idx_users_email"',
+        'DROP INDEX "public"."idx_users_email";',
+    )
+    assert build_add_foreign_key_statement("postgresql", "public", "users", fks[0])[0].startswith(
+        'ALTER TABLE "public"."users" ADD CONSTRAINT "fk_users_tenant" FOREIGN KEY'
+    )
+    assert build_drop_foreign_key_statement("postgresql", "public", "users", "fk_users_tenant") == (
+        'ALTER TABLE "public"."users" DROP CONSTRAINT "fk_users_tenant"',
+        'ALTER TABLE "public"."users" DROP CONSTRAINT "fk_users_tenant";',
+    )
+
+    # MySQL
+    my_stmts, _ = build_create_table_statements(
+        "mysql", "shop", "users", cols, indexes=idxs, foreign_keys=fks
+    )
+    assert "CREATE TABLE `shop`.`users`" in my_stmts[0]
+    assert my_stmts[1] == "CREATE UNIQUE INDEX `idx_users_email` ON `shop`.`users` (`email`)"
+    assert build_drop_index_statement("mysql", "shop", "users", "idx_users_email") == (
+        "DROP INDEX `idx_users_email` ON `shop`.`users`",
+        "DROP INDEX `idx_users_email` ON `shop`.`users`;",
+    )
+    assert build_drop_foreign_key_statement("mysql", "shop", "users", "fk_users_tenant") == (
+        "ALTER TABLE `shop`.`users` DROP FOREIGN KEY `fk_users_tenant`",
+        "ALTER TABLE `shop`.`users` DROP FOREIGN KEY `fk_users_tenant`;",
+    )
+
+    # Common ALTER column operations
+    assert build_add_column_statement(
+        "sqlite", "main", "users", ColumnDef("age", "INTEGER", nullable=False, default="0")
+    )[0] == 'ALTER TABLE "main"."users" ADD COLUMN "age" INTEGER NOT NULL DEFAULT 0'
+    assert build_drop_column_statement("postgresql", "public", "users", "age")[0] == (
+        'ALTER TABLE "public"."users" DROP COLUMN "age"'
+    )
+    assert build_rename_column_statement("mysql", "shop", "users", "age", "years")[0] == (
+        "ALTER TABLE `shop`.`users` RENAME COLUMN `age` TO `years`"
+    )
+
+    # SQLite DROP INDEX + unsupported FK ALTER errors
+    assert build_drop_index_statement("sqlite", "main", "users", "idx_users_email")[0] == (
+        'DROP INDEX "main"."idx_users_email"'
+    )
+    with pytest.raises(ValueError, match="does not support"):
+        build_add_foreign_key_statement("sqlite", "main", "users", fks[0])
+    with pytest.raises(ValueError, match="does not support"):
+        build_drop_foreign_key_statement("sqlite", "main", "users", "fk_users_tenant")
+
+    # Validation errors
+    with pytest.raises(ValueError, match="Table name"):
+        build_create_table_statements("sqlite", "main", "  ", cols)
+    with pytest.raises(ValueError, match="Duplicate column"):
+        build_create_table_statements(
+            "sqlite", "main", "dup", [ColumnDef("a", "TEXT"), ColumnDef("A", "INT")]
+        )
+    with pytest.raises(ValueError, match="different"):
+        build_rename_column_statement("sqlite", "main", "users", "a", "a")
+    with pytest.raises(ValueError, match="Unsupported ON DELETE"):
+        build_create_table_statements(
+            "sqlite",
+            "main",
+            "bad_fk",
+            cols,
+            foreign_keys=[ForeignKeyDef("tenant_id", "tenants", "id", on_delete="BOGUS")],
+        )
+    assert build_create_index_statement("sqlite", "main", "users", idxs[0])[0].startswith(
+        "CREATE UNIQUE INDEX"
+    )

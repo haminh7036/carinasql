@@ -24,6 +24,8 @@ from carinasql.ui.modals import (
     CsvImportModal,
     ObjectActionsModal,
     SqlNameModal,
+    TableDesignerModal,
+    TableDesignResult,
 )
 from carinasql.ui.sidebar import NodeKey, SidebarTarget
 
@@ -39,6 +41,8 @@ _MUTATING_ACTIONS = frozenset(
         "drop_database",
         "import_csv",
         "run_sql_script",
+        "create_table",
+        "alter_table",
     }
 )
 
@@ -95,6 +99,7 @@ def _build_sidebar_actions(
                     ActionOption("gen_select", "Generate SELECT"),
                     ActionOption("gen_insert", "Generate INSERT"),
                     ActionOption("import_csv", "Import CSV..."),
+                    ActionOption("alter_table", "Alter Table..."),
                     ActionOption("rename_table", "Rename Table..."),
                     ActionOption("truncate_table", "Truncate Table..."),
                     ActionOption("drop_object", "Drop Table..."),
@@ -138,6 +143,7 @@ def _build_sidebar_actions(
                 [
                     ActionOption("new_query", "New SQL Tab"),
                     ActionOption("run_sql_script", "Run SQL Script..."),
+                    ActionOption("create_table", "Create Table..."),
                     ActionOption("copy_name", "Copy Qualified Name"),
                     ActionOption("create_database", "Create Database..."),
                     ActionOption("drop_database", "Drop Database..."),
@@ -150,6 +156,7 @@ def _build_sidebar_actions(
             [
                 ActionOption("new_query", "New SQL Tab"),
                 ActionOption("run_sql_script", "Run SQL Script..."),
+                ActionOption("create_table", "Create Table..."),
                 ActionOption("copy_name", "Copy Qualified Name"),
             ],
         )
@@ -289,6 +296,10 @@ def _dispatch_sidebar_action(app: CarinaApp, target: SidebarTarget, action_id: s
         app.run_worker(_open_csv_import(app, target), exclusive=False)
     elif action_id == "run_sql_script":
         app.run_worker(_open_run_sql_script(app, target), exclusive=False)
+    elif action_id == "create_table":
+        app.run_worker(_open_create_table(app, target), exclusive=False)
+    elif action_id == "alter_table":
+        app.run_worker(_open_alter_table(app, target), exclusive=False)
     elif action_id == "rename_table":
         _prompt_rename_table(app, target)
     elif action_id == "truncate_table":
@@ -403,6 +414,145 @@ async def _open_run_sql_script(app: CarinaApp, target: SidebarTarget) -> None:
         return
     if isinstance(pane, QueryTabPane):
         pane.action_run_sql_script()
+
+
+async def _open_create_table(app: CarinaApp, target: SidebarTarget) -> None:
+    driver = app._get_driver(target.connection_id, target.database)
+    if driver is None:
+        app.notify("Database connection is not open.", severity="error")
+        return
+
+    def _on_design(result: TableDesignResult | None) -> None:
+        if result is None:
+            return
+
+        def _on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                app.run_worker(_execute_create_table(app, target, result), exclusive=False)
+
+        app.push_screen(
+            ConfirmSqlModal(
+                f"Create Table: {result.table_name}",
+                result.preview_sql,
+                confirm_label="Create",
+                confirm_classes="btn-primary",
+            ),
+            _on_confirm,
+        )
+
+    app.push_screen(
+        TableDesignerModal(
+            mode="create",
+            dialect=driver.dialect,
+            schema=target.schema,
+        ),
+        _on_design,
+    )
+
+
+async def _execute_create_table(
+    app: CarinaApp,
+    target: SidebarTarget,
+    result: TableDesignResult,
+) -> None:
+    driver = app._get_driver(target.connection_id, target.database)
+    if driver is None:
+        app.notify("Database connection is not open.", severity="error")
+        return
+    try:
+        await asyncio.to_thread(
+            driver.execute_script, result.statements, transactional=True
+        )
+    except DatabaseError as exc:
+        app.notify(f"Create table failed: {exc}", severity="error")
+        return
+    await app.refresh_sidebar(
+        focus_key=("object", target.connection_id, target.database, target.schema, result.table_name)
+    )
+    app.notify(
+        f"Created table {qualify_table(target.schema, result.table_name, driver.dialect)}."
+    )
+
+
+async def _open_alter_table(app: CarinaApp, target: SidebarTarget) -> None:
+    driver = app._get_driver(target.connection_id, target.database)
+    if driver is None:
+        app.notify("Database connection is not open.", severity="error")
+        return
+    try:
+        cols, idxs, fks = await asyncio.gather(
+            asyncio.to_thread(driver.get_columns, target.schema, target.name),
+            asyncio.to_thread(driver.get_indexes, target.schema, target.name),
+            asyncio.to_thread(driver.get_foreign_keys, target.schema, target.name),
+        )
+    except DatabaseError as exc:
+        app.notify(f"Could not inspect '{target.name}': {exc}", severity="error")
+        return
+
+    def _on_design(result: TableDesignResult | None) -> None:
+        if result is None:
+            return
+
+        def _on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                app.run_worker(_execute_alter_table(app, target, result), exclusive=False)
+
+        app.push_screen(
+            ConfirmSqlModal(
+                f"Alter Table: {target.name}",
+                result.preview_sql,
+                confirm_label="Execute",
+                confirm_classes="btn-danger" if result.dropped_columns else "btn-primary",
+            ),
+            _on_confirm,
+        )
+
+    app.push_screen(
+        TableDesignerModal(
+            mode="alter",
+            dialect=driver.dialect,
+            schema=target.schema,
+            table=target.name,
+            columns=cols,
+            indexes=idxs,
+            foreign_keys=fks,
+        ),
+        _on_design,
+    )
+
+
+async def _execute_alter_table(
+    app: CarinaApp,
+    target: SidebarTarget,
+    result: TableDesignResult,
+) -> None:
+    driver = app._get_driver(target.connection_id, target.database)
+    if driver is None:
+        app.notify("Database connection is not open.", severity="error")
+        return
+    try:
+        await asyncio.to_thread(
+            driver.execute_script, result.statements, transactional=True
+        )
+    except DatabaseError as exc:
+        app.notify(f"Alter table failed: {exc}", severity="error")
+        return
+    open_pane = app._find_open_table_pane(
+        target.connection_id, target.database, target.schema, target.name
+    )
+    if open_pane is not None:
+        if open_pane.sort_col is not None:
+            if open_pane.sort_col in result.dropped_columns:
+                open_pane.sort_col = None
+            elif open_pane.sort_col in result.renamed_columns:
+                open_pane.sort_col = result.renamed_columns[open_pane.sort_col]
+        await open_pane.reload_all()
+    await app.refresh_sidebar(
+        focus_key=("object", target.connection_id, target.database, target.schema, target.name)
+    )
+    app.notify(
+        f"Altered table {qualify_table(target.schema, target.name, driver.dialect)}."
+    )
 
 
 def _prompt_rename_table(app: CarinaApp, target: SidebarTarget) -> None:

@@ -21,7 +21,7 @@
 ## Inline Editing & DDL
 
 - Staged inline cell editing and row deletion (`Ctrl+S` commits atomically in one transaction with SQL preview; `u` reverts), row insertion (`i`), duplicate row (`Ctrl+D`), and foreign-key navigation (`g`).
-- Sidebar object action menu (`a` / `m`): open data/DDL, copy qualified name, generate `SELECT`/`INSERT` templates, rename/truncate/drop tables and views, and create/drop databases (PostgreSQL and MySQL).
+- Sidebar object action menu (`a` / `m`): open data/DDL, copy qualified name, generate `SELECT`/`INSERT` templates, table designer (`Create Table...` / `Alter Table...` for columns, indexes, and foreign keys where supported by the dialect with SQL preview), rename/truncate/drop tables and views, and create/drop databases (PostgreSQL and MySQL).
 - Full cell value viewer (with JSON pretty-printing) and clipboard copy.
 
 ## SQL Editor & Autocomplete

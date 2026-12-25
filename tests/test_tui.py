@@ -37,6 +37,7 @@ from carinasql.ui.modals import (
     QuickJumpModal,
     RunScriptModal,
     SqlNameModal,
+    TableDesignerModal,
 )
 from carinasql.ui.tabs.query_tab import QueryTabPane
 from carinasql.ui.tabs.table_tab import TableTabPane
@@ -1261,6 +1262,7 @@ async def test_sidebar_actions_table_open_ddl_copy_and_sql_generators(tmp_path: 
             "Generate SELECT",
             "Generate INSERT",
             "Import CSV...",
+            "Alter Table...",
             "Rename Table...",
             "Truncate Table...",
             "Drop Table...",
@@ -1681,13 +1683,14 @@ async def test_sidebar_actions_mysql_create_and_drop_database(tmp_path: Path) ->
         assert labels == [
             "New SQL Tab",
             "Run SQL Script...",
+            "Create Table...",
             "Copy Qualified Name",
             "Create Database...",
             "Drop Database...",
         ]
 
         # Create database via MySQL schema menu
-        app.screen.query_one("#actions-filter", Input).value = "create"
+        app.screen.query_one("#actions-filter", Input).value = "create database"
         await pilot.pause(0.1)
         await pilot.press("enter")
         await pilot.pause(0.15)
@@ -2923,3 +2926,178 @@ async def test_streaming_sql_script_runner_in_query_tab_and_cancel(tmp_path: Pat
         filtered = _filter_readonly(conn_actions, ro_profile)
         assert "run_sql_script" in {a.action_id for a in conn_actions}
         assert "run_sql_script" not in {a.action_id for a in filtered}
+
+
+async def test_table_designer_create_and_alter_table_and_readonly(tmp_path: Path) -> None:
+    from carinasql.ui.sidebar import SidebarTarget
+    from carinasql.ui.sidebar_actions import _build_sidebar_actions, _filter_readonly
+
+    db_path = ensure_demo_db(tmp_path / "designer.db")
+    profile = ConnectionProfile(name="demo", dialect="sqlite", file_path=str(db_path))
+    app = CarinaApp(initial_profile=profile, store=ConnectionStore(tmp_path / "conns.json"))
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.3)
+        conn_id = profile.id
+        tree = app.query_one("#schema-tree", Tree)
+        schema_node = _find_tree_node(tree, kind="schema", schema="main")
+        assert schema_node is not None
+        tree.focus()
+        tree.move_cursor(schema_node, animate=False)
+        await pilot.pause(0.1)
+
+        # Open Create Table... from schema action menu
+        await pilot.press("a")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ObjectActionsModal)
+        app.screen.query_one("#actions-filter", Input).value = "create table"
+        await pilot.pause(0.1)
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, TableDesignerModal)
+
+        app.screen.query_one("#td-table-name", Input).value = "notes"
+        # Column 1: id INTEGER PRIMARY KEY
+        app.screen.query_one("#td-col-name", Input).value = "id"
+        app.screen.query_one("#td-col-type", Input).value = "INTEGER"
+        app.screen.query_one("#td-col-nullable", Checkbox).value = False
+        app.screen.query_one("#td-col-pk", Checkbox).value = True
+        await pilot.click("#btn-td-add-col")
+        await pilot.pause(0.1)
+        # Column 2: customer_id INTEGER NOT NULL
+        app.screen.query_one("#td-col-name", Input).value = "customer_id"
+        app.screen.query_one("#td-col-type", Input).value = "INTEGER"
+        app.screen.query_one("#td-col-nullable", Checkbox).value = False
+        await pilot.click("#btn-td-add-col")
+        await pilot.pause(0.1)
+        # Column 3: body TEXT DEFAULT ''
+        app.screen.query_one("#td-col-name", Input).value = "body"
+        app.screen.query_one("#td-col-type", Input).value = "TEXT"
+        app.screen.query_one("#td-col-default", Input).value = "''"
+        app.screen.query_one("#td-col-nullable", Checkbox).value = True
+        await pilot.click("#btn-td-add-col")
+        await pilot.pause(0.1)
+
+        # Switch to Indexes tab and add an index
+        await pilot.click("#--content-tab-td-tab-indexes")
+        await pilot.pause(0.15)
+        app.screen.query_one("#td-idx-name", Input).value = "idx_notes_cust"
+        app.screen.query_one("#td-idx-cols", Input).value = "customer_id"
+        await pilot.click("#btn-td-add-idx")
+        await pilot.pause(0.1)
+
+        # Switch to Foreign Keys tab and add FK to customers(id)
+        await pilot.click("#--content-tab-td-tab-fks")
+        await pilot.pause(0.15)
+        app.screen.query_one("#td-fk-col", Input).value = "customer_id"
+        app.screen.query_one("#td-fk-ref-table", Input).value = "customers"
+        app.screen.query_one("#td-fk-ref-col", Input).value = "id"
+        await pilot.click("#btn-td-add-fk")
+        await pilot.pause(0.1)
+
+        preview_text = str(app.screen.query_one("#td-sql-preview", Static).render())
+        assert 'CREATE TABLE "main"."notes"' in preview_text
+        assert 'CREATE INDEX "main"."idx_notes_cust" ON "notes" ("customer_id")' in preview_text
+        assert app.screen.query_one("#btn-td-ok", Button).disabled is False
+
+        await pilot.click("#btn-td-ok")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        await pilot.click("#btn-confirm-ok")
+        await pilot.pause(0.35)
+
+        assert _find_tree_node(tree, kind="object", name="notes", schema="main") is not None
+        catalog = app.catalogs[(conn_id, "")]
+        assert "notes" in catalog.tables
+        assert catalog.tables["notes"] == ["id", "customer_id", "body"]
+
+        # Open notes in a TableTabPane and set sort_col='body' to verify rename remapping
+        await app.open_table_tab(conn_id, "main", "notes", "table")
+        await pilot.pause(0.25)
+        tabs = app.query_one("#workspace-tabs", TabbedContent)
+        notes_pane = tabs.get_pane(tabs.active)
+        assert isinstance(notes_pane, TableTabPane)
+        notes_pane.sort_col = "body"
+
+        # Open Alter Table... from sidebar
+        notes_node = _find_tree_node(tree, kind="object", name="notes", schema="main")
+        assert notes_node is not None
+        tree.focus()
+        tree.move_cursor(notes_node, animate=False)
+        await pilot.pause(0.1)
+        await pilot.press("a")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ObjectActionsModal)
+        app.screen.query_one("#actions-filter", Input).value = "alter table"
+        await pilot.pause(0.1)
+        await pilot.press("enter")
+        await pilot.pause(0.25)
+        assert isinstance(app.screen, TableDesignerModal)
+
+        # Verify SQLite FK tab shows unsupported notice and omits FK buttons
+        await pilot.click("#--content-tab-td-tab-fks")
+        await pilot.pause(0.15)
+        assert len(app.screen.query("#td-fk-unsupported")) == 1
+        assert len(app.screen.query("#btn-td-add-fk")) == 0
+        assert len(app.screen.query("#btn-td-del-fk")) == 0
+
+        # Add column 'tag' and rename 'body' -> 'content'
+        await pilot.click("#--content-tab-td-tab-columns")
+        await pilot.pause(0.15)
+        app.screen.query_one("#td-col-name", Input).value = "tag"
+        app.screen.query_one("#td-col-type", Input).value = "TEXT"
+        await pilot.click("#btn-td-add-col")
+        await pilot.pause(0.1)
+
+        cols_tbl = app.screen.query_one("#td-cols-table", DataTable)
+        cols_tbl.move_cursor(row=2, animate=False)
+        await pilot.pause(0.05)
+        app.screen.query_one("#td-col-name", Input).value = "content"
+        await pilot.click("#btn-td-rename-col")
+        await pilot.pause(0.1)
+
+        # Drop old index and add new index
+        await pilot.click("#--content-tab-td-tab-indexes")
+        await pilot.pause(0.15)
+        idx_tbl = app.screen.query_one("#td-idx-table", DataTable)
+        idx_tbl.move_cursor(row=0, animate=False)
+        await pilot.pause(0.05)
+        await pilot.click("#btn-td-del-idx")
+        await pilot.pause(0.1)
+        app.screen.query_one("#td-idx-name", Input).value = "idx_notes_tag"
+        app.screen.query_one("#td-idx-cols", Input).value = "tag"
+        await pilot.click("#btn-td-add-idx")
+        await pilot.pause(0.1)
+
+        await pilot.click("#btn-td-ok")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        await pilot.click("#btn-confirm-ok")
+        await pilot.pause(0.4)
+
+        assert notes_pane.sort_col == "content"
+        assert [c.name for c in notes_pane.columns_meta] == ["id", "customer_id", "content", "tag"]
+        assert app.catalogs[(conn_id, "")].tables["notes"] == [
+            "id",
+            "customer_id",
+            "content",
+            "tag",
+        ]
+        drv = app.drivers[conn_id]
+        assert [ix.name for ix in drv.get_indexes("main", "notes")] == ["idx_notes_tag"]
+
+        # Read-only hides both Create Table... and Alter Table...
+        ro_profile = ConnectionProfile(
+            name="demo-ro", dialect="sqlite", file_path=str(db_path), read_only=True
+        )
+        schema_target = SidebarTarget(kind="schema", connection_id=conn_id, schema="main")
+        _, _, sch_actions = _build_sidebar_actions(schema_target, ro_profile)
+        assert "create_table" in {a.action_id for a in sch_actions}
+        assert "create_table" not in {a.action_id for a in _filter_readonly(sch_actions, ro_profile)}
+
+        tbl_target = SidebarTarget(
+            kind="object", connection_id=conn_id, schema="main", name="notes", object_type="table"
+        )
+        _, _, tbl_actions = _build_sidebar_actions(tbl_target, ro_profile)
+        assert "alter_table" in {a.action_id for a in tbl_actions}
+        assert "alter_table" not in {a.action_id for a in _filter_readonly(tbl_actions, ro_profile)}

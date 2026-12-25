@@ -229,7 +229,18 @@ def test_postgres_list_databases_open_database_and_summary(monkeypatch: Any) -> 
 
 def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> None:
     pg_cur = _FakeCursor(
-        rows=[("orders", "customer_id", "crm", "customers", "id", "CASCADE", "RESTRICT")]
+        rows=[
+            (
+                "orders",
+                "customer_id",
+                "crm",
+                "customers",
+                "id",
+                "CASCADE",
+                "RESTRICT",
+                "fk_orders_customer",
+            )
+        ]
     )
     fake_psycopg = types.ModuleType("psycopg")
     fake_psycopg.connect = lambda **_: _FakeConn(pg_cur)  # type: ignore[attr-defined]
@@ -244,9 +255,21 @@ def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> Non
     assert pg_fks[0].ref_schema == "crm"
     assert pg_fks[0].ref_table == "customers"
     assert pg_fks[0].ref_column == "id"
+    assert pg_fks[0].constraint_name == "fk_orders_customer"
 
     my_cur = _FakeCursor(
-        rows=[("orders", "customer_id", "shop_crm", "customers", "id", "CASCADE", "RESTRICT")]
+        rows=[
+            (
+                "orders",
+                "customer_id",
+                "shop_crm",
+                "customers",
+                "id",
+                "CASCADE",
+                "RESTRICT",
+                "fk_orders_customer_my",
+            )
+        ]
     )
     fake_pymysql = types.ModuleType("pymysql")
     fake_pymysql.connect = lambda **_: _FakeConn(my_cur)  # type: ignore[attr-defined]
@@ -261,12 +284,31 @@ def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> Non
     assert my_fks[0].ref_schema == "shop_crm"
     assert my_fks[0].ref_table == "customers"
     assert my_fks[0].ref_column == "id"
+    assert my_fks[0].constraint_name == "fk_orders_customer_my"
 
     # Bulk list_all_foreign_keys issues a single query per schema on PG and MySQL
     pg_bulk_cur = _FakeCursor(
         rows=[
-            ("orders", "customer_id", "crm", "customers", "id", "CASCADE", "RESTRICT"),
-            ("order_items", "order_id", "public", "orders", "id", "CASCADE", "CASCADE"),
+            (
+                "orders",
+                "customer_id",
+                "crm",
+                "customers",
+                "id",
+                "CASCADE",
+                "RESTRICT",
+                "fk_orders_customer",
+            ),
+            (
+                "order_items",
+                "order_id",
+                "public",
+                "orders",
+                "id",
+                "CASCADE",
+                "CASCADE",
+                "fk_items_order",
+            ),
         ]
     )
     fake_psycopg.connect = lambda **_: _FakeConn(pg_bulk_cur)  # type: ignore[attr-defined]
@@ -278,11 +320,30 @@ def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> Non
     assert len(pg_bulk_cur.executed) == 1
     assert list(pg_all_fks.keys()) == ["orders", "order_items"]
     assert pg_all_fks["orders"][0].ref_schema == "crm"
+    assert pg_all_fks["orders"][0].constraint_name == "fk_orders_customer"
 
     my_bulk_cur = _FakeCursor(
         rows=[
-            ("orders", "customer_id", "shop_crm", "customers", "id", "CASCADE", "RESTRICT"),
-            ("order_items", "order_id", "shop", "orders", "id", "CASCADE", "CASCADE"),
+            (
+                "orders",
+                "customer_id",
+                "shop_crm",
+                "customers",
+                "id",
+                "CASCADE",
+                "RESTRICT",
+                "fk_orders_customer",
+            ),
+            (
+                "order_items",
+                "order_id",
+                "shop",
+                "orders",
+                "id",
+                "CASCADE",
+                "CASCADE",
+                "fk_items_order",
+            ),
         ]
     )
     fake_pymysql.connect = lambda **_: _FakeConn(my_bulk_cur)  # type: ignore[attr-defined]
@@ -294,6 +355,7 @@ def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> Non
     assert len(my_bulk_cur.executed) == 1
     assert list(my_all_fks.keys()) == ["orders", "order_items"]
     assert my_all_fks["order_items"][0].ref_table == "orders"
+    assert my_all_fks["order_items"][0].constraint_name == "fk_items_order"
 
 
 def test_postgres_autocommit_ddl_and_view_ddl(monkeypatch: Any) -> None:
