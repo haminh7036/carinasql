@@ -168,3 +168,69 @@ def test_profile_from_target_sqlite_and_dsns() -> None:
 def test_profile_from_target_rejects_unknown_scheme() -> None:
     with pytest.raises(ValueError, match="Unsupported URL scheme"):
         profile_from_target("oracle://host/db")
+
+
+def test_store_ssh_passphrase_keyring_and_no_json_leak(tmp_path: Path) -> None:
+    cfg = tmp_path / "connections.json"
+    secrets = FakeSecretStore()
+    store = ConnectionStore(cfg, secrets=secrets)
+
+    profile = ConnectionProfile(
+        name="bastion-pg",
+        dialect="postgresql",
+        host="10.0.0.5",
+        port=5432,
+        database="prod",
+        username="app",
+        password="db-secret-value",
+        save_password=True,
+        ssh_enabled=True,
+        ssh_host="bastion.example.com",
+        ssh_port=2222,
+        ssh_user="ubuntu",
+        ssh_key_path="~/.ssh/id_ed25519",
+        ssh_passphrase="ssh-secret-value",
+        save_ssh_passphrase=True,
+    )
+    assert profile.uses_ssh_tunnel is True
+    store.upsert(profile)
+    assert store.save_secret(profile) is True
+
+    raw = cfg.read_text(encoding="utf-8")
+    assert "db-secret-value" not in raw
+    assert "ssh-secret-value" not in raw
+    assert '"password"' not in raw
+    assert '"ssh_passphrase"' not in raw
+    assert secrets.data[profile.id] == "db-secret-value"
+    assert secrets.data[f"{profile.id}:ssh"] == "ssh-secret-value"
+
+    loaded = store.load()[0]
+    assert loaded.uses_ssh_tunnel is True
+    assert loaded.ssh_host == "bastion.example.com"
+    assert loaded.ssh_port == 2222
+    assert loaded.ssh_passphrase == ""
+    assert store.load_ssh_passphrase(loaded) == "ssh-secret-value"
+
+    # Empty passphrase with save_ssh_passphrase=True keeps existing keyring entry
+    assert store.save_secret(loaded) is True
+    assert secrets.data[f"{profile.id}:ssh"] == "ssh-secret-value"
+
+    # Legacy JSON containing ssh_passphrase strips it on load
+    legacy_data = [
+        {
+            "id": "leg_ssh",
+            "name": "legacy",
+            "dialect": "mysql",
+            "ssh_enabled": True,
+            "ssh_host": "jump.local",
+            "ssh_passphrase": "leaked-ssh-passphrase",
+        }
+    ]
+    cfg.write_text(json.dumps(legacy_data), encoding="utf-8")
+    legacy_loaded = store.load()[0]
+    assert legacy_loaded.ssh_passphrase == ""
+
+    # Removing profile deletes both DB password and SSH passphrase from keyring
+    store.remove(profile.id)
+    assert profile.id not in secrets.data
+    assert f"{profile.id}:ssh" not in secrets.data

@@ -109,19 +109,64 @@ class DatabaseDriver(ABC):
         self._conn: Any = None
         self._lock = threading.Lock()
         self._cancel_requested = threading.Event()
+        self._tunnel: Any = None
+        self._owns_tunnel = False
+        self._effective_host = ""
+        self._effective_port = 0
+
+    def _resolve_connect_target(self, default_port: int) -> tuple[str, int]:
+        if self._tunnel is not None and self._tunnel.is_running:
+            host, port = self._tunnel.local_address
+            self._effective_host = host
+            self._effective_port = port
+            return host, port
+        if self.profile.uses_ssh_tunnel:
+            from carinasql.ssh import create_ssh_tunnel
+
+            tunnel = create_ssh_tunnel(self.profile, default_remote_port=default_port)
+            host, port = tunnel.start()
+            self._tunnel = tunnel
+            self._owns_tunnel = True
+            self._effective_host = host
+            self._effective_port = port
+            return host, port
+        host = self.profile.host or "127.0.0.1"
+        port = self.profile.port or default_port
+        self._effective_host = host
+        self._effective_port = port
+        return host, port
+
+    def _close_owned_tunnel(self) -> None:
+        if self._owns_tunnel and self._tunnel is not None:
+            try:
+                self._tunnel.close()
+            finally:
+                self._tunnel = None
+                self._owns_tunnel = False
+        self._effective_host = ""
+        self._effective_port = 0
+
+    def adopt_tunnel(self, other: DatabaseDriver) -> None:
+        """Transfer ownership of a shared SSH tunnel from another driver."""
+        if other._owns_tunnel and other._tunnel is not None and self._tunnel is other._tunnel:
+            self._owns_tunnel = True
+            other._owns_tunnel = False
 
     @abstractmethod
     def connect(self) -> None:
         """Open connection to the database."""
 
     def close(self) -> None:
-        """Close the active connection."""
+        """Close the active connection and any owned SSH tunnel."""
         with self._lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                finally:
-                    self._conn = None
+            try:
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    finally:
+                        self._conn = None
+            finally:
+                self._close_owned_tunnel()
 
     def _conn_is_open(self) -> bool:
         return self._conn is not None

@@ -21,6 +21,7 @@ DEFAULT_PORTS: dict[str, int] = {
     "postgresql": 5432,
     "mysql": 3306,
 }
+DEFAULT_SSH_PORT = 22
 
 
 def write_json_atomic(path: Path, data: object) -> None:
@@ -78,14 +79,32 @@ class ConnectionProfile:
     file_path: str = ""
     ssl_mode: str = ""
     save_password: bool = False
+    ssh_enabled: bool = False
+    ssh_host: str = ""
+    ssh_port: int = DEFAULT_SSH_PORT
+    ssh_user: str = ""
+    ssh_key_path: str = ""
+    ssh_passphrase: str = ""
+    save_ssh_passphrase: bool = False
 
     def __post_init__(self) -> None:
         if not self.port and self.dialect in DEFAULT_PORTS:
             self.port = DEFAULT_PORTS[self.dialect]
+        if self.ssh_port <= 0:
+            self.ssh_port = DEFAULT_SSH_PORT
+
+    @property
+    def uses_ssh_tunnel(self) -> bool:
+        return (
+            self.dialect != "sqlite"
+            and self.ssh_enabled
+            and bool(self.ssh_host.strip())
+        )
 
     def to_dict(self) -> dict[str, object]:
         data = asdict(self)
         data.pop("password", None)
+        data.pop("ssh_passphrase", None)
         return data
 
     @classmethod
@@ -97,6 +116,11 @@ class ConnectionProfile:
             raise ValueError(f"Unsupported dialect: {dialect!r}")
         raw_port = data.get("port", 0)
         port = int(raw_port) if raw_port else 0
+        raw_ssh_port = data.get("ssh_port", DEFAULT_SSH_PORT)
+        try:
+            ssh_port = int(raw_ssh_port) if raw_ssh_port else DEFAULT_SSH_PORT  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            ssh_port = DEFAULT_SSH_PORT
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:12]),
             name=str(data.get("name") or "Connection"),
@@ -109,6 +133,13 @@ class ConnectionProfile:
             file_path=str(data.get("file_path") or ""),
             ssl_mode=str(data.get("ssl_mode") or ""),
             save_password=bool(data.get("save_password", False)),
+            ssh_enabled=bool(data.get("ssh_enabled", False)),
+            ssh_host=str(data.get("ssh_host") or ""),
+            ssh_port=ssh_port,
+            ssh_user=str(data.get("ssh_user") or ""),
+            ssh_key_path=str(data.get("ssh_key_path") or ""),
+            ssh_passphrase="",
+            save_ssh_passphrase=bool(data.get("save_ssh_passphrase", False)),
         )
 
 
@@ -144,21 +175,36 @@ class ConnectionStore:
     def save(self, profiles: list[ConnectionProfile]) -> None:
         write_json_atomic(self.path, [p.to_dict() for p in profiles])
 
+    @staticmethod
+    def _ssh_secret_key(profile_id: str) -> str:
+        return f"{profile_id}:ssh"
+
     def load_password(self, profile: ConnectionProfile) -> str | None:
         if profile.dialect == "sqlite" or not profile.save_password:
             return None
         return self.secrets.get_password(profile.id)
 
+    def load_ssh_passphrase(self, profile: ConnectionProfile) -> str | None:
+        if not profile.uses_ssh_tunnel or not profile.save_ssh_passphrase:
+            return None
+        return self.secrets.get_password(self._ssh_secret_key(profile.id))
+
     def save_secret(self, profile: ConnectionProfile) -> bool:
         if profile.dialect == "sqlite":
             return True
+        pw_ok = True
         if profile.save_password and profile.password:
-            return self.secrets.set_password(profile.id, profile.password)
-        if not profile.save_password:
+            pw_ok = self.secrets.set_password(profile.id, profile.password)
+        elif not profile.save_password:
             self.secrets.delete_password(profile.id)
-            return True
-        # save_password is True but password is empty: keep any existing keyring entry
-        return True
+
+        ssh_ok = True
+        ssh_key = self._ssh_secret_key(profile.id)
+        if profile.ssh_enabled and profile.save_ssh_passphrase and profile.ssh_passphrase:
+            ssh_ok = self.secrets.set_password(ssh_key, profile.ssh_passphrase)
+        elif not profile.ssh_enabled or not profile.save_ssh_passphrase:
+            self.secrets.delete_password(ssh_key)
+        return pw_ok and ssh_ok
 
     def upsert(self, profile: ConnectionProfile) -> list[ConnectionProfile]:
         profiles = self.load()
@@ -175,6 +221,7 @@ class ConnectionStore:
         profiles = [p for p in self.load() if p.id != profile_id]
         self.save(profiles)
         self.secrets.delete_password(profile_id)
+        self.secrets.delete_password(self._ssh_secret_key(profile_id))
         return profiles
 
 

@@ -1963,3 +1963,112 @@ async def test_autocomplete_join_on_multiline_cte_and_suppression(tmp_path: Path
         await pilot.pause(0.1)
         assert popup.display is True
         assert "top_o [cte]" in str(popup.get_option_at_index(0).prompt)
+
+
+async def test_connection_modal_ssh_fields_validation_and_keyring(tmp_path: Path) -> None:
+    from textual.widgets import Select
+
+    secrets = FakeSecretStore()
+    store = ConnectionStore(tmp_path / "connections.json", secrets=secrets)
+    app = CarinaApp(store=store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        await pilot.press("ctrl+n")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConnectionModal)
+
+        app.screen.query_one("#conn-dialect", Select).value = "postgresql"
+        await pilot.pause(0.1)
+        assert app.screen.query_one("#ssh-fields").has_class("hidden")
+
+        app.screen.query_one("#conn-ssh-enabled", Checkbox).value = True
+        await pilot.pause(0.1)
+        assert not app.screen.query_one("#ssh-fields").has_class("hidden")
+
+        # Empty SSH host triggers validation error
+        app.screen.query_one("#conn-name", Input).value = "prod-ssh"
+        app.screen.query_one("#conn-ssh-host", Input).value = ""
+        await pilot.click("#btn-conn-save")
+        await pilot.pause(0.1)
+        assert "SSH host" in str(app.screen.query_one("#conn-status").render())
+
+        # Invalid SSH port triggers validation error
+        app.screen.query_one("#conn-ssh-host", Input).value = "bastion.example.com"
+        app.screen.query_one("#conn-ssh-port", Input).value = "70000"
+        await pilot.click("#btn-conn-save")
+        await pilot.pause(0.1)
+        assert "1 and 65535" in str(app.screen.query_one("#conn-status").render())
+
+        # Valid SSH profile is stored without plaintext passphrase/password in JSON
+        app.screen.query_one("#conn-ssh-port", Input).value = "2222"
+        app.screen.query_one("#conn-ssh-user", Input).value = "ubuntu"
+        app.screen.query_one("#conn-ssh-key", Input).value = "~/.ssh/id_ed25519"
+        app.screen.query_one("#conn-password", Input).value = "db-pw-xyz"
+        app.screen.query_one("#conn-save-password", Checkbox).value = True
+        app.screen.query_one("#conn-ssh-passphrase", Input).value = "ssh-pw-xyz"
+        app.screen.query_one("#conn-save-ssh-passphrase", Checkbox).value = True
+
+        profile = app.screen._build_profile()
+        assert profile.uses_ssh_tunnel is True
+        assert profile.ssh_port == 2222
+        store.upsert(profile)
+        assert store.save_secret(profile) is True
+        raw_json = store.path.read_text(encoding="utf-8")
+        assert "db-pw-xyz" not in raw_json
+        assert "ssh-pw-xyz" not in raw_json
+        assert secrets.data[f"{profile.id}:ssh"] == "ssh-pw-xyz"
+
+
+async def test_resizable_sidebar_and_query_editor_persist_in_workspace(tmp_path: Path) -> None:
+    from carinasql.ui.splitter import PaneSplitter
+
+    db_path = ensure_demo_db(tmp_path / "demo.db")
+    store = ConnectionStore(tmp_path / "connections.json", secrets=FakeSecretStore())
+    store.upsert(ConnectionProfile(id="d1", name="demo", dialect="sqlite", file_path=str(db_path)))
+
+    app1 = CarinaApp(store=store)
+    async with app1.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.3)
+        await app1.open_query_tab("d1", initial_sql="SELECT 1")
+        await pilot.pause(0.2)
+        q_pane = app1.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
+
+        # Keyboard resize: sidebar +4 cols, editor +10%
+        await pilot.press("alt+right", "alt+right")
+        await pilot.pause(0.1)
+        assert app1._sidebar_width == 34
+
+        await pilot.press("ctrl+down", "ctrl+down")
+        await pilot.pause(0.1)
+        assert q_pane._editor_percent == 50
+
+        # Mouse drag simulation via PaneSplitter callbacks
+        sidebar_splitter = app1.query_one("#sidebar-splitter", PaneSplitter)
+        sidebar_splitter._on_drag(4)
+        sidebar_splitter._on_drag_end()  # type: ignore[misc]
+        await pilot.pause(0.1)
+        assert app1._sidebar_width == 38
+
+        editor_splitter = q_pane.query_one(".editor-splitter", PaneSplitter)
+        editor_splitter._on_drag(3)
+        editor_splitter._on_drag_end()  # type: ignore[misc]
+        await pilot.pause(0.1)
+        assert q_pane._editor_percent > 50
+        saved_pct = q_pane._editor_percent
+
+        # Toggling sidebar hides splitter too
+        await pilot.press("ctrl+b")
+        await pilot.pause(0.1)
+        assert sidebar_splitter.has_class("hidden")
+        await pilot.press("ctrl+b")
+        await pilot.pause(0.1)
+        assert not sidebar_splitter.has_class("hidden")
+
+    # Restart restores sidebar_width and query_editor_percent from workspace.json
+    app2 = CarinaApp(store=store)
+    async with app2.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.4)
+        assert app2._sidebar_width == 38
+        assert app2._query_editor_percent == saved_pct
+        q_pane2 = app2.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
+        assert q_pane2._editor_percent == saved_pct

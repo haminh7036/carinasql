@@ -33,7 +33,12 @@ from carinasql.sql_utils import (
     split_sql_statements,
     statement_at_offset,
 )
-from carinasql.state import HistoryStore
+from carinasql.state import (
+    DEFAULT_QUERY_EDITOR_PERCENT,
+    MAX_QUERY_EDITOR_PERCENT,
+    MIN_QUERY_EDITOR_PERCENT,
+    HistoryStore,
+)
 from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
@@ -42,6 +47,7 @@ from carinasql.ui.helpers import (
     selected_grid_cell,
 )
 from carinasql.ui.modals import CellDetailModal, ExportConfig, FilePathModal, QueryHistoryModal
+from carinasql.ui.splitter import PaneSplitter
 
 _NAV_HIDE_KEYS = frozenset(
     {"left", "right", "home", "end", "up", "down", "pageup", "pagedown", "enter"}
@@ -177,6 +183,8 @@ class QueryTabPane(TabPane):
         Binding("alt+up", "history_prev", "Prev query", show=False, priority=True),
         Binding("alt+down", "history_next", "Next query", show=False, priority=True),
         Binding("alt+h", "open_history", "History", priority=True),
+        Binding("ctrl+up", "resize_editor(-5)", "Shrink Editor", show=False, priority=True),
+        Binding("ctrl+down", "resize_editor(5)", "Grow Editor", show=False, priority=True),
         Binding("[", "prev_result_set", "Prev Set", show=False),
         Binding("]", "next_result_set", "Next Set", show=False),
         Binding("v", "view_cell", "View", show=False),
@@ -198,6 +206,8 @@ class QueryTabPane(TabPane):
         on_state_changed: Callable[[], None] | None = None,
         on_schema_changed: Callable[[], None] | None = None,
         on_switch_database: Callable[[QueryTabPane], None] | None = None,
+        editor_percent: int = DEFAULT_QUERY_EDITOR_PERCENT,
+        on_editor_resized: Callable[[int], None] | None = None,
     ) -> None:
         super().__init__(title, id=pane_id)
         self.pane_id = pane_id
@@ -211,6 +221,11 @@ class QueryTabPane(TabPane):
         self._on_state_changed = on_state_changed
         self._on_schema_changed = on_schema_changed
         self._on_switch_database = on_switch_database
+        self._editor_percent = max(
+            MIN_QUERY_EDITOR_PERCENT,
+            min(MAX_QUERY_EDITOR_PERCENT, editor_percent),
+        )
+        self._on_editor_resized = on_editor_resized
 
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
@@ -234,6 +249,12 @@ class QueryTabPane(TabPane):
                 language=sql_lang,
                 show_line_numbers=True,
                 classes="query-editor",
+            )
+            yield PaneSplitter(
+                "horizontal",
+                on_drag=self._on_splitter_drag,
+                on_drag_end=self._on_splitter_drag_end,
+                classes="editor-splitter",
             )
             with Horizontal(classes="query-toolbar"):
                 yield Button("Run", classes="btn-run btn-primary")
@@ -449,6 +470,31 @@ class QueryTabPane(TabPane):
             ),
             exclusive=False,
         )
+
+    def on_mount(self) -> None:
+        self.set_editor_percent(self._editor_percent, persist=False)
+
+    def set_editor_percent(self, percent: int, *, persist: bool = True) -> None:
+        clamped = max(MIN_QUERY_EDITOR_PERCENT, min(MAX_QUERY_EDITOR_PERCENT, percent))
+        self._editor_percent = clamped
+        if self.is_mounted:
+            self.query_one(".query-editor", TextArea).styles.height = f"{clamped}%"
+        if persist and self._on_editor_resized is not None:
+            self._on_editor_resized(clamped)
+
+    def action_resize_editor(self, delta: int) -> None:
+        self.set_editor_percent(self._editor_percent + delta, persist=True)
+
+    def _on_splitter_drag(self, delta_rows: int) -> None:
+        layout_h = max(1, self.query_one(".query-layout", Vertical).content_region.height)
+        delta_pct = round(delta_rows * 100 / layout_h)
+        if delta_pct == 0:
+            delta_pct = 1 if delta_rows > 0 else -1
+        self.set_editor_percent(self._editor_percent + delta_pct, persist=False)
+
+    def _on_splitter_drag_end(self) -> None:
+        if self._on_editor_resized is not None:
+            self._on_editor_resized(self._editor_percent)
 
     def on_unmount(self) -> None:
         if self._query_running:

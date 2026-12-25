@@ -31,16 +31,20 @@ class PostgresDriver(DatabaseDriver):
     dialect = "postgresql"
     supports_multi_database = True
 
-    def __init__(self, profile: Any) -> None:
+    def __init__(self, profile: Any, *, tunnel: Any = None) -> None:
         super().__init__(profile)
         self._current_database = profile.database or "postgres"
+        if tunnel is not None:
+            self._tunnel = tunnel
+            self._owns_tunnel = False
 
     def connect(self) -> None:
         psycopg = _import_psycopg()
         with self._lock:
+            host, port = self._resolve_connect_target(5432)
             kwargs: dict[str, Any] = {
-                "host": self.profile.host or "127.0.0.1",
-                "port": self.profile.port or 5432,
+                "host": host,
+                "port": port,
                 "dbname": self._current_database,
                 "user": self.profile.username or None,
                 "password": self.profile.password or None,
@@ -50,6 +54,7 @@ class PostgresDriver(DatabaseDriver):
             try:
                 self._conn = psycopg.connect(**kwargs)
             except Exception as exc:
+                self._close_owned_tunnel()
                 raise DatabaseError(f"PostgreSQL connection failed: {exc}") from exc
 
     def current_database(self) -> str:
@@ -74,7 +79,7 @@ class PostgresDriver(DatabaseDriver):
 
     def open_database(self, database: str) -> PostgresDriver:
         child_profile = replace(self.profile, database=database)
-        driver = PostgresDriver(child_profile)
+        driver = PostgresDriver(child_profile, tunnel=self._tunnel)
         driver.connect()
         return driver
 

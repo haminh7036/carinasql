@@ -30,7 +30,16 @@ from carinasql.sql_utils import (
     quote_ident,
     sanitize_dom_id,
 )
-from carinasql.state import HistoryStore, SavedTab, WorkspaceState, WorkspaceStore
+from carinasql.state import (
+    DEFAULT_QUERY_EDITOR_PERCENT,
+    DEFAULT_SIDEBAR_WIDTH,
+    MAX_SIDEBAR_WIDTH,
+    MIN_SIDEBAR_WIDTH,
+    HistoryStore,
+    SavedTab,
+    WorkspaceState,
+    WorkspaceStore,
+)
 from carinasql.ui.modals import (
     ActionOption,
     ConfirmSqlModal,
@@ -42,6 +51,7 @@ from carinasql.ui.modals import (
     SqlNameModal,
 )
 from carinasql.ui.sidebar import NodeKey, SchemaSnapshot, Sidebar, SidebarTarget
+from carinasql.ui.splitter import PaneSplitter
 from carinasql.ui.tabs.query_tab import QueryTabPane
 from carinasql.ui.tabs.table_tab import TableTabPane
 
@@ -72,6 +82,8 @@ class CarinaApp(App[None]):
         Binding("ctrl+w", "close_active_tab", "Close", priority=True),
         Binding("ctrl+n", "new_connection", "Conn", priority=True),
         Binding("ctrl+b", "toggle_sidebar", "Sidebar", priority=True),
+        Binding("alt+left", "resize_sidebar(-2)", "Narrow Sidebar", show=False, priority=True),
+        Binding("alt+right", "resize_sidebar(2)", "Widen Sidebar", show=False, priority=True),
         Binding("f6", "cycle_focus", "Focus", priority=True),
         Binding("ctrl+g", "cycle_focus", "Focus", show=False, priority=True),
         Binding("ctrl+k", "quick_jump", "Jump", priority=True),
@@ -125,11 +137,19 @@ class CarinaApp(App[None]):
         self._opening_dbs: set[DbKey] = set()
         self._tab_order: list[str] = []
         self._query_counter = 0
+        self._sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
+        self._query_editor_percent: int = DEFAULT_QUERY_EDITOR_PERCENT
 
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal(id="main-layout"):
             yield Sidebar(id="sidebar")
+            yield PaneSplitter(
+                "vertical",
+                on_drag=self._on_sidebar_drag,
+                on_drag_end=self.save_workspace,
+                id="sidebar-splitter",
+            )
             with TabbedContent(id="workspace-tabs"):
                 with TabPane("Welcome", id="welcome-tab"):
                     with Vertical(id="welcome-pane"):
@@ -144,7 +164,8 @@ class CarinaApp(App[None]):
                                 "Keys:\n"
                                 "  Ctrl+N             New connection  |  Sidebar: a actions, e edit, d disconnect, Del delete\n"
                                 "  Ctrl+T / Ctrl+W    New / close tab  |  Ctrl+K: jump to table/view\n"
-                                "  Ctrl+B             Toggle sidebar  |  F6 / Ctrl+G: cycle focus\n"
+                                "  Ctrl+B             Toggle sidebar  |  Alt+Left/Right: sidebar width\n"
+                                "  F6 / Ctrl+G        Cycle focus  |  Ctrl+Up/Down: editor split\n"
                                 "  Ctrl+PgUp/PgDn     Switch tabs (or Alt+1..9, Ctrl+Left/Right)\n"
                                 "  F5 / Ctrl+R        Run SQL  |  F9: run stmt  |  F8: explain  |  Alt+F: format\n"
                                 "  Alt+C              Cancel query  |  [/]: result sets  |  Ctrl+O/S: open/save .sql\n"
@@ -181,6 +202,8 @@ class CarinaApp(App[None]):
             return
 
         ws = self.workspace_store.load()
+        self._query_editor_percent = ws.query_editor_percent
+        self.set_sidebar_width(ws.sidebar_width, persist=False)
         referenced_ids = {t.connection_id for t in ws.tabs}
 
         for profile in list(self.profiles.values()):
@@ -191,6 +214,12 @@ class CarinaApp(App[None]):
                 pw = await asyncio.to_thread(self.store.load_password, profile)
                 if pw is not None:
                     profile.password = pw
+                    if profile.uses_ssh_tunnel and profile.save_ssh_passphrase:
+                        ssh_pw = await asyncio.to_thread(
+                            self.store.load_ssh_passphrase, profile
+                        )
+                        if ssh_pw is not None:
+                            profile.ssh_passphrase = ssh_pw
                     await self.connect_profile(profile, persist=False, refresh=False)
 
         opened_dbs: set[DbKey] = set()
@@ -295,9 +324,40 @@ class CarinaApp(App[None]):
                     )
                 )
         try:
-            self.workspace_store.save(WorkspaceState(active_index=active_index, tabs=saved_tabs))
+            self.workspace_store.save(
+                WorkspaceState(
+                    active_index=active_index,
+                    tabs=saved_tabs,
+                    sidebar_width=self._sidebar_width,
+                    query_editor_percent=self._query_editor_percent,
+                )
+            )
         except OSError:
             pass
+
+    def _max_sidebar_width(self) -> int:
+        if self.size.width <= 0:
+            return MAX_SIDEBAR_WIDTH
+        return min(MAX_SIDEBAR_WIDTH, max(MIN_SIDEBAR_WIDTH, self.size.width - 40))
+
+    def set_sidebar_width(self, width: int, *, persist: bool = True) -> None:
+        clamped = max(MIN_SIDEBAR_WIDTH, min(self._max_sidebar_width(), width))
+        self._sidebar_width = clamped
+        if self.is_mounted:
+            self.query_one("#sidebar", Sidebar).styles.width = clamped
+        if persist:
+            self.save_workspace()
+
+    def action_resize_sidebar(self, delta: int) -> None:
+        if not self.query_one("#sidebar", Sidebar).has_class("hidden"):
+            self.set_sidebar_width(self._sidebar_width + delta, persist=True)
+
+    def _on_sidebar_drag(self, delta: int) -> None:
+        self.set_sidebar_width(self._sidebar_width + delta, persist=False)
+
+    def _handle_editor_resized(self, percent: int) -> None:
+        self._query_editor_percent = percent
+        self.save_workspace()
 
     def _resolve_database(self, connection_id: str, database: str = "") -> str:
         primary = self.drivers.get(connection_id)
@@ -478,7 +538,14 @@ class CarinaApp(App[None]):
         profile = self.profiles.get(connection_id)
         if profile is None:
             return
-        if profile.dialect == "sqlite" or profile.password:
+        if profile.dialect == "sqlite":
+            await self.connect_profile(profile, persist=False)
+            return
+        if profile.uses_ssh_tunnel and profile.save_ssh_passphrase and not profile.ssh_passphrase:
+            ssh_pw = await asyncio.to_thread(self.store.load_ssh_passphrase, profile)
+            if ssh_pw is not None:
+                profile.ssh_passphrase = ssh_pw
+        if profile.password:
             await self.connect_profile(profile, persist=False)
             return
         if profile.save_password:
@@ -488,19 +555,28 @@ class CarinaApp(App[None]):
                 await self.connect_profile(profile, persist=False)
                 return
 
-        def _on_password(result: tuple[str, bool] | None) -> None:
+        prompt_ssh = profile.uses_ssh_tunnel and not profile.ssh_passphrase
+
+        def _on_password(result: tuple[str, bool, str, bool] | None) -> None:
             if result is None:
                 return
-            password, save_to_keyring = result
+            password, save_to_keyring, ssh_pw, save_ssh = result
             profile.password = password
             if save_to_keyring:
                 profile.save_password = True
+            if ssh_pw:
+                profile.ssh_passphrase = ssh_pw
+            if save_ssh:
+                profile.save_ssh_passphrase = True
             self.run_worker(
-                self.connect_profile(profile, persist=save_to_keyring),
+                self.connect_profile(profile, persist=save_to_keyring or save_ssh),
                 exclusive=False,
             )
 
-        self.push_screen(PasswordPromptModal(profile), _on_password)
+        self.push_screen(
+            PasswordPromptModal(profile, prompt_ssh_passphrase=prompt_ssh),
+            _on_password,
+        )
 
     async def _load_catalog_columns(
         self,
@@ -840,6 +916,8 @@ class CarinaApp(App[None]):
             on_state_changed=self.save_workspace,
             on_schema_changed=lambda: self.run_worker(self.refresh_sidebar(), exclusive=False),
             on_switch_database=self._prompt_query_tab_database,
+            editor_percent=self._query_editor_percent,
+            on_editor_resized=self._handle_editor_resized,
         )
         tabs = self._workspace_tabs
         await tabs.add_pane(pane)
@@ -962,22 +1040,37 @@ class CarinaApp(App[None]):
 
     async def _open_edit_connection(self, profile: ConnectionProfile) -> None:
         fallback = ""
+        fallback_ssh = ""
         if profile.dialect != "sqlite" and profile.save_password and not profile.password:
             fallback = await asyncio.to_thread(self.store.load_password, profile) or ""
+        if (
+            profile.uses_ssh_tunnel
+            and profile.save_ssh_passphrase
+            and not profile.ssh_passphrase
+        ):
+            fallback_ssh = (
+                await asyncio.to_thread(self.store.load_ssh_passphrase, profile) or ""
+            )
 
         def _on_saved(updated: ConnectionProfile | None) -> None:
             if updated is not None:
                 self.run_worker(self.connect_profile(updated, persist=True), exclusive=False)
 
         self.push_screen(
-            ConnectionModal(profile, fallback_password=fallback),
+            ConnectionModal(
+                profile,
+                fallback_password=fallback,
+                fallback_ssh_passphrase=fallback_ssh,
+            ),
             _on_saved,
         )
 
     def action_toggle_sidebar(self) -> None:
         sidebar = self.query_one("#sidebar", Sidebar)
+        splitter = self.query_one("#sidebar-splitter", PaneSplitter)
         was_hidden = sidebar.has_class("hidden")
         sidebar.toggle_class("hidden")
+        splitter.toggle_class("hidden")
         if was_hidden:
             self.call_after_refresh(self.query_one("#schema-tree").focus)
         elif self.focused is not None and sidebar in self.focused.ancestors_with_self:
@@ -1073,6 +1166,7 @@ class CarinaApp(App[None]):
         if self.drivers.get(connection_id) is drv:
             remaining = [v for k, v in self.db_drivers.items() if k[0] == connection_id]
             if remaining:
+                remaining[0].adopt_tunnel(drv)
                 self.drivers[connection_id] = remaining[0]
         await asyncio.to_thread(_close_unique_drivers, [drv])
         self.catalogs.pop(key, None)

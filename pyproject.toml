@@ -33,6 +33,7 @@ dependencies = [
     "tree-sitter>=0.25.0",
     "tree-sitter-sql>=0.3.11",
     "sqlglot>=25.0.0",
+    "asyncssh[bcrypt]>=2.14.0",
 ]
 
 [project.optional-dependencies]

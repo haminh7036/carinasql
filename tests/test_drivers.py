@@ -560,3 +560,134 @@ def test_mysql_cancel_query_uses_aux_connection_and_handles_1317(monkeypatch: An
 
     drv.close()
     assert drv.cancel_query() is False
+
+
+def test_postgres_and_mysql_ssh_tunnel_sharing_adopt_and_error_cleanup(monkeypatch: Any) -> None:
+    from carinasql.db.base import DatabaseError
+
+    created_tunnels: list[Any] = []
+
+    class _FakeTunnel:
+        def __init__(self, port: int) -> None:
+            self.port = port
+            self.started = 0
+            self.closed = 0
+            self.is_running = False
+
+        @property
+        def local_address(self) -> tuple[str, int]:
+            return ("127.0.0.1", self.port)
+
+        def start(self) -> tuple[str, int]:
+            self.started += 1
+            self.is_running = True
+            return self.local_address
+
+        def close(self) -> None:
+            self.closed += 1
+            self.is_running = False
+
+    def _fake_create_tunnel(profile: ConnectionProfile, *, default_remote_port: int) -> _FakeTunnel:
+        t = _FakeTunnel(41000 + len(created_tunnels))
+        created_tunnels.append(t)
+        return t
+
+    monkeypatch.setattr("carinasql.ssh.create_ssh_tunnel", _fake_create_tunnel)
+
+    # PostgreSQL: sibling open_database reuses tunnel; adopt_tunnel keeps it open
+    pg_calls: list[dict[str, Any]] = []
+    fake_psycopg = types.ModuleType("psycopg")
+
+    def _pg_connect(**kwargs: Any) -> _FakeConn:
+        pg_calls.append(kwargs)
+        if kwargs.get("password") == "bad":
+            raise RuntimeError("auth failed")
+        return _FakeConn(_FakeCursor())
+
+    fake_psycopg.connect = _pg_connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    pg_profile = ConnectionProfile(
+        name="pg-ssh",
+        dialect="postgresql",
+        host="db.internal",
+        port=5432,
+        database="postgres",
+        username="app",
+        password="ok",
+        ssh_enabled=True,
+        ssh_host="bastion.example.com",
+    )
+    pg_drv = PostgresDriver(pg_profile)
+    pg_drv.connect()
+    assert len(created_tunnels) == 1
+    assert pg_calls[-1]["host"] == "127.0.0.1"
+    assert pg_calls[-1]["port"] == 41000
+
+    sibling = pg_drv.open_database("analytics")
+    assert len(created_tunnels) == 1
+    assert pg_calls[-1]["port"] == 41000
+    assert created_tunnels[0].closed == 0
+
+    sibling.adopt_tunnel(pg_drv)
+    pg_drv.close()
+    assert created_tunnels[0].closed == 0
+    sibling.close()
+    assert created_tunnels[0].closed == 1
+
+    # DB connect failure closes owned tunnel immediately
+    bad_pg = PostgresDriver(
+        ConnectionProfile(
+            name="pg-bad",
+            dialect="postgresql",
+            host="db.internal",
+            username="app",
+            password="bad",
+            ssh_enabled=True,
+            ssh_host="bastion.example.com",
+        )
+    )
+    try:
+        bad_pg.connect()
+        raise AssertionError("Expected DatabaseError")
+    except DatabaseError:
+        pass
+    assert created_tunnels[-1].closed == 1
+
+    # MySQL: KILL QUERY aux connection routes through tunnel local port
+    my_calls: list[dict[str, Any]] = []
+    fake_pymysql = types.ModuleType("pymysql")
+
+    class _MyConn(_FakeConn):
+        def thread_id(self) -> int:
+            return 321
+
+    def _my_connect(**kwargs: Any) -> _FakeConn:
+        my_calls.append(kwargs)
+        return _MyConn(_FakeCursor())
+
+    fake_pymysql.connect = _my_connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymysql", fake_pymysql)
+
+    my_drv = MySQLDriver(
+        ConnectionProfile(
+            name="my-ssh",
+            dialect="mysql",
+            host="mysql.internal",
+            port=3306,
+            database="shop",
+            username="root",
+            password="ok",
+            ssh_enabled=True,
+            ssh_host="bastion.example.com",
+        )
+    )
+    my_drv.connect()
+    my_tunnel = created_tunnels[-1]
+    assert my_calls[0]["host"] == "127.0.0.1"
+    assert my_calls[0]["port"] == my_tunnel.port
+    assert my_drv.cancel_query() is True
+    assert my_calls[1]["host"] == "127.0.0.1"
+    assert my_calls[1]["port"] == my_tunnel.port
+    my_drv.close()
+    assert my_tunnel.closed == 1

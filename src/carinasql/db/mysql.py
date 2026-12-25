@@ -46,8 +46,8 @@ class MySQLDriver(DatabaseDriver):
         connect_timeout: int | None = None,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
-            "host": self.profile.host or "127.0.0.1",
-            "port": self.profile.port or 3306,
+            "host": self._effective_host or self.profile.host or "127.0.0.1",
+            "port": self._effective_port or self.profile.port or 3306,
             "user": self.profile.username or None,
             "password": self.profile.password or "",
             "database": (self.profile.database or None) if include_database else None,
@@ -74,12 +74,14 @@ class MySQLDriver(DatabaseDriver):
     def connect(self) -> None:
         pymysql = _import_pymysql()
         with self._lock:
+            self._resolve_connect_target(3306)
             kwargs = self._connect_kwargs()
             try:
                 conn = pymysql.connect(**kwargs)
                 self._conn = conn
                 self._thread_id = int(conn.thread_id()) if hasattr(conn, "thread_id") else None
             except Exception as exc:
+                self._close_owned_tunnel()
                 raise DatabaseError(f"MySQL connection failed: {exc}") from exc
 
     def close(self) -> None:

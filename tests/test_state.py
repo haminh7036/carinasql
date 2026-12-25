@@ -15,6 +15,8 @@ def test_workspace_store_roundtrip_and_invalid_json(tmp_path: Path) -> None:
 
     state = WorkspaceState(
         active_index=1,
+        sidebar_width=38,
+        query_editor_percent=55,
         tabs=[
             SavedTab(
                 kind="table",
@@ -41,7 +43,7 @@ def test_workspace_store_roundtrip_and_invalid_json(tmp_path: Path) -> None:
     assert stat.S_IMODE(ws_path.stat().st_mode) == 0o600
     assert store.load() == state
 
-    # Backward compatibility: legacy JSON without "database" loads as empty string
+    # Backward compatibility: legacy JSON without database or pane sizes loads defaults
     ws_path.write_text(
         '{"active_index": 0, "tabs": [{"kind": "table", "connection_id": "c1", '
         '"schema": "main", "table_name": "orders"}]}',
@@ -50,6 +52,17 @@ def test_workspace_store_roundtrip_and_invalid_json(tmp_path: Path) -> None:
     legacy = store.load()
     assert len(legacy.tabs) == 1
     assert legacy.tabs[0].database == ""
+    assert legacy.sidebar_width == 30
+    assert legacy.query_editor_percent == 40
+
+    # Out-of-range and invalid pane sizes clamp/fallback cleanly
+    ws_path.write_text(
+        '{"active_index": 0, "sidebar_width": 999, "query_editor_percent": "bad", "tabs": []}',
+        encoding="utf-8",
+    )
+    clamped = store.load()
+    assert clamped.sidebar_width == 60
+    assert clamped.query_editor_percent == 40
 
     ws_path.write_text("{invalid json", encoding="utf-8")
     assert store.load() == WorkspaceState()

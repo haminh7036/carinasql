@@ -9,6 +9,21 @@ from typing import Literal
 
 from carinasql.config import write_json_atomic
 
+DEFAULT_SIDEBAR_WIDTH = 30
+MIN_SIDEBAR_WIDTH = 20
+MAX_SIDEBAR_WIDTH = 60
+DEFAULT_QUERY_EDITOR_PERCENT = 40
+MIN_QUERY_EDITOR_PERCENT = 20
+MAX_QUERY_EDITOR_PERCENT = 80
+
+
+def _clamp_int(raw: object, default: int, lo: int, hi: int) -> int:
+    try:
+        value = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, value))
+
 
 @dataclass(slots=True)
 class SavedTab:
@@ -73,10 +88,12 @@ class SavedTab:
 
 @dataclass(slots=True)
 class WorkspaceState:
-    """Open tabs and active tab index persisted across runs."""
+    """Open tabs, active tab index, and pane dimensions persisted across runs."""
 
     active_index: int = 0
     tabs: list[SavedTab] = field(default_factory=list)
+    sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
+    query_editor_percent: int = DEFAULT_QUERY_EDITOR_PERCENT
 
 
 class WorkspaceStore:
@@ -109,12 +126,34 @@ class WorkspaceStore:
             active_index = 0
         if active_index < 0:
             active_index = 0
-        return WorkspaceState(active_index=active_index, tabs=tabs)
+        sidebar_width = _clamp_int(
+            raw.get("sidebar_width", DEFAULT_SIDEBAR_WIDTH),
+            DEFAULT_SIDEBAR_WIDTH,
+            MIN_SIDEBAR_WIDTH,
+            MAX_SIDEBAR_WIDTH,
+        )
+        query_editor_percent = _clamp_int(
+            raw.get("query_editor_percent", DEFAULT_QUERY_EDITOR_PERCENT),
+            DEFAULT_QUERY_EDITOR_PERCENT,
+            MIN_QUERY_EDITOR_PERCENT,
+            MAX_QUERY_EDITOR_PERCENT,
+        )
+        return WorkspaceState(
+            active_index=active_index,
+            tabs=tabs,
+            sidebar_width=sidebar_width,
+            query_editor_percent=query_editor_percent,
+        )
 
     def save(self, state: WorkspaceState) -> None:
         payload = {
             "active_index": state.active_index,
             "tabs": [t.to_dict() for t in state.tabs],
+            "sidebar_width": max(MIN_SIDEBAR_WIDTH, min(MAX_SIDEBAR_WIDTH, state.sidebar_width)),
+            "query_editor_percent": max(
+                MIN_QUERY_EDITOR_PERCENT,
+                min(MAX_QUERY_EDITOR_PERCENT, state.query_editor_percent),
+            ),
         }
         write_json_atomic(self.path, payload)
 

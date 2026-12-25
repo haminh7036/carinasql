@@ -16,7 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
 
-from carinasql.config import DEFAULT_PORTS, ConnectionProfile
+from carinasql.config import DEFAULT_PORTS, DEFAULT_SSH_PORT, ConnectionProfile
 from carinasql.db import ColumnInfo, DatabaseError, create_driver
 from carinasql.sql_utils import build_insert_statement, build_update_statement
 from carinasql.ui.helpers import ExportFormat, format_full_cell, raw_cell_text
@@ -63,115 +63,183 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
         profile: ConnectionProfile | None = None,
         *,
         fallback_password: str = "",
+        fallback_ssh_passphrase: str = "",
     ) -> None:
         super().__init__("Edit Connection" if profile else "New Connection")
         self._existing = profile
         self._fallback_password = fallback_password
+        self._fallback_ssh_passphrase = fallback_ssh_passphrase
 
     def compose_body(self) -> ComposeResult:
         existing = self._existing
         dialect = existing.dialect if existing else "sqlite"
-        with Horizontal(classes="modal-field-row"):
-            with Vertical(classes="modal-col"):
-                yield Label("Dialect", classes="modal-label")
-                yield Select[str](
-                    [
-                        ("SQLite", "sqlite"),
-                        ("PostgreSQL", "postgresql"),
-                        ("MySQL / MariaDB", "mysql"),
-                    ],
-                    value=dialect,
-                    allow_blank=False,
-                    id="conn-dialect",
-                )
-            with Vertical(classes="modal-col-last"):
-                yield Label("Name", classes="modal-label")
-                yield Input(
-                    value=existing.name if existing else "",
-                    placeholder="e.g. local-app",
-                    id="conn-name",
-                )
-
-        with Vertical(id="sqlite-fields"):
-            yield Label("SQLite File Path (or :memory:)", classes="modal-label")
-            yield Input(
-                value=existing.file_path if existing else "",
-                placeholder="/path/to/database.db",
-                id="conn-file",
-            )
-
-        with Vertical(id="server-fields"):
+        with Vertical(id="conn-form-scroll"):
             with Horizontal(classes="modal-field-row"):
                 with Vertical(classes="modal-col"):
-                    yield Label("Host", classes="modal-label")
-                    yield Input(
-                        value=existing.host if existing else "127.0.0.1",
-                        placeholder="127.0.0.1",
-                        id="conn-host",
-                    )
-                with Vertical(classes="modal-col-last"):
-                    yield Label("Port", classes="modal-label")
-                    port_val = (
-                        str(existing.port)
-                        if existing and existing.port
-                        else str(DEFAULT_PORTS.get(dialect, 5432))
-                    )
-                    yield Input(value=port_val, placeholder="5432", id="conn-port")
-            with Horizontal(classes="modal-field-row"):
-                with Vertical(classes="modal-col"):
-                    yield Label("Database", classes="modal-label")
-                    yield Input(
-                        value=existing.database if existing else "",
-                        placeholder="database name",
-                        id="conn-db",
-                    )
-                with Vertical(classes="modal-col-last"):
-                    yield Label("SSL Mode", classes="modal-label")
-                    ssl_val = (
-                        existing.ssl_mode
-                        if existing and existing.ssl_mode in _SSL_MODES
-                        else ""
-                    )
+                    yield Label("Dialect", classes="modal-label")
                     yield Select[str](
                         [
-                            ("Default", ""),
-                            ("disable", "disable"),
-                            ("allow", "allow"),
-                            ("prefer", "prefer"),
-                            ("require", "require"),
-                            ("verify-ca", "verify-ca"),
-                            ("verify-full", "verify-full"),
+                            ("SQLite", "sqlite"),
+                            ("PostgreSQL", "postgresql"),
+                            ("MySQL / MariaDB", "mysql"),
                         ],
-                        value=ssl_val,
+                        value=dialect,
                         allow_blank=False,
-                        id="conn-ssl-mode",
-                    )
-            with Horizontal(classes="modal-field-row"):
-                with Vertical(classes="modal-col"):
-                    yield Label("Username", classes="modal-label")
-                    yield Input(
-                        value=existing.username if existing else "",
-                        placeholder="user",
-                        id="conn-user",
+                        id="conn-dialect",
                     )
                 with Vertical(classes="modal-col-last"):
-                    yield Label("Password", classes="modal-label")
-                    pw_placeholder = (
+                    yield Label("Name", classes="modal-label")
+                    yield Input(
+                        value=existing.name if existing else "",
+                        placeholder="e.g. local-app",
+                        id="conn-name",
+                    )
+
+            with Vertical(id="sqlite-fields"):
+                yield Label("SQLite File Path (or :memory:)", classes="modal-label")
+                yield Input(
+                    value=existing.file_path if existing else "",
+                    placeholder="/path/to/database.db",
+                    id="conn-file",
+                )
+
+            with Vertical(id="server-fields"):
+                with Horizontal(classes="modal-field-row"):
+                    with Vertical(classes="modal-col"):
+                        yield Label("Host", classes="modal-label")
+                        yield Input(
+                            value=existing.host if existing else "127.0.0.1",
+                            placeholder="127.0.0.1",
+                            id="conn-host",
+                        )
+                    with Vertical(classes="modal-col-last"):
+                        yield Label("Port", classes="modal-label")
+                        port_val = (
+                            str(existing.port)
+                            if existing and existing.port
+                            else str(DEFAULT_PORTS.get(dialect, 5432))
+                        )
+                        yield Input(value=port_val, placeholder="5432", id="conn-port")
+                with Horizontal(classes="modal-field-row"):
+                    with Vertical(classes="modal-col"):
+                        yield Label("Database", classes="modal-label")
+                        yield Input(
+                            value=existing.database if existing else "",
+                            placeholder="database name",
+                            id="conn-db",
+                        )
+                    with Vertical(classes="modal-col-last"):
+                        yield Label("SSL Mode", classes="modal-label")
+                        ssl_val = (
+                            existing.ssl_mode
+                            if existing and existing.ssl_mode in _SSL_MODES
+                            else ""
+                        )
+                        yield Select[str](
+                            [
+                                ("Default", ""),
+                                ("disable", "disable"),
+                                ("allow", "allow"),
+                                ("prefer", "prefer"),
+                                ("require", "require"),
+                                ("verify-ca", "verify-ca"),
+                                ("verify-full", "verify-full"),
+                            ],
+                            value=ssl_val,
+                            allow_blank=False,
+                            id="conn-ssl-mode",
+                        )
+                with Horizontal(classes="modal-field-row"):
+                    with Vertical(classes="modal-col"):
+                        yield Label("Username", classes="modal-label")
+                        yield Input(
+                            value=existing.username if existing else "",
+                            placeholder="user",
+                            id="conn-user",
+                        )
+                    with Vertical(classes="modal-col-last"):
+                        yield Label("Password", classes="modal-label")
+                        pw_placeholder = (
+                            "leave empty to keep saved"
+                            if (existing and existing.save_password and self._fallback_password)
+                            else "password"
+                        )
+                        yield Input(
+                            value=existing.password if existing else "",
+                            password=True,
+                            placeholder=pw_placeholder,
+                            id="conn-password",
+                        )
+                with Horizontal(classes="modal-field-row"):
+                    with Vertical(classes="modal-col"):
+                        yield Checkbox(
+                            "Save password",
+                            value=existing.save_password if existing else False,
+                            id="conn-save-password",
+                        )
+                    with Vertical(classes="modal-col-last"):
+                        yield Checkbox(
+                            "Use SSH tunnel",
+                            value=existing.ssh_enabled if existing else False,
+                            id="conn-ssh-enabled",
+                        )
+                with Vertical(id="ssh-fields", classes="hidden"):
+                    with Horizontal(classes="modal-field-row"):
+                        with Vertical(classes="modal-col"):
+                            yield Label("SSH Host", classes="modal-label")
+                            yield Input(
+                                value=existing.ssh_host if existing else "",
+                                placeholder="bastion.example.com",
+                                id="conn-ssh-host",
+                            )
+                        with Vertical(classes="modal-col-last"):
+                            yield Label("SSH Port", classes="modal-label")
+                            ssh_port_val = (
+                                str(existing.ssh_port)
+                                if existing and existing.ssh_port
+                                else str(DEFAULT_SSH_PORT)
+                            )
+                            yield Input(
+                                value=ssh_port_val,
+                                placeholder=str(DEFAULT_SSH_PORT),
+                                id="conn-ssh-port",
+                            )
+                    with Horizontal(classes="modal-field-row"):
+                        with Vertical(classes="modal-col"):
+                            yield Label("SSH User", classes="modal-label")
+                            yield Input(
+                                value=existing.ssh_user if existing else "",
+                                placeholder="ubuntu",
+                                id="conn-ssh-user",
+                            )
+                        with Vertical(classes="modal-col-last"):
+                            yield Label("Identity File", classes="modal-label")
+                            yield Input(
+                                value=existing.ssh_key_path if existing else "",
+                                placeholder="~/.ssh/id_ed25519",
+                                id="conn-ssh-key",
+                            )
+                    yield Label("SSH Passphrase", classes="modal-label")
+                    ssh_pw_placeholder = (
                         "leave empty to keep saved"
-                        if (existing and existing.save_password and self._fallback_password)
-                        else "password"
+                        if (
+                            existing
+                            and existing.save_ssh_passphrase
+                            and self._fallback_ssh_passphrase
+                        )
+                        else "optional key passphrase"
                     )
                     yield Input(
-                        value=existing.password if existing else "",
+                        value=existing.ssh_passphrase if existing else "",
                         password=True,
-                        placeholder=pw_placeholder,
-                        id="conn-password",
+                        placeholder=ssh_pw_placeholder,
+                        id="conn-ssh-passphrase",
                     )
-            yield Checkbox(
-                "Save password in OS keyring",
-                value=existing.save_password if existing else False,
-                id="conn-save-password",
-            )
+                    yield Checkbox(
+                        "Save SSH passphrase in OS keyring",
+                        value=existing.save_ssh_passphrase if existing else False,
+                        id="conn-save-ssh-passphrase",
+                    )
 
         yield Static("", id="conn-status", classes="modal-status")
 
@@ -182,6 +250,7 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
 
     def on_mount(self) -> None:
         self._toggle_dialect_fields(str(self.query_one("#conn-dialect", Select).value))
+        self._toggle_ssh_fields(self.query_one("#conn-ssh-enabled", Checkbox).value)
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "conn-dialect":
@@ -192,6 +261,16 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
                 if not self._existing or self._existing.dialect != dialect:
                     port_input.value = str(DEFAULT_PORTS[dialect])
 
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id == "conn-ssh-enabled":
+            self._toggle_ssh_fields(event.value)
+            if event.value:
+                self.call_after_refresh(
+                    lambda: self.query_one("#conn-form-scroll", Vertical).scroll_end(
+                        animate=False
+                    )
+                )
+
     def _toggle_dialect_fields(self, dialect: str) -> None:
         sqlite_box = self.query_one("#sqlite-fields", Vertical)
         server_box = self.query_one("#server-fields", Vertical)
@@ -201,6 +280,13 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
         else:
             sqlite_box.add_class("hidden")
             server_box.remove_class("hidden")
+
+    def _toggle_ssh_fields(self, enabled: bool) -> None:
+        ssh_box = self.query_one("#ssh-fields", Vertical)
+        if enabled:
+            ssh_box.remove_class("hidden")
+        else:
+            ssh_box.add_class("hidden")
 
     def _build_profile(self) -> ConnectionProfile:
         dialect = str(self.query_one("#conn-dialect", Select).value)
@@ -232,6 +318,24 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
             if not password and save_password and self._fallback_password:
                 password = self._fallback_password
             ssl_mode = str(self.query_one("#conn-ssl-mode", Select).value)
+            ssh_enabled = self.query_one("#conn-ssh-enabled", Checkbox).value
+            ssh_host = self.query_one("#conn-ssh-host", Input).value.strip()
+            raw_ssh_port = self.query_one("#conn-ssh-port", Input).value.strip()
+            try:
+                ssh_port = int(raw_ssh_port) if raw_ssh_port else DEFAULT_SSH_PORT
+            except ValueError as exc:
+                raise ValueError("SSH port must be a number.") from exc
+            if ssh_enabled:
+                if not ssh_host:
+                    raise ValueError("SSH host is required when SSH tunnel is enabled.")
+                if not (1 <= ssh_port <= 65535):
+                    raise ValueError("SSH port must be between 1 and 65535.")
+            ssh_user = self.query_one("#conn-ssh-user", Input).value.strip()
+            ssh_key_path = self.query_one("#conn-ssh-key", Input).value.strip()
+            ssh_passphrase = self.query_one("#conn-ssh-passphrase", Input).value
+            save_ssh_passphrase = self.query_one("#conn-save-ssh-passphrase", Checkbox).value
+            if not ssh_passphrase and save_ssh_passphrase and self._fallback_ssh_passphrase:
+                ssh_passphrase = self._fallback_ssh_passphrase
             if not name:
                 name = database or host
             kwargs = {
@@ -244,11 +348,20 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
                 "password": password,
                 "save_password": save_password,
                 "ssl_mode": ssl_mode,
+                "ssh_enabled": ssh_enabled,
+                "ssh_host": ssh_host,
+                "ssh_port": ssh_port,
+                "ssh_user": ssh_user,
+                "ssh_key_path": ssh_key_path,
+                "ssh_passphrase": ssh_passphrase,
+                "save_ssh_passphrase": save_ssh_passphrase,
             }
         if self._existing:
             kwargs["id"] = self._existing.id
             if dialect == "sqlite":
                 kwargs["ssl_mode"] = ""
+                kwargs["ssh_enabled"] = False
+                kwargs["save_ssh_passphrase"] = False
         return ConnectionProfile(**kwargs)
 
     def _set_status(self, message: str, kind: str = "") -> None:
@@ -749,19 +862,25 @@ class DatabasePickerModal(_FilterListModal[str]):
         return item
 
 
-class PasswordPromptModal(BaseModal[tuple[str, bool] | None]):
-    """Dialog asking for a connection password at connect time."""
+class PasswordPromptModal(BaseModal[tuple[str, bool, str, bool] | None]):
+    """Dialog asking for a connection password (and optional SSH passphrase) at connect time."""
 
-    def __init__(self, profile: ConnectionProfile) -> None:
+    def __init__(
+        self,
+        profile: ConnectionProfile,
+        *,
+        prompt_ssh_passphrase: bool = False,
+    ) -> None:
         super().__init__(f"Password: {profile.name}")
         self._profile = profile
+        self._prompt_ssh_passphrase = prompt_ssh_passphrase
 
     def compose_body(self) -> ComposeResult:
         p = self._profile
-        yield Static(
-            Text(f"{p.dialect}://{p.username}@{p.host}:{p.port}/{p.database}"),
-            classes="modal-meta",
-        )
+        target = f"{p.dialect}://{p.username}@{p.host}:{p.port}/{p.database}"
+        if p.uses_ssh_tunnel:
+            target += f" (via SSH {p.ssh_host}:{p.ssh_port})"
+        yield Static(Text(target), classes="modal-meta")
         yield Label("Password", classes="modal-label")
         yield Input(password=True, placeholder="Enter password", id="prompt-password")
         yield Checkbox(
@@ -769,6 +888,18 @@ class PasswordPromptModal(BaseModal[tuple[str, bool] | None]):
             value=False,
             id="prompt-save-password",
         )
+        if self._prompt_ssh_passphrase:
+            yield Label("SSH Passphrase (optional)", classes="modal-label")
+            yield Input(
+                password=True,
+                placeholder="Key passphrase if encrypted",
+                id="prompt-ssh-passphrase",
+            )
+            yield Checkbox(
+                "Save SSH passphrase in OS keyring",
+                value=False,
+                id="prompt-save-ssh-passphrase",
+            )
 
     def compose_buttons(self) -> ComposeResult:
         yield Button("Cancel", id="btn-pw-cancel")
@@ -780,10 +911,15 @@ class PasswordPromptModal(BaseModal[tuple[str, bool] | None]):
     def _submit(self) -> None:
         password = self.query_one("#prompt-password", Input).value
         save = self.query_one("#prompt-save-password", Checkbox).value
-        self.dismiss((password, save))
+        ssh_pw = ""
+        save_ssh = False
+        if self._prompt_ssh_passphrase:
+            ssh_pw = self.query_one("#prompt-ssh-passphrase", Input).value
+            save_ssh = self.query_one("#prompt-save-ssh-passphrase", Checkbox).value
+        self.dismiss((password, save, ssh_pw, save_ssh))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "prompt-password":
+        if event.input.id in ("prompt-password", "prompt-ssh-passphrase"):
             self._submit()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
