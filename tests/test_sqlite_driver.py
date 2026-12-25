@@ -455,3 +455,45 @@ def test_sqlite_manual_transaction_isolation_commit_rollback_and_export(tmp_path
     finally:
         session.close()
         primary.close()
+
+
+def test_sqlite_extended_objects_trigger_ddl_and_sessions_unsupported(tmp_path: Path) -> None:
+    from carinasql.db import SchemaObject
+
+    db_path = tmp_path / "triggers.db"
+    driver = create_driver(ConnectionProfile(name="t", dialect="sqlite", file_path=str(db_path)))
+    driver.connect()
+    try:
+        driver.execute_ddl("CREATE TABLE items (id INTEGER PRIMARY KEY, updated_at TEXT)")
+        driver.execute_ddl(
+            "CREATE TRIGGER trg_items_touch AFTER INSERT ON items "
+            "BEGIN UPDATE items SET updated_at = 'now' WHERE id = NEW.id; END"
+        )
+        objs = driver.list_extended_objects("main")
+        assert len(objs) == 1
+        trg = objs[0]
+        assert trg.object_type == "trigger"
+        assert trg.name == "trg_items_touch"
+        assert trg.table_name == "items"
+
+        ddl = driver.get_object_ddl(trg)
+        assert "CREATE TRIGGER trg_items_touch" in ddl
+        assert ddl.endswith(";")
+
+        missing = driver.get_object_ddl(
+            SchemaObject(schema="main", name="missing_trg", object_type="trigger")
+        )
+        assert "No DDL available" in missing
+
+        seq_fallback = driver.get_object_ddl(
+            SchemaObject(schema="main", name="seq_x", object_type="sequence")
+        )
+        assert "No DDL available" in seq_fallback
+
+        assert driver.supports_sessions is False
+        with pytest.raises(DatabaseError, match="not supported"):
+            driver.list_sessions()
+        with pytest.raises(DatabaseError, match="not supported"):
+            driver.cancel_session(1)
+    finally:
+        driver.close()

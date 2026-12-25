@@ -16,7 +16,13 @@ from textual.widgets import Button, Footer, Header, Static, TabbedContent, TabPa
 
 from carinasql import APP_NAME, __version__
 from carinasql.config import ConnectionProfile, ConnectionStore
-from carinasql.db import DatabaseDriver, DatabaseError, TableObject, create_driver
+from carinasql.db import (
+    DatabaseDriver,
+    DatabaseError,
+    SchemaObject,
+    TableObject,
+    create_driver,
+)
 from carinasql.sql_complete import ForeignKeyRef, SchemaCatalog
 from carinasql.sql_utils import sanitize_dom_id
 from carinasql.state import (
@@ -33,8 +39,10 @@ from carinasql.ui.modals import (
     ConfirmSqlModal,
     ConnectionModal,
     DatabasePickerModal,
+    ObjectDdlModal,
     PasswordPromptModal,
     QuickJumpModal,
+    SessionsModal,
     TransactionPromptModal,
 )
 from carinasql.ui.sidebar import NodeKey, SchemaSnapshot, Sidebar
@@ -122,6 +130,7 @@ class CarinaApp(App[None]):
         self.profiles: dict[str, ConnectionProfile] = {}
         self.catalogs: dict[DbKey, SchemaCatalog] = {}
         self.schema_objects: dict[DbKey, dict[str, list[TableObject]]] = {}
+        self.extended_objects: dict[DbKey, dict[str, list[SchemaObject]]] = {}
         self._opening_dbs: set[DbKey] = set()
         self._tab_order: list[str] = []
         self._query_counter = 0
@@ -377,6 +386,8 @@ class CarinaApp(App[None]):
             self.catalogs.pop(key, None)
         for key in [k for k in self.schema_objects if k[0] == connection_id]:
             self.schema_objects.pop(key, None)
+        for key in [k for k in self.extended_objects if k[0] == connection_id]:
+            self.extended_objects.pop(key, None)
         self.server_databases.pop(connection_id, None)
         return old_drivers
 
@@ -780,18 +791,25 @@ class CarinaApp(App[None]):
     async def _introspect_driver(
         self,
         driver: DatabaseDriver,
-    ) -> dict[str, list[TableObject]]:
+    ) -> tuple[dict[str, list[TableObject]], dict[str, list[SchemaObject]]]:
         schema_names = await asyncio.to_thread(driver.list_schemas)
         schema_map: dict[str, list[TableObject]] = {}
+        ext_map: dict[str, list[SchemaObject]] = {}
         for schema_name in schema_names:
             objs = await asyncio.to_thread(driver.list_objects, schema_name)
             schema_map[schema_name] = objs
-        return schema_map
+            try:
+                ext_objs = await asyncio.to_thread(driver.list_extended_objects, schema_name)
+            except DatabaseError:
+                ext_objs = []
+            ext_map[schema_name] = ext_objs
+        return schema_map, ext_map
 
     async def refresh_sidebar(self, *, focus_key: NodeKey | None = None) -> None:
         snapshots: list[SchemaSnapshot] = []
         catalog_tasks = []
         active_objects: dict[DbKey, dict[str, list[TableObject]]] = {}
+        active_extended: dict[DbKey, dict[str, list[SchemaObject]]] = {}
         for conn_id, primary in list(self.drivers.items()):
             profile = self.profiles[conn_id]
             try:
@@ -832,6 +850,7 @@ class CarinaApp(App[None]):
                         return_exceptions=True,
                     )
                     database_schemas: dict[str, dict[str, list[TableObject]]] = {}
+                    database_ext_schemas: dict[str, dict[str, list[SchemaObject]]] = {}
                     for (db_key, db_drv), res in zip(open_entries, results, strict=True):
                         if isinstance(res, DatabaseError):
                             self.notify(
@@ -841,10 +860,15 @@ class CarinaApp(App[None]):
                             continue
                         if isinstance(res, BaseException):
                             raise res
-                        database_schemas[db_key[1]] = res
-                        active_objects[db_key] = res
-                        self._seed_catalog(db_key, res)
-                        catalog_tasks.append(self._load_catalog_columns(db_key, db_drv, res))
+                        schema_map, ext_map = res
+                        database_schemas[db_key[1]] = schema_map
+                        database_ext_schemas[db_key[1]] = ext_map
+                        active_objects[db_key] = schema_map
+                        active_extended[db_key] = ext_map
+                        self._seed_catalog(db_key, schema_map)
+                        catalog_tasks.append(
+                            self._load_catalog_columns(db_key, db_drv, schema_map)
+                        )
 
                     snapshots.append(
                         SchemaSnapshot(
@@ -852,16 +876,19 @@ class CarinaApp(App[None]):
                             connected=True,
                             databases=databases,
                             database_schemas=database_schemas,
+                            database_extended_schemas=database_ext_schemas,
                         )
                     )
                 else:
-                    schema_map = await self._introspect_driver(primary)
+                    schema_map, ext_map = await self._introspect_driver(primary)
                     db_key = (conn_id, "")
                     active_objects[db_key] = schema_map
+                    active_extended[db_key] = ext_map
                     snapshots.append(
                         SchemaSnapshot(
                             profile=profile,
                             schemas=schema_map,
+                            extended_schemas=ext_map,
                             connected=True,
                         )
                     )
@@ -871,6 +898,7 @@ class CarinaApp(App[None]):
                 self.notify(f"Introspection failed for {profile.name}: {exc}", severity="error")
 
         self.schema_objects = active_objects
+        self.extended_objects = active_extended
         for conn_id, profile in self.profiles.items():
             if conn_id not in self.drivers:
                 snapshots.append(SchemaSnapshot(profile=profile, schemas={}, connected=False))
@@ -1386,6 +1414,7 @@ class CarinaApp(App[None]):
         await asyncio.to_thread(_close_unique_drivers, [drv])
         self.catalogs.pop(key, None)
         self.schema_objects.pop(key, None)
+        self.extended_objects.pop(key, None)
         await self._close_tabs_matching(connection_id, database=database)
         await self.refresh_sidebar(focus_key=("database", connection_id, database, "", database))
         self.save_workspace()
@@ -1512,6 +1541,82 @@ class CarinaApp(App[None]):
     ) -> None:
         self.action_quick_jump()
 
+    async def open_object_ddl(
+        self,
+        connection_id: str,
+        obj: SchemaObject,
+        *,
+        database: str = "",
+    ) -> None:
+        driver = self._get_driver(connection_id, database)
+        if driver is None:
+            self.notify("Database connection is not open.", severity="error")
+            return
+        try:
+            ddl = await asyncio.to_thread(driver.get_object_ddl, obj)
+        except DatabaseError as exc:
+            self.notify(f"Could not load DDL for '{obj.name}': {exc}", severity="error")
+            return
+        type_label = obj.object_type.replace("_", " ").title()
+        scope = f"{database}/{obj.schema}.{obj.name}" if database else f"{obj.schema}.{obj.name}"
+        subtitle = f"{driver.profile.name} | {scope}"
+        if obj.object_type == "trigger" and obj.table_name:
+            subtitle += f" on {obj.table_name}"
+        elif obj.object_type in ("function", "procedure") and obj.signature:
+            subtitle += f" ({obj.signature})"
+
+        def _on_close(action: Literal["query"] | None) -> None:
+            if action == "query":
+                self.run_worker(
+                    self.open_query_tab(connection_id, initial_sql=ddl, database=database),
+                    exclusive=False,
+                )
+
+        self.push_screen(
+            ObjectDdlModal(f"{type_label}: {obj.name}", ddl, subtitle=subtitle),
+            _on_close,
+        )
+
+    async def open_object_ddl_in_query(
+        self,
+        connection_id: str,
+        obj: SchemaObject,
+        *,
+        database: str = "",
+    ) -> None:
+        driver = self._get_driver(connection_id, database)
+        if driver is None:
+            self.notify("Database connection is not open.", severity="error")
+            return
+        try:
+            ddl = await asyncio.to_thread(driver.get_object_ddl, obj)
+        except DatabaseError as exc:
+            self.notify(f"Could not load DDL for '{obj.name}': {exc}", severity="error")
+            return
+        await self.open_query_tab(connection_id, initial_sql=ddl, database=database)
+
+    def open_sessions_modal(self, connection_id: str) -> None:
+        driver = self.drivers.get(connection_id)
+        profile = self.profiles.get(connection_id)
+        if driver is None or profile is None:
+            self.notify("Connection is not active.", severity="error")
+            return
+        if not driver.supports_sessions:
+            self.notify(
+                f"Active sessions are not supported for {driver.dialect}.",
+                severity="warning",
+            )
+            return
+        self.push_screen(
+            SessionsModal(
+                profile=profile,
+                load_sessions=driver.list_sessions,
+                cancel_session=lambda pid, terminate: driver.cancel_session(
+                    pid, terminate=terminate
+                ),
+            )
+        )
+
     async def on_sidebar_table_open_requested(
         self, event: Sidebar.TableOpenRequested
     ) -> None:
@@ -1522,6 +1627,11 @@ class CarinaApp(App[None]):
             object_type=event.object_type,
             database=event.database,
         )
+
+    async def on_sidebar_extended_object_selected(
+        self, event: Sidebar.ExtendedObjectSelected
+    ) -> None:
+        await self.open_object_ddl(event.connection_id, event.obj, database=event.database)
 
     def on_sidebar_object_actions_requested(
         self, event: Sidebar.ObjectActionsRequested

@@ -13,6 +13,7 @@ from carinasql.db.base import (
     DatabaseError,
     ForeignKeyInfo,
     IndexInfo,
+    SchemaObject,
     TableObject,
     TransactionState,
 )
@@ -191,6 +192,48 @@ class SQLiteDriver(DatabaseDriver):
                 ).fetchone()
                 if not row or not row[0]:
                     return f"-- No DDL available for {norm_schema}.{table}"
+                return str(row[0]).strip() + ";"
+            except sqlite3.Error as exc:
+                raise DatabaseError(str(exc)) from exc
+
+    def list_extended_objects(self, schema: str) -> list[SchemaObject]:
+        norm_schema = self._normalize_schema(schema)
+        with self._lock:
+            conn = self._require_conn()
+            q_schema = quote_ident(norm_schema, self.dialect)
+            try:
+                rows = conn.execute(
+                    f"SELECT name, tbl_name FROM {q_schema}.sqlite_master "
+                    "WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' "
+                    "ORDER BY name"
+                ).fetchall()
+                return [
+                    SchemaObject(
+                        schema=norm_schema,
+                        name=str(name),
+                        object_type="trigger",
+                        table_name=str(tbl or ""),
+                    )
+                    for name, tbl in rows
+                ]
+            except sqlite3.Error as exc:
+                raise DatabaseError(str(exc)) from exc
+
+    def get_object_ddl(self, obj: SchemaObject) -> str:
+        if obj.object_type != "trigger":
+            return super().get_object_ddl(obj)
+        norm_schema = self._normalize_schema(obj.schema)
+        with self._lock:
+            conn = self._require_conn()
+            q_schema = quote_ident(norm_schema, self.dialect)
+            try:
+                row = conn.execute(
+                    f"SELECT sql FROM {q_schema}.sqlite_master "
+                    "WHERE type = 'trigger' AND name = ?",
+                    (obj.name,),
+                ).fetchone()
+                if not row or not row[0]:
+                    return f"-- No DDL available for {norm_schema}.{obj.name}"
                 return str(row[0]).strip() + ";"
             except sqlite3.Error as exc:
                 raise DatabaseError(str(exc)) from exc

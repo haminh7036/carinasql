@@ -12,10 +12,12 @@ from carinasql.db.base import (
     DriverNotInstalledError,
     ForeignKeyInfo,
     IndexInfo,
+    SchemaObject,
+    SessionInfo,
     TableObject,
     TransactionState,
 )
-from carinasql.sql_utils import qualify_table, quote_ident
+from carinasql.sql_utils import build_cancel_session_statement, qualify_table, quote_ident
 
 
 def _import_psycopg() -> Any:
@@ -31,6 +33,7 @@ def _import_psycopg() -> Any:
 class PostgresDriver(DatabaseDriver):
     dialect = "postgresql"
     supports_multi_database = True
+    supports_sessions = True
 
     def __init__(self, profile: Any, *, tunnel: Any = None) -> None:
         super().__init__(profile)
@@ -431,3 +434,278 @@ class PostgresDriver(DatabaseDriver):
                 f"ON UPDATE {fk.on_update} ON DELETE {fk.on_delete}"
             )
         return f"CREATE TABLE {qualified} (\n" + ",\n".join(lines) + "\n);"
+
+    def list_extended_objects(self, schema: str) -> list[SchemaObject]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                objects: list[SchemaObject] = []
+                with self._cursor(conn) as cur:
+                    cur.execute(
+                        "SELECT matviewname FROM pg_matviews "
+                        "WHERE schemaname = %s ORDER BY matviewname",
+                        (schema,),
+                    )
+                    for (name,) in cur.fetchall():
+                        objects.append(
+                            SchemaObject(
+                                schema=schema,
+                                name=str(name),
+                                object_type="materialized_view",
+                            )
+                        )
+                    cur.execute(
+                        "SELECT p.oid::text, p.proname, p.prokind, "
+                        "pg_get_function_identity_arguments(p.oid) "
+                        "FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = %s AND p.prokind IN ('f', 'p') "
+                        "ORDER BY p.prokind, p.proname, p.oid",
+                        (schema,),
+                    )
+                    for oid, name, prokind, sig in cur.fetchall():
+                        objects.append(
+                            SchemaObject(
+                                schema=schema,
+                                name=str(name),
+                                object_type="procedure" if str(prokind) == "p" else "function",
+                                signature=str(sig or ""),
+                                specific_name=str(oid),
+                            )
+                        )
+                    cur.execute(
+                        "SELECT t.oid::text, t.tgname, c.relname "
+                        "FROM pg_trigger t "
+                        "JOIN pg_class c ON c.oid = t.tgrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = %s AND NOT t.tgisinternal "
+                        "ORDER BY t.tgname, c.relname",
+                        (schema,),
+                    )
+                    for oid, name, tbl_name in cur.fetchall():
+                        objects.append(
+                            SchemaObject(
+                                schema=schema,
+                                name=str(name),
+                                object_type="trigger",
+                                table_name=str(tbl_name or ""),
+                                specific_name=str(oid),
+                            )
+                        )
+                    cur.execute(
+                        "SELECT sequencename FROM pg_sequences "
+                        "WHERE schemaname = %s ORDER BY sequencename",
+                        (schema,),
+                    )
+                    for (name,) in cur.fetchall():
+                        objects.append(
+                            SchemaObject(
+                                schema=schema,
+                                name=str(name),
+                                object_type="sequence",
+                            )
+                        )
+                self._commit_after_select(conn)
+                return objects
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def _ensure_semicolon(self, ddl: str) -> str:
+        text = ddl.strip()
+        return text if text.endswith(";") else f"{text};"
+
+    def get_object_ddl(self, obj: SchemaObject) -> str:
+        qualified = qualify_table(obj.schema, obj.name, self.dialect)
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                if obj.object_type == "materialized_view":
+                    with self._cursor(conn) as cur:
+                        cur.execute(
+                            "SELECT definition FROM pg_matviews "
+                            "WHERE schemaname = %s AND matviewname = %s",
+                            (obj.schema, obj.name),
+                        )
+                        row = cur.fetchone()
+                    self._commit_after_select(conn)
+                    if not row or not row[0]:
+                        return f"-- No DDL available for {qualified}"
+                    definition = str(row[0]).strip().rstrip(";")
+                    return f"CREATE MATERIALIZED VIEW {qualified} AS\n{definition};"
+
+                if obj.object_type in ("function", "procedure"):
+                    oid = obj.specific_name
+                    if not oid:
+                        with self._cursor(conn) as cur:
+                            cur.execute(
+                                "SELECT p.oid::text FROM pg_proc p "
+                                "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                                "WHERE n.nspname = %s AND p.proname = %s "
+                                "ORDER BY p.oid LIMIT 1",
+                                (obj.schema, obj.name),
+                            )
+                            oid_row = cur.fetchone()
+                        self._commit_after_select(conn)
+                        if not oid_row or not oid_row[0]:
+                            return f"-- No DDL available for {qualified}"
+                        oid = str(oid_row[0])
+                    try:
+                        with self._cursor(conn) as cur:
+                            cur.execute("SELECT pg_get_functiondef(%s::oid)", (oid,))
+                            row = cur.fetchone()
+                        self._commit_after_select(conn)
+                        if row and row[0]:
+                            return self._ensure_semicolon(str(row[0]))
+                    except Exception:
+                        # C/internal routines raise in pg_get_functiondef; fall back to signature.
+                        self._rollback_quietly()
+                        with self._cursor(conn) as cur:
+                            cur.execute(
+                                "SELECT p.proname, p.prokind, l.lanname, "
+                                "pg_get_function_arguments(p.oid), "
+                                "pg_get_function_result(p.oid) "
+                                "FROM pg_proc p "
+                                "JOIN pg_language l ON l.oid = p.prolang "
+                                "WHERE p.oid = %s::oid",
+                                (oid,),
+                            )
+                            meta = cur.fetchone()
+                        self._commit_after_select(conn)
+                        if meta:
+                            kind = "PROCEDURE" if str(meta[1]) == "p" else "FUNCTION"
+                            args = str(meta[3] or "")
+                            ret = f" RETURNS {meta[4]}" if meta[4] else ""
+                            return f"-- {kind} {qualified}({args}){ret} [language: {meta[2]}]"
+                    return f"-- No DDL available for {qualified}"
+
+                if obj.object_type == "trigger":
+                    with self._cursor(conn) as cur:
+                        if obj.specific_name:
+                            cur.execute(
+                                "SELECT pg_get_triggerdef(%s::oid, true)",
+                                (obj.specific_name,),
+                            )
+                        elif obj.table_name:
+                            cur.execute(
+                                "SELECT pg_get_triggerdef(t.oid, true) "
+                                "FROM pg_trigger t "
+                                "JOIN pg_class c ON c.oid = t.tgrelid "
+                                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                                "WHERE n.nspname = %s AND t.tgname = %s AND c.relname = %s "
+                                "AND NOT t.tgisinternal LIMIT 1",
+                                (obj.schema, obj.name, obj.table_name),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT pg_get_triggerdef(t.oid, true) "
+                                "FROM pg_trigger t "
+                                "JOIN pg_class c ON c.oid = t.tgrelid "
+                                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                                "WHERE n.nspname = %s AND t.tgname = %s "
+                                "AND NOT t.tgisinternal LIMIT 1",
+                                (obj.schema, obj.name),
+                            )
+                        row = cur.fetchone()
+                    self._commit_after_select(conn)
+                    if not row or not row[0]:
+                        return f"-- No DDL available for {qualified}"
+                    return self._ensure_semicolon(str(row[0]))
+
+                if obj.object_type == "sequence":
+                    with self._cursor(conn) as cur:
+                        cur.execute(
+                            "SELECT data_type, start_value, min_value, max_value, "
+                            "increment_by, cycle, cache_size, last_value "
+                            "FROM pg_sequences "
+                            "WHERE schemaname = %s AND sequencename = %s",
+                            (obj.schema, obj.name),
+                        )
+                        row = cur.fetchone()
+                    self._commit_after_select(conn)
+                    if not row:
+                        return f"-- No DDL available for {qualified}"
+                    dtype, start_v, min_v, max_v, inc, cycle, cache, last_v = row
+                    ddl = (
+                        f"CREATE SEQUENCE {qualified}\n"
+                        f"    AS {dtype}\n"
+                        f"    INCREMENT BY {inc}\n"
+                        f"    MINVALUE {min_v}\n"
+                        f"    MAXVALUE {max_v}\n"
+                        f"    START WITH {start_v}\n"
+                        f"    CACHE {cache}\n"
+                        f"    {'CYCLE' if cycle else 'NO CYCLE'};"
+                    )
+                    if last_v is not None:
+                        ddl += f"\n-- last_value: {last_v}"
+                    return ddl
+                return super().get_object_ddl(obj)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def list_sessions(self) -> list[SessionInfo]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    cur.execute(
+                        "SELECT pid, "
+                        "COALESCE(usename, ''), "
+                        "COALESCE(datname, ''), "
+                        "COALESCE(state, ''), "
+                        "COALESCE(date_trunc('second', clock_timestamp() - query_start)::text, ''), "
+                        "COALESCE(query, ''), "
+                        "COALESCE(client_addr::text, ''), "
+                        "(pid = pg_backend_pid()) "
+                        "FROM pg_stat_activity "
+                        "WHERE backend_type = 'client backend' "
+                        "ORDER BY (state = 'active') DESC, query_start ASC NULLS LAST, pid ASC"
+                    )
+                    sessions = [
+                        SessionInfo(
+                            pid=int(row[0]),
+                            user=str(row[1]),
+                            database=str(row[2]),
+                            state=str(row[3]),
+                            duration=str(row[4]),
+                            query=str(row[5]),
+                            client_addr=str(row[6]),
+                            is_current=bool(row[7]),
+                        )
+                        for row in cur.fetchall()
+                    ]
+                self._commit_after_select(conn)
+                return sessions
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def cancel_session(self, pid: int, *, terminate: bool = False) -> str:
+        self._require_writable()
+        sql, _ = build_cancel_session_statement(self.dialect, pid, terminate=terminate)
+        session_id = int(pid)
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    cur.execute(sql, (session_id,))
+                    row = cur.fetchone()
+                self._commit_after_select(conn)
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+        ok = bool(row and row[0])
+        if ok:
+            return (
+                f"Terminated session {session_id}."
+                if terminate
+                else f"Cancelled query on session {session_id}."
+            )
+        verb = "terminated" if terminate else "cancelled"
+        return (
+            f"Session {session_id} could not be {verb} "
+            "(already finished or insufficient privileges)."
+        )

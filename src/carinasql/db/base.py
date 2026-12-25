@@ -69,11 +69,42 @@ class ForeignKeyInfo:
     ref_schema: str = ""
 
 
+ExtendedObjectType = Literal[
+    "materialized_view",
+    "trigger",
+    "function",
+    "procedure",
+    "sequence",
+]
+
+
 @dataclass(slots=True)
 class TableObject:
     schema: str
     name: str
     object_type: Literal["table", "view"]
+
+
+@dataclass(slots=True)
+class SchemaObject:
+    schema: str
+    name: str
+    object_type: ExtendedObjectType
+    table_name: str = ""
+    signature: str = ""
+    specific_name: str = ""
+
+
+@dataclass(slots=True)
+class SessionInfo:
+    pid: int
+    user: str
+    database: str
+    state: str
+    duration: str
+    query: str
+    client_addr: str = ""
+    is_current: bool = False
 
 
 @dataclass(slots=True)
@@ -115,6 +146,7 @@ class DatabaseDriver(ABC):
 
     dialect: str
     supports_multi_database: bool = False
+    supports_sessions: bool = False
 
     def __init__(self, profile: ConnectionProfile) -> None:
         self.profile = profile
@@ -284,6 +316,23 @@ class DatabaseDriver(ABC):
     @abstractmethod
     def get_ddl(self, schema: str, table: str) -> str:
         """Return CREATE statement DDL for the given table or view."""
+
+    def list_extended_objects(self, schema: str) -> list[SchemaObject]:
+        """List dialect-supported routines, triggers, materialized views, and sequences."""
+        return []
+
+    def get_object_ddl(self, obj: SchemaObject) -> str:
+        """Return read-only DDL/definition text for an extended schema object."""
+        qualified = qualify_table(self._normalize_schema(obj.schema), obj.name, self.dialect)
+        return f"-- No DDL available for {qualified}"
+
+    def list_sessions(self) -> list[SessionInfo]:
+        """Return active client sessions/processes when supported by the dialect."""
+        raise DatabaseError(f"Active sessions are not supported for {self.dialect}.")
+
+    def cancel_session(self, pid: int, *, terminate: bool = False) -> str:
+        """Cancel a running query or terminate a backend session by ID."""
+        raise DatabaseError(f"Session cancellation is not supported for {self.dialect}.")
 
     def list_all_columns(self, schema: str) -> dict[str, list[str]]:
         """Return mapping of object name -> ordered column names for a schema."""

@@ -7,6 +7,7 @@ import re
 import pytest
 
 from carinasql.sql_utils import (
+    build_cancel_session_statement,
     build_create_database_statement,
     build_delete_statement,
     build_drop_database_statement,
@@ -339,3 +340,28 @@ def test_format_sql_via_sqlglot() -> None:
 
     with pytest.raises(ValueError):
         format_sql("SELECT FROM WHERE (((", dialect="sqlite")
+
+
+def test_build_cancel_session_statement() -> None:
+    assert build_cancel_session_statement("postgresql", 42) == (
+        "SELECT pg_cancel_backend(%s)",
+        "SELECT pg_cancel_backend(42);",
+    )
+    assert build_cancel_session_statement("postgresql", 42, terminate=True) == (
+        "SELECT pg_terminate_backend(%s)",
+        "SELECT pg_terminate_backend(42);",
+    )
+    assert build_cancel_session_statement("mysql", 108) == (
+        "KILL QUERY 108",
+        "KILL QUERY 108;",
+    )
+    assert build_cancel_session_statement("mysql", 108, terminate=True) == (
+        "KILL CONNECTION 108",
+        "KILL CONNECTION 108;",
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        build_cancel_session_statement("postgresql", 0)
+    with pytest.raises(ValueError, match="positive integer"):
+        build_cancel_session_statement("mysql", True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not supported"):
+        build_cancel_session_statement("sqlite", 5)

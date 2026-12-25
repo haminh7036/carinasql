@@ -9,12 +9,12 @@ Engineering conventions and architecture reference for CarinaSQL.
 - `src/carinasql/ssh.py`: `SshTunnel` (`asyncssh` local port forwarding on a background asyncio thread) and `create_ssh_tunnel()`.
 - `src/carinasql/state.py`: `SavedTab`, `WorkspaceState` (including pane dimensions), `WorkspaceStore`, `HistoryStore` (mode `0o600`).
 - `src/carinasql/sql_complete.py`: `SchemaCatalog`, `ForeignKeyRef`, `CompletionItem`, `sqlglot`-backed SQL autocomplete engine (CTEs, subqueries, multi-line clauses, comment/string suppression, FK `JOIN ... ON`).
-- `src/carinasql/sql_utils.py`: dialect quoting, parameterized `UPDATE`/`DELETE`/`INSERT` and DDL builders, `LEADING_COMMENTS_RE`, `sqlglot_dialect_name()`, `format_sql()`, `build_explain_statement()`, `format_sql_export_literal()`, DOM ID helper, cell formatting.
-- `src/carinasql/db/base.py`: `DatabaseDriver` ABC, `QueryCancelledError`, `ResultSet`, shared lock/transaction/pagination/query/staged-write/export/tunnel lifecycle logic, normalized `DatabaseError`.
-- `src/carinasql/db/{sqlite,postgres,mysql}.py`: dialect-specific connection setup, cancellation, and schema introspection (with shared `_query_foreign_keys()` on PostgreSQL/MySQL).
+- `src/carinasql/sql_utils.py`: dialect quoting, parameterized `UPDATE`/`DELETE`/`INSERT` and DDL builders, `LEADING_COMMENTS_RE`, `sqlglot_dialect_name()`, `format_sql()`, `build_explain_statement()`, `build_cancel_session_statement()`, `format_sql_export_literal()`, DOM ID helper, cell formatting.
+- `src/carinasql/db/base.py`: `DatabaseDriver` ABC, `QueryCancelledError`, `ResultSet`, `SchemaObject`, `SessionInfo`, shared lock/transaction/pagination/query/staged-write/export/tunnel lifecycle logic, normalized `DatabaseError`.
+- `src/carinasql/db/{sqlite,postgres,mysql}.py`: dialect-specific connection setup, cancellation, schema introspection (extended objects and shared `_query_foreign_keys()` on PostgreSQL/MySQL), and active sessions (`list_sessions()`, `cancel_session()`).
 - `src/carinasql/db/demo.py`: sample SQLite DB generator for `carinasql --demo`.
 - `src/carinasql/ui/app.tcss`: single source of truth for colors, spacing, borders, and global widget overrides.
-- `src/carinasql/ui/modals.py`: `BaseModal` template and all dialogs (including `ExportModal`, `ObjectActionsModal`, `SqlNameModal`).
+- `src/carinasql/ui/modals.py`: `BaseModal` template and all dialogs (including `ExportModal`, `ObjectActionsModal`, `SqlNameModal`, `ObjectDdlModal`, `SessionsModal`).
 - `src/carinasql/ui/sidebar.py`: schema tree (`guide_depth = 2`) and connection actions.
 - `src/carinasql/ui/sidebar_actions.py`: sidebar object action menu and DDL workflows operating on `CarinaApp`.
 - `src/carinasql/ui/splitter.py`: `PaneSplitter` draggable 1-cell divider for resizing adjacent panes.

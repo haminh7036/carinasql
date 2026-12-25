@@ -376,6 +376,30 @@ def build_drop_database_statement(dialect: str, database: str) -> tuple[str, str
     return sql, f"{sql};"
 
 
+def build_cancel_session_statement(
+    dialect: str,
+    pid: int,
+    *,
+    terminate: bool = False,
+) -> tuple[str, str]:
+    """Build dialect-specific query cancel or session termination SQL and preview."""
+    if isinstance(pid, bool):
+        raise ValueError("Session ID must be a positive integer.")
+    try:
+        session_id = int(pid)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Session ID must be a positive integer.") from exc
+    if session_id <= 0:
+        raise ValueError("Session ID must be a positive integer.")
+    if dialect == "postgresql":
+        func = "pg_terminate_backend" if terminate else "pg_cancel_backend"
+        return (f"SELECT {func}(%s)", f"SELECT {func}({session_id});")
+    if dialect == "mysql":
+        kind = "CONNECTION" if terminate else "QUERY"
+        return (f"KILL {kind} {session_id}", f"KILL {kind} {session_id};")
+    raise ValueError(f"Session cancellation is not supported for {dialect}.")
+
+
 def build_select_template(
     dialect: str,
     schema: str | None,

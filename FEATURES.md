@@ -13,6 +13,8 @@
 
 - Multi-tab workspace: open multiple table/view tabs and multiple SQL editor tabs simultaneously, each keeping independent filter, sort, pagination, editor text, history, and result state.
 - Per-table sub-tabs: `Data`, `Columns`, `Indexes`, `Foreign Keys`, and `DDL`.
+- Extended schema object browsing in collapsible non-empty sidebar groups: triggers (SQLite, PostgreSQL, MySQL), functions and procedures (PostgreSQL, MySQL), materialized views and sequences (PostgreSQL), with read-only DDL viewing and open-in-SQL support.
+- Active sessions / processlist viewer (`pg_stat_activity` on PostgreSQL, `SHOW FULL PROCESSLIST` on MySQL) from the connection action menu, with refresh, full query view, and confirmed cancel query / kill session actions (disabled when `read_only` is enabled).
 - Paginated table browsing with column-header sort toggle (`ASC` / `DESC` / none), `WHERE` filter autocomplete, and configurable page size (`50` / `100` / `250` / `500`).
 - Keyboard-driven focus cycling (`F6` / `Ctrl+G`) and resizable sidebar width / query editor split (mouse drag or `Alt+Left`/`Alt+Right`, `Ctrl+Up`/`Ctrl+Down`).
 

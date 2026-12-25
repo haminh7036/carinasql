@@ -13,10 +13,12 @@ from carinasql.db.base import (
     DriverNotInstalledError,
     ForeignKeyInfo,
     IndexInfo,
+    SchemaObject,
+    SessionInfo,
     TableObject,
     TransactionState,
 )
-from carinasql.sql_utils import qualify_table
+from carinasql.sql_utils import build_cancel_session_statement, qualify_table
 
 _MYSQL_SYSTEM_SCHEMAS = frozenset(
     {"information_schema", "mysql", "performance_schema", "sys"}
@@ -35,6 +37,7 @@ def _import_pymysql() -> Any:
 
 class MySQLDriver(DatabaseDriver):
     dialect = "mysql"
+    supports_sessions = True
 
     def __init__(self, profile: Any, *, tunnel: Any = None) -> None:
         super().__init__(profile)
@@ -375,3 +378,152 @@ class MySQLDriver(DatabaseDriver):
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
+
+    def list_extended_objects(self, schema: str) -> list[SchemaObject]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                objects: list[SchemaObject] = []
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE "
+                        "FROM information_schema.TRIGGERS "
+                        "WHERE TRIGGER_SCHEMA = %s "
+                        "ORDER BY TRIGGER_NAME",
+                        (schema,),
+                    )
+                    for name, tbl_name in cur.fetchall():
+                        objects.append(
+                            SchemaObject(
+                                schema=schema,
+                                name=str(name),
+                                object_type="trigger",
+                                table_name=str(tbl_name or ""),
+                            )
+                        )
+                    cur.execute(
+                        "SELECT ROUTINE_NAME, ROUTINE_TYPE "
+                        "FROM information_schema.ROUTINES "
+                        "WHERE ROUTINE_SCHEMA = %s "
+                        "AND ROUTINE_TYPE IN ('FUNCTION', 'PROCEDURE') "
+                        "ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
+                        (schema,),
+                    )
+                    for name, rtype in cur.fetchall():
+                        is_proc = str(rtype).upper() == "PROCEDURE"
+                        objects.append(
+                            SchemaObject(
+                                schema=schema,
+                                name=str(name),
+                                object_type="procedure" if is_proc else "function",
+                            )
+                        )
+                self._commit_after_select(conn)
+                return objects
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def get_object_ddl(self, obj: SchemaObject) -> str:
+        kind_map = {
+            "trigger": "TRIGGER",
+            "function": "FUNCTION",
+            "procedure": "PROCEDURE",
+        }
+        kind = kind_map.get(obj.object_type)
+        if kind is None:
+            return super().get_object_ddl(obj)
+        qualified = qualify_table(obj.schema, obj.name, self.dialect)
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(f"SHOW CREATE {kind} {qualified}")
+                    row = cur.fetchone()
+                self._commit_after_select(conn)
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+        if not row or len(row) < 3 or not row[2]:
+            return (
+                f"-- DDL not accessible for {qualified} "
+                "(insufficient privileges or missing object)"
+            )
+        text = str(row[2]).strip()
+        return text if text.endswith(";") else f"{text};"
+
+    def list_sessions(self) -> list[SessionInfo]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                current_tid = self._thread_id
+                with conn.cursor() as cur:
+                    if current_tid is None:
+                        cur.execute("SELECT CONNECTION_ID()")
+                        cid_row = cur.fetchone()
+                        current_tid = int(cid_row[0]) if cid_row and cid_row[0] is not None else None
+                    cur.execute("SHOW FULL PROCESSLIST")
+                    raw_rows = cur.fetchall()
+                self._commit_after_select(conn)
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+        entries: list[tuple[bool, int, int, SessionInfo]] = []
+        for row in raw_rows:
+            pid = int(row[0])
+            user = str(row[1] or "")
+            host = str(row[2] or "")
+            db = str(row[3] or "")
+            command = str(row[4] or "")
+            seconds = int(row[5] or 0)
+            state_val = str(row[6] or command or "")
+            query = str(row[7] or "")
+            if seconds >= 60:
+                hours, rem = divmod(seconds, 3600)
+                minutes, secs = divmod(rem, 60)
+                duration = f"{hours:02d}:{minutes:02d}:{secs:02d}"
+            else:
+                duration = f"{seconds}s"
+            is_active = command.lower() != "sleep"
+            entries.append(
+                (
+                    is_active,
+                    seconds,
+                    pid,
+                    SessionInfo(
+                        pid=pid,
+                        user=user,
+                        database=db,
+                        state=state_val,
+                        duration=duration,
+                        query=query,
+                        client_addr=host,
+                        is_current=(current_tid is not None and pid == current_tid),
+                    ),
+                )
+            )
+        entries.sort(key=lambda item: (not item[0], -item[1], item[2]))
+        return [item[3] for item in entries]
+
+    def cancel_session(self, pid: int, *, terminate: bool = False) -> str:
+        self._require_writable()
+        sql, _ = build_cancel_session_statement(self.dialect, pid, terminate=terminate)
+        session_id = int(pid)
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+                conn.commit()
+            except Exception as exc:
+                self._rollback_quietly()
+                args = getattr(exc, "args", None)
+                if args and args[0] == 1094:
+                    raise DatabaseError(f"Session {session_id} no longer exists.") from exc
+                raise DatabaseError(str(exc)) from exc
+        return (
+            f"Terminated session {session_id}."
+            if terminate
+            else f"Cancelled query on session {session_id}."
+        )

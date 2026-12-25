@@ -40,6 +40,28 @@ def _build_sidebar_actions(
     profile: ConnectionProfile,
 ) -> tuple[str, str, list[ActionOption]]:
     dialect = profile.dialect
+    if target.kind == "ext_object" and target.ext_object is not None:
+        ext = target.ext_object
+        type_label = ext.object_type.replace("_", " ")
+        title = f"Actions: {ext.name}"
+        scope = (
+            f"{target.database}/{ext.schema}.{ext.name}"
+            if target.database
+            else f"{ext.schema}.{ext.name}"
+        )
+        detail = type_label
+        if ext.object_type == "trigger" and ext.table_name:
+            detail += f" on {ext.table_name}"
+        elif ext.object_type in ("function", "procedure") and ext.signature:
+            detail += f" ({ext.signature})"
+        actions = [
+            ActionOption("view_ext_ddl", "View DDL"),
+            ActionOption("open_ext_ddl_query", "Open DDL in SQL Tab"),
+            ActionOption("copy_name", "Copy Qualified Name"),
+        ]
+        if ext.object_type == "materialized_view":
+            actions.append(ActionOption("gen_select_mview", "Generate SELECT"))
+        return (title, f"{profile.name} | {scope} ({detail})", actions)
     if target.kind == "object":
         title = f"Actions: {target.name}"
         scope = (
@@ -118,6 +140,7 @@ def _build_sidebar_actions(
     if target.connected:
         actions = [ActionOption("new_query", "New SQL Tab")]
         if dialect in ("postgresql", "mysql"):
+            actions.append(ActionOption("active_sessions", "Active Sessions..."))
             actions.append(ActionOption("create_database", "Create Database..."))
         actions.extend(
             [
@@ -185,12 +208,50 @@ def _dispatch_sidebar_action(app: CarinaApp, target: SidebarTarget, action_id: s
             ),
             exclusive=False,
         )
+    elif action_id == "view_ext_ddl" and target.ext_object is not None:
+        app.run_worker(
+            app.open_object_ddl(
+                target.connection_id,
+                target.ext_object,
+                database=target.database,
+            ),
+            exclusive=False,
+        )
+    elif action_id == "open_ext_ddl_query" and target.ext_object is not None:
+        app.run_worker(
+            app.open_object_ddl_in_query(
+                target.connection_id,
+                target.ext_object,
+                database=target.database,
+            ),
+            exclusive=False,
+        )
+    elif action_id == "gen_select_mview" and target.ext_object is not None:
+        profile = app.profiles.get(target.connection_id)
+        if profile is None:
+            return
+        ext = target.ext_object
+        sql = build_select_template(profile.dialect, ext.schema, ext.name, [])
+        app.run_worker(
+            app.open_query_tab(
+                target.connection_id,
+                initial_sql=sql,
+                database=target.database,
+            ),
+            exclusive=False,
+        )
+    elif action_id == "active_sessions":
+        app.open_sessions_modal(target.connection_id)
     elif action_id == "copy_name":
         profile = app.profiles.get(target.connection_id)
         if profile is None:
             return
         if target.kind == "object":
             qualified = qualify_table(target.schema, target.name, profile.dialect)
+        elif target.kind == "ext_object" and target.ext_object is not None:
+            qualified = qualify_table(
+                target.ext_object.schema, target.ext_object.name, profile.dialect
+            )
         elif target.kind == "database":
             qualified = quote_ident(target.name, profile.dialect)
         elif target.kind == "schema":
@@ -584,6 +645,7 @@ async def _execute_drop_database(
                 await asyncio.to_thread(_close_unique_drivers, [old_drv])
             app.catalogs.pop(key, None)
             app.schema_objects.pop(key, None)
+            app.extended_objects.pop(key, None)
         else:
             exec_driver = primary
         try:

@@ -965,3 +965,197 @@ def test_postgres_and_mysql_manual_transaction_state_and_clone_session(monkeypat
     my_session.commit_transaction()
     assert my_session.transaction_state() == "idle"
     assert my_conns[1].commits == 1
+
+
+def test_postgres_extended_objects_ddl_and_sessions(monkeypatch: Any) -> None:
+    from carinasql.db import DatabaseError, SchemaObject
+
+    class _PgExtCursor(_FakeCursor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._next_rows: list[tuple[Any, ...]] = []
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            if "FROM pg_matviews" in sql and "definition" not in sql:
+                self._next_rows = [("mv_sales",)]
+            elif "FROM pg_proc" in sql and "pg_get_function_identity_arguments" in sql:
+                self._next_rows = [
+                    ("101", "calc", "f", "integer"),
+                    ("102", "calc", "f", "text"),
+                    ("103", "rebuild", "p", ""),
+                ]
+            elif "FROM pg_trigger" in sql:
+                self._next_rows = [("201", "trg_audit", "orders")]
+            elif "FROM pg_sequences" in sql and "data_type" not in sql:
+                self._next_rows = [("orders_id_seq",)]
+            elif "SELECT definition FROM pg_matviews" in sql:
+                self._next_rows = [("SELECT id FROM orders",)]
+            elif "pg_get_functiondef" in sql:
+                if params == ("999",):
+                    raise RuntimeError('"c_fn" is not a SQL function')
+                self._next_rows = [("CREATE FUNCTION public.calc(a integer) RETURNS integer AS $$ SELECT a $$ LANGUAGE sql",)]
+            elif "JOIN pg_language" in sql:
+                self._next_rows = [("c_fn", "f", "c", "x integer", "integer")]
+            elif "pg_get_triggerdef" in sql:
+                self._next_rows = [("CREATE TRIGGER trg_audit AFTER INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION audit()",)]
+            elif "SELECT data_type, start_value" in sql:
+                self._next_rows = [("bigint", 1, 1, 999999, 1, False, 1, 42)]
+            elif "FROM pg_stat_activity" in sql:
+                self._next_rows = [
+                    (50, "app", "shop", "active", "00:00:05", "SELECT pg_sleep(30)", "10.0.0.5", False),
+                    (51, "app", "shop", "active", "00:00:00", "SELECT * FROM pg_stat_activity", "10.0.0.6", True),
+                ]
+            elif "pg_cancel_backend" in sql:
+                self._next_rows = [(True,)]
+            elif "pg_terminate_backend" in sql:
+                self._next_rows = [(False,)]
+            else:
+                self._next_rows = []
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._next_rows)
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self._next_rows[0] if self._next_rows else None
+
+    cur = _PgExtCursor()
+    conn = _FakeConn(cur)
+    drv = PostgresDriver(ConnectionProfile(name="pg", dialect="postgresql", database="shop"))
+    drv._conn = conn
+
+    objs = drv.list_extended_objects("public")
+    assert [(o.object_type, o.name, o.signature, o.table_name) for o in objs] == [
+        ("materialized_view", "mv_sales", "", ""),
+        ("function", "calc", "integer", ""),
+        ("function", "calc", "text", ""),
+        ("procedure", "rebuild", "", ""),
+        ("trigger", "trg_audit", "", "orders"),
+        ("sequence", "orders_id_seq", "", ""),
+    ]
+
+    assert "CREATE MATERIALIZED VIEW \"public\".\"mv_sales\" AS\nSELECT id FROM orders;" in drv.get_object_ddl(
+        SchemaObject(schema="public", name="mv_sales", object_type="materialized_view")
+    )
+    fn_ddl = drv.get_object_ddl(
+        SchemaObject(schema="public", name="calc", object_type="function", specific_name="101")
+    )
+    assert "CREATE FUNCTION public.calc" in fn_ddl and fn_ddl.endswith(";")
+
+    c_fallback = drv.get_object_ddl(
+        SchemaObject(schema="public", name="c_fn", object_type="function", specific_name="999")
+    )
+    assert "-- FUNCTION" in c_fallback and "[language: c]" in c_fallback
+
+    trg_ddl = drv.get_object_ddl(
+        SchemaObject(schema="public", name="trg_audit", object_type="trigger", specific_name="201")
+    )
+    assert "CREATE TRIGGER trg_audit" in trg_ddl and trg_ddl.endswith(";")
+
+    seq_ddl = drv.get_object_ddl(
+        SchemaObject(schema="public", name="orders_id_seq", object_type="sequence")
+    )
+    assert "CREATE SEQUENCE \"public\".\"orders_id_seq\"" in seq_ddl
+    assert "-- last_value: 42" in seq_ddl
+
+    assert drv.supports_sessions is True
+    sessions = drv.list_sessions()
+    assert len(sessions) == 2
+    assert sessions[0].pid == 50 and sessions[0].is_current is False
+    assert sessions[1].pid == 51 and sessions[1].is_current is True
+
+    assert "Cancelled query on session 50." == drv.cancel_session(50)
+    assert "could not be terminated" in drv.cancel_session(50, terminate=True)
+
+    ro_drv = PostgresDriver(
+        ConnectionProfile(name="pg-ro", dialect="postgresql", database="shop", read_only=True)
+    )
+    ro_drv._conn = conn
+    assert len(ro_drv.list_sessions()) == 2
+    try:
+        ro_drv.cancel_session(50)
+        raise AssertionError("Expected read-only DatabaseError")
+    except DatabaseError as exc:
+        assert "read-only" in str(exc).lower()
+
+
+def test_mysql_extended_objects_ddl_and_sessions() -> None:
+    from carinasql.db import DatabaseError, SchemaObject
+
+    class _MyExtCursor(_FakeCursor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._next_rows: list[tuple[Any, ...]] = []
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            if "information_schema.TRIGGERS" in sql:
+                self._next_rows = [("trg_orders", "orders")]
+            elif "information_schema.ROUTINES" in sql:
+                self._next_rows = [("fn_tax", "FUNCTION"), ("sp_archive", "PROCEDURE")]
+            elif sql.startswith("SHOW CREATE TRIGGER"):
+                self._next_rows = [("trg_orders", "STRICT", "CREATE TRIGGER trg_orders BEFORE INSERT ON orders FOR EACH ROW SET NEW.x = 1")]
+            elif sql.startswith("SHOW CREATE FUNCTION"):
+                self._next_rows = [("fn_tax", "STRICT", None)]
+            elif sql.startswith("SHOW FULL PROCESSLIST"):
+                self._next_rows = [
+                    (11, "root", "127.0.0.1:5000", "shop", "Sleep", 120, "", None),
+                    (12, "app", "127.0.0.1:5001", "shop", "Query", 75, "User sleep", "SELECT SLEEP(30)"),
+                    (10, "app", "127.0.0.1:5002", "shop", "Query", 0, "init", "SHOW FULL PROCESSLIST"),
+                ]
+            elif sql == "KILL QUERY 999":
+                raise RuntimeError(1094, "Unknown thread id: 999")
+            else:
+                self._next_rows = []
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._next_rows)
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self._next_rows[0] if self._next_rows else None
+
+    cur = _MyExtCursor()
+    conn = _FakeConn(cur)
+    drv = MySQLDriver(ConnectionProfile(name="my", dialect="mysql", database="shop"))
+    drv._conn = conn
+    drv._thread_id = 10
+
+    objs = drv.list_extended_objects("shop")
+    assert [(o.object_type, o.name, o.table_name) for o in objs] == [
+        ("trigger", "trg_orders", "orders"),
+        ("function", "fn_tax", ""),
+        ("procedure", "sp_archive", ""),
+    ]
+
+    trg_ddl = drv.get_object_ddl(objs[0])
+    assert trg_ddl.startswith("CREATE TRIGGER trg_orders") and trg_ddl.endswith(";")
+    assert "not accessible" in drv.get_object_ddl(objs[1])
+
+    assert drv.supports_sessions is True
+    sessions = drv.list_sessions()
+    assert [s.pid for s in sessions] == [12, 10, 11]
+    assert sessions[0].duration == "00:01:15"
+    assert sessions[1].is_current is True
+    assert sessions[2].state == "Sleep" and sessions[2].duration == "00:02:00"
+
+    assert drv.cancel_session(12) == "Cancelled query on session 12."
+    assert drv.cancel_session(12, terminate=True) == "Terminated session 12."
+    try:
+        drv.cancel_session(999)
+        raise AssertionError("Expected DatabaseError for unknown thread")
+    except DatabaseError as exc:
+        assert "no longer exists" in str(exc).lower()
+
+    ro_drv = MySQLDriver(
+        ConnectionProfile(name="my-ro", dialect="mysql", database="shop", read_only=True)
+    )
+    ro_drv._conn = conn
+    ro_drv._thread_id = 10
+    assert len(ro_drv.list_sessions()) == 3
+    try:
+        ro_drv.cancel_session(12)
+        raise AssertionError("Expected read-only DatabaseError")
+    except DatabaseError as exc:
+        assert "read-only" in str(exc).lower()
+
+    assert SchemaObject(schema="shop", name="mv_x", object_type="materialized_view").object_type == "materialized_view"

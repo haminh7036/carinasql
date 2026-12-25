@@ -14,44 +14,68 @@ from textual.widget import Widget
 from textual.widgets import Button, Tree
 
 from carinasql.config import ConnectionProfile
-from carinasql.db import TableObject
+from carinasql.db import SchemaObject, TableObject
 from carinasql.ui.helpers import format_env_tags
 
 NodeKey = tuple[str, str, str, str, str]
+
+_EXTENDED_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("materialized_view", "Mat Views", "matviews"),
+    ("function", "Functions", "functions"),
+    ("procedure", "Procedures", "procedures"),
+    ("trigger", "Triggers", "triggers"),
+    ("sequence", "Sequences", "sequences"),
+)
 
 
 @dataclass(slots=True)
 class SchemaSnapshot:
     profile: ConnectionProfile
     schemas: dict[str, list[TableObject]] = field(default_factory=dict)
+    extended_schemas: dict[str, list[SchemaObject]] = field(default_factory=dict)
     connected: bool = True
     databases: list[str] = field(default_factory=list)
     database_schemas: dict[str, dict[str, list[TableObject]]] = field(default_factory=dict)
+    database_extended_schemas: dict[str, dict[str, list[SchemaObject]]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(slots=True)
 class SidebarTarget:
-    kind: Literal["connection", "database", "schema", "object"]
+    kind: Literal["connection", "database", "schema", "object", "ext_object"]
     connection_id: str
     database: str = ""
     schema: str = ""
     name: str = ""
     object_type: Literal["table", "view"] = "table"
+    ext_object: SchemaObject | None = None
     connected: bool = True
 
 
 @dataclass(slots=True)
 class _NodeData:
-    kind: Literal["connection", "database", "schema", "group", "object"]
+    kind: Literal["connection", "database", "schema", "group", "object", "ext_object"]
     connection_id: str
     database: str = ""
     schema: str = ""
     name: str = ""
     object_type: Literal["table", "view"] = "table"
+    ext_object: SchemaObject | None = None
     connected: bool = True
 
 
 def _node_key(data: _NodeData) -> NodeKey:
+    if data.kind == "ext_object" and data.ext_object is not None:
+        ext = data.ext_object
+        qualifier = ext.specific_name or ext.table_name
+        return (
+            data.kind,
+            data.connection_id,
+            data.database,
+            data.schema,
+            f"{ext.object_type}:{ext.name}:{qualifier}",
+        )
     return (data.kind, data.connection_id, data.database, data.schema, data.name)
 
 
@@ -159,6 +183,20 @@ class Sidebar(Widget):
             self.schema = schema
             self.table_name = table_name
             self.object_type = object_type
+            self.database = database
+            super().__init__()
+
+    class ExtendedObjectSelected(Message):
+        """Posted when user selects a routine, trigger, materialized view, or sequence."""
+
+        def __init__(
+            self,
+            connection_id: str,
+            obj: SchemaObject,
+            database: str = "",
+        ) -> None:
+            self.connection_id = connection_id
+            self.obj = obj
             self.database = database
             super().__init__()
 
@@ -301,6 +339,7 @@ class Sidebar(Widget):
                             snap.profile.id,
                             snap.database_schemas[db_name],
                             database=db_name,
+                            extended_schemas=snap.database_extended_schemas.get(db_name),
                             seen_keys=seen_keys,
                             expanded_keys=expanded_keys,
                             node_by_key=node_by_key,
@@ -326,6 +365,7 @@ class Sidebar(Widget):
                     snap.profile.id,
                     snap.schemas,
                     database="",
+                    extended_schemas=snap.extended_schemas,
                     seen_keys=seen_keys,
                     expanded_keys=expanded_keys,
                     node_by_key=node_by_key,
@@ -362,13 +402,16 @@ class Sidebar(Widget):
         schemas: dict[str, list[TableObject]],
         *,
         database: str,
+        extended_schemas: dict[str, list[SchemaObject]] | None = None,
         seen_keys: set[NodeKey],
         expanded_keys: set[NodeKey],
         node_by_key: dict[NodeKey, Any],
     ) -> None:
+        ext_map = extended_schemas or {}
         for schema_name, objects in schemas.items():
             tables = [o for o in objects if o.object_type == "table"]
             views = [o for o in objects if o.object_type == "view"]
+            ext_objects = ext_map.get(schema_name, [])
             schema_data = _NodeData(
                 kind="schema",
                 connection_id=connection_id,
@@ -376,7 +419,7 @@ class Sidebar(Widget):
                 schema=schema_name,
             )
             schema_key = _node_key(schema_data)
-            if not tables and not views:
+            if not tables and not views and not ext_objects:
                 node_by_key[schema_key] = parent.add_leaf(
                     Text(f"{schema_name} (0)"),
                     data=schema_data,
@@ -446,6 +489,49 @@ class Sidebar(Widget):
                         Text(view.name),
                         data=obj_data,
                     )
+            for ext_type, group_label, group_key_name in _EXTENDED_GROUPS:
+                items = [o for o in ext_objects if o.object_type == ext_type]
+                if not items:
+                    continue
+                name_counts: dict[str, int] = {}
+                for item in items:
+                    name_counts[item.name] = name_counts.get(item.name, 0) + 1
+                grp_data = _NodeData(
+                    kind="group",
+                    connection_id=connection_id,
+                    database=database,
+                    schema=schema_name,
+                    name=group_key_name,
+                )
+                grp_key = _node_key(grp_data)
+                grp_node = schema_node.add(
+                    Text(f"{group_label} ({len(items)})"),
+                    data=grp_data,
+                    # Keep extended groups collapsed on initial load so Tables/Views stay visible.
+                    expand=grp_key in expanded_keys,
+                )
+                node_by_key[grp_key] = grp_node
+                for item in items:
+                    if ext_type in ("function", "procedure") and (
+                        item.signature or name_counts[item.name] > 1
+                    ):
+                        leaf_text = f"{item.name}({item.signature})"
+                    elif ext_type == "trigger" and name_counts[item.name] > 1 and item.table_name:
+                        leaf_text = f"{item.name} [{item.table_name}]"
+                    else:
+                        leaf_text = item.name
+                    ext_data = _NodeData(
+                        kind="ext_object",
+                        connection_id=connection_id,
+                        database=database,
+                        schema=item.schema,
+                        name=item.name,
+                        ext_object=item,
+                    )
+                    node_by_key[_node_key(ext_data)] = grp_node.add_leaf(
+                        Text(leaf_text),
+                        data=ext_data,
+                    )
 
     def action_expand_or_enter(self) -> None:
         tree = self.query_one("#schema-tree", Tree)
@@ -507,6 +593,7 @@ class Sidebar(Widget):
             schema=data.schema,
             name=data.name,
             object_type=data.object_type,
+            ext_object=data.ext_object,
             connected=data.connected,
         )
         self.post_message(self.ObjectActionsRequested(target))
@@ -553,6 +640,14 @@ class Sidebar(Widget):
                     schema=data.schema,
                     table_name=data.name,
                     object_type=data.object_type,
+                    database=data.database,
+                )
+            )
+        elif data.kind == "ext_object" and data.ext_object is not None:
+            self.post_message(
+                self.ExtendedObjectSelected(
+                    connection_id=data.connection_id,
+                    obj=data.ext_object,
                     database=data.database,
                 )
             )

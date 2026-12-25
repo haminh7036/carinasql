@@ -748,6 +748,11 @@ ModalScreen {
     width: 64;
 }
 
+.modal-xl {
+    width: 92;
+    max-width: 96%;
+}
+
 .modal-title {
     width: 1fr;
     text-style: bold;
@@ -841,6 +846,14 @@ ModalScreen {
     padding: 0;
 }
 
+.modal-sessions .modal-buttons Button,
+.modal-sessions .modal-buttons Button.-style-default,
+.modal-sessions .modal-buttons Button.-style-flat {
+    width: auto;
+    min-width: 0;
+    padding: 0 1;
+}
+
 .hidden {
     display: none;
 }
@@ -908,4 +921,20 @@ ModalScreen {
     max-height: 16;
     overflow-y: auto;
     scrollbar-size: 1 1;
+}
+
+#object-ddl-text {
+    height: 18;
+    background: $bg;
+    border: round $border;
+}
+
+#sessions-table {
+    height: 12;
+    background: $bg;
+    border: round $border;
+}
+
+#session-query-preview {
+    max-height: 5;
 }

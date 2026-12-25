@@ -2525,3 +2525,197 @@ async def test_manual_transaction_commit_rollback_guards_and_aborted_ui(tmp_path
         await pilot.pause(0.25)
         assert state_holder["state"] == "idle"
         assert q3_id not in app._tab_order
+
+
+async def test_extended_objects_sidebar_ddl_modal_and_sessions_modal(tmp_path: Path) -> None:
+    from textual.widgets import DataTable
+
+    from carinasql.db import SchemaObject, SessionInfo
+    from carinasql.ui.modals import ObjectDdlModal, QuickJumpModal, SessionsModal
+
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.25)
+        conn_id = next(iter(app.drivers.keys()))
+        driver = app.drivers[conn_id]
+        profile = app.profiles[conn_id]
+
+        # Stub extended objects and sessions on the live driver
+        ext_items = [
+            SchemaObject(schema="main", name="mv_summary", object_type="materialized_view"),
+            SchemaObject(
+                schema="main",
+                name="calc",
+                object_type="function",
+                signature="a integer",
+                specific_name="101",
+            ),
+            SchemaObject(
+                schema="main",
+                name="calc",
+                object_type="function",
+                signature="a text",
+                specific_name="102",
+            ),
+            SchemaObject(
+                schema="main",
+                name="trg_touch",
+                object_type="trigger",
+                table_name="customers",
+                specific_name="201",
+            ),
+        ]
+        driver.list_extended_objects = lambda schema: ext_items if schema == "main" else []  # type: ignore[method-assign]
+        driver.get_object_ddl = lambda obj: f"CREATE {obj.object_type.upper()} {obj.name} ({obj.signature});"  # type: ignore[method-assign]
+
+        # Force sidebar refresh and inspect extended groups (collapsed by default)
+        await app.refresh_sidebar()
+        await pilot.pause(0.2)
+        tree = app.query_one("#schema-tree", Tree)
+        conn_node = tree.root.children[0]
+        schema_node = conn_node.children[0]
+        group_labels = [str(c.label) for c in schema_node.children]
+        assert "Tables (4)" in group_labels
+        assert "Views (1)" in group_labels
+        assert "Mat Views (1)" in group_labels
+        assert "Functions (2)" in group_labels
+        assert "Triggers (1)" in group_labels
+        assert not any(label.startswith("Procedures") for label in group_labels)
+        assert not any(label.startswith("Sequences") for label in group_labels)
+
+        fn_group = next(c for c in schema_node.children if str(c.label) == "Functions (2)")
+        assert fn_group.is_expanded is False
+        assert [str(c.label) for c in fn_group.children] == ["calc(a integer)", "calc(a text)"]
+
+        # Quick-jump stays scoped to tables/views only
+        await pilot.press("ctrl+k")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, QuickJumpModal)
+        jump_list = app.screen.query_one("#jump-list", OptionList)
+        jump_labels = [
+            str(jump_list.get_option_at_index(i).prompt) for i in range(jump_list.option_count)
+        ]
+        assert not any("mv_summary" in lbl or "calc" in lbl or "trg_touch" in lbl for lbl in jump_labels)
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        # Selecting an extended object opens ObjectDdlModal; Open in SQL creates a query tab
+        await app.open_object_ddl(conn_id, ext_items[0])
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ObjectDdlModal)
+        assert "mv_summary" in app.screen.query_one("#object-ddl-text", TextArea).text
+        await pilot.click("#btn-ddl-query")
+        await pilot.pause(0.2)
+        workspace = app.query_one("#workspace-tabs", TabbedContent)
+        active_pane = workspace.get_pane(workspace.active)
+        assert isinstance(active_pane, QueryTabPane)
+        assert "mv_summary" in active_pane.current_sql()
+
+        # SQLite connection action menu hides Active Sessions
+        tree.focus()
+        tree.move_cursor(conn_node, animate=False)
+        await pilot.pause(0.1)
+        await pilot.press("a")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ObjectActionsModal)
+        act_list = app.screen.query_one("#actions-list", OptionList)
+        act_labels = [str(act_list.get_option_at_index(i).prompt) for i in range(act_list.option_count)]
+        assert "Active Sessions..." not in act_labels
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        # Simulate PostgreSQL driver with Active Sessions
+        profile.dialect = "postgresql"
+        driver.dialect = "postgresql"
+        driver.supports_sessions = True
+        cancelled: list[tuple[int, bool]] = []
+        session_rows = [
+            SessionInfo(
+                pid=101,
+                user="app",
+                database="shop",
+                state="active",
+                duration="00:00:12",
+                query="SELECT pg_sleep(30)",
+                client_addr="10.0.0.5",
+                is_current=False,
+            ),
+            SessionInfo(
+                pid=102,
+                user="app",
+                database="shop",
+                state="active",
+                duration="00:00:00",
+                query="SELECT * FROM pg_stat_activity",
+                client_addr="10.0.0.6",
+                is_current=True,
+            ),
+        ]
+
+        def _fake_list_sessions() -> list[SessionInfo]:
+            return list(session_rows)
+
+        def _fake_cancel(pid: int, *, terminate: bool = False) -> str:
+            cancelled.append((pid, terminate))
+            return f"{'Terminated' if terminate else 'Cancelled'} {pid}"
+
+        driver.list_sessions = _fake_list_sessions  # type: ignore[method-assign]
+        driver.cancel_session = _fake_cancel  # type: ignore[method-assign]
+
+        # Open via connection action menu
+        await pilot.press("a")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ObjectActionsModal)
+        act_list = app.screen.query_one("#actions-list", OptionList)
+        act_labels = [str(act_list.get_option_at_index(i).prompt) for i in range(act_list.option_count)]
+        assert "Active Sessions..." in act_labels
+        sess_idx = act_labels.index("Active Sessions...")
+        act_list.highlighted = sess_idx
+        await pilot.click("#btn-actions-ok")
+        await pilot.pause(0.25)
+
+        assert isinstance(app.screen, SessionsModal)
+        tbl = app.screen.query_one("#sessions-table", DataTable)
+        assert tbl.row_count == 2
+        assert "pg_sleep(30)" in str(app.screen.query_one("#session-query-preview", Static).render())
+
+        # Cancel Query on non-current session goes through ConfirmSqlModal
+        await pilot.press("c")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        await pilot.click("#btn-confirm-ok")
+        await pilot.pause(0.25)
+        assert isinstance(app.screen, SessionsModal)
+        assert cancelled == [(101, False)]
+
+        # Kill Session on non-current session goes through ConfirmSqlModal
+        await pilot.press("k")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        await pilot.click("#btn-confirm-ok")
+        await pilot.pause(0.25)
+        assert cancelled == [(101, False), (101, True)]
+
+        # Selecting current session blocks self-cancel
+        tbl.move_cursor(row=1, animate=False)
+        await pilot.pause(0.1)
+        await pilot.press("c")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, SessionsModal)
+        assert cancelled == [(101, False), (101, True)]
+        assert "Cannot cancel" in str(app.screen.query_one("#sessions-status", Static).render())
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        # Read-only mode hides Cancel/Kill buttons and blocks c/k keys
+        profile.read_only = True
+        app.open_sessions_modal(conn_id)
+        await pilot.pause(0.25)
+        assert isinstance(app.screen, SessionsModal)
+        assert len(app.screen.query("#btn-sessions-cancel")) == 0
+        assert len(app.screen.query("#btn-sessions-kill")) == 0
+        await pilot.press("c")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, SessionsModal)
+        assert "read-only" in str(app.screen.query_one("#sessions-status", Static).render()).lower()
+        assert cancelled == [(101, False), (101, True)]

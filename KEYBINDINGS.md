@@ -26,6 +26,15 @@
 | `e` / `d` / `Delete` (sidebar) | Edit / disconnect / delete highlighted connection or DB |
 | `Ctrl+K` / `/` (sidebar) | Open table/view quick-jump dialog |
 
+## Active Sessions Modal
+
+| Key | Action |
+| --- | --- |
+| `r` | Refresh active sessions / processlist |
+| `c` | Cancel running query on selected session (with SQL confirmation) |
+| `k` | Kill / terminate selected session (with SQL confirmation) |
+| `v` | Open full query text in detail viewer |
+
 ## SQL Query Tab
 
 | Key | Action |
