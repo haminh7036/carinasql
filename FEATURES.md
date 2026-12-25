@@ -1,0 +1,32 @@
+# Features
+
+[Back to README](README.md)
+
+## Databases & Connections
+
+- Supported databases: SQLite (stdlib `sqlite3`), PostgreSQL (optional `psycopg`), MySQL/MariaDB (optional `pymysql`).
+- Concurrent multi-database browsing on PostgreSQL servers, with per-tab database switching (`Alt+D`) in SQL tabs.
+- SSL mode and optional SSH tunnel (`asyncssh[bcrypt]`) configuration for PostgreSQL and MySQL connections, with passwords and SSH passphrases stored only in the OS keyring (`keyring`).
+
+## Workspace & Table Browsing
+
+- Multi-tab workspace: open multiple table/view tabs and multiple SQL editor tabs simultaneously, each keeping independent filter, sort, pagination, editor text, history, and result state.
+- Per-table sub-tabs: `Data`, `Columns`, `Indexes`, `Foreign Keys`, and `DDL`.
+- Paginated table browsing with column-header sort toggle (`ASC` / `DESC` / none), `WHERE` filter autocomplete, and configurable page size (`50` / `100` / `250` / `500`).
+- Keyboard-driven focus cycling (`F6` / `Ctrl+G`) and resizable sidebar width / query editor split (mouse drag or `Alt+Left`/`Alt+Right`, `Ctrl+Up`/`Ctrl+Down`).
+
+## Inline Editing & DDL
+
+- Staged inline cell editing and row deletion (`Ctrl+S` commits atomically in one transaction with SQL preview; `u` reverts), row insertion (`i`), duplicate row (`Ctrl+D`), and foreign-key navigation (`g`).
+- Sidebar object action menu (`a` / `m`): open data/DDL, copy qualified name, generate `SELECT`/`INSERT` templates, rename/truncate/drop tables and views, and create/drop databases (PostgreSQL and MySQL).
+- Full cell value viewer (with JSON pretty-printing) and clipboard copy.
+
+## SQL Editor & Autocomplete
+
+- Multi-statement SQL execution (`;`-separated) with multiple result sets (`[` / `]` switcher), run-statement-at-cursor (`F9` / `Alt+Enter`), query cancellation (`Alt+C`: SQLite `interrupt()`, psycopg `cancel_safe()`/`cancel()`, MySQL `KILL QUERY`), dialect-aware `EXPLAIN` (`F8` / `Alt+E`), `sqlglot` SQL formatting (`Alt+F`), and open/save `.sql` scripts.
+- SQL syntax highlighting via `tree-sitter` and `tree-sitter-sql`, plus `sqlglot`-backed schema-aware autocomplete (multi-line clauses, comment/string suppression, CTEs, derived subqueries, and FK `JOIN ... ON` predicates).
+
+## Export & Persistence
+
+- Export table tabs (full matching dataset or active page) and query result sets in CSV, JSON, and SQL `INSERT INTO` formats.
+- Connection profile storage in the platform config directory (`connections.json`, mode `0600`), workspace session restoration including pane sizes (`workspace.json`), and per-connection SQL history (`history.json`).

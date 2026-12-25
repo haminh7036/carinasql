@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Hard engineering rules for AI coding tools working in CarinaSQL.
+Engineering conventions and architecture reference for CarinaSQL.
 
 ## Architecture Map
 
@@ -22,7 +22,7 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 - `src/carinasql/ui/app.py`: `CarinaApp` shell, workspace tab lifecycle, multi-DB driver management, keybindings.
 - `tests/`: unit tests and async Textual Pilot tests.
 
-## Engineering Rules
+## Engineering Conventions
 
 - Make the smallest complete change that solves the task. Delete dead code instead of preserving unused paths.
 - Do not add dependencies when Python stdlib or an installed package covers the need.
@@ -34,7 +34,7 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 - Never silently swallow errors. Raise or catch `DatabaseError` for DB failures and keep rollback behavior intact.
 - Do not mix unrelated formatting changes with behavioral edits.
 
-## Database & Threading Rules
+## Database & Threading
 
 - Put shared driver logic (`fetch_page`, `insert_row`, `apply_staged_changes`, `execute_query`, `execute_ddl`, `export_rows`, locking, closing, tunnel management) in `db/base.py`. Keep dialect files limited to connection lifecycle, cancellation, and metadata queries.
 - Run blocking DB calls off the UI event loop with `asyncio.to_thread`.
@@ -43,7 +43,7 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 - Keep identifier quoting dialect-specific via `quote_ident()` / `qualify_table()`. Validate `sort_col` against real table columns before building `ORDER BY`.
 - On SQLite, commit whenever `conn.in_transaction` is true after statements that can return rows (e.g. comment-prefixed DML, `WITH ... RETURNING`).
 
-## UI Template Rules
+## UI Conventions
 
 - Define colors, borders, and spacing tokens only in `src/carinasql/ui/app.tcss`. Do not scatter hardcoded palette values across Python files.
 - All dialogs must inherit `BaseModal` and keep rounded frames (`border: round`), a divided title bar, and right-aligned flat 1-line buttons.
@@ -54,14 +54,14 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 - Reuse `prompt_export()` and `export_rows()` from `ui/helpers.py` for CSV, JSON, and SQL `INSERT` exports.
 - Keep sidebar buttons and status lines within a 30-column sidebar and single-row toolbars without clipping or wrapping.
 
-## Anti-AI-Slop Rules
+## Style & Documentation
 
-- No decorative emoji, Unicode banners, or ASCII art in source code, UI chrome, docs, or commit messages (functional glyphs such as sort arrows and truncation ellipses are allowed).
-- No marketing or promotional adjectives in prose, comments, docstrings, or README. State mechanisms and facts.
-- No narrating comments that restate the code. Comment only non-obvious *why* in one line. Mark intentional trade-offs as `shortcut: <limit>, <when to upgrade>`.
-- Keep zero dead imports, unused fields, unused helpers, or stub functions.
+- Avoid decorative emoji, Unicode banners, and ASCII art in source code, UI chrome, docs, and commit messages (functional glyphs such as sort arrows and truncation ellipses are allowed).
+- Keep prose, comments, docstrings, and docs factual; state mechanisms and behavior rather than promotional adjectives.
+- Do not add comments that restate the code. Comment only non-obvious rationale in one line; mark intentional trade-offs with `shortcut: <limit>, <when to upgrade>`.
+- Remove unused imports, fields, helpers, and stub functions instead of leaving dead code behind.
 
-## Verification Gate
+## Verification
 
 - Run `.venv/bin/pytest -v` and confirm 0 failures and 0 warnings before finishing.
 - Add or update a focused regression test for every bug fix and new non-trivial branch, parser, or data-write path.
