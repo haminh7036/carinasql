@@ -715,7 +715,7 @@ class CarinaApp(App[None]):
                         return_exceptions=True,
                     )
                     database_schemas: dict[str, dict[str, list[TableObject]]] = {}
-                    for (db_key, db_drv), res in zip(open_entries, results):
+                    for (db_key, db_drv), res in zip(open_entries, results, strict=True):
                         if isinstance(res, DatabaseError):
                             self.notify(
                                 f"Introspection failed for {profile.name}/{db_key[1]}: {res}",

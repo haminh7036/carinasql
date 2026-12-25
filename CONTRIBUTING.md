@@ -17,9 +17,11 @@ Run with the sample SQLite database:
 .venv/bin/carinasql --demo
 ```
 
-Run tests:
+Run tests and checks:
 
 ```bash
+.venv/bin/ruff check src tests scripts
+.venv/bin/python scripts/check_repo.py
 .venv/bin/pytest -v
 ```
 
@@ -38,4 +40,4 @@ AI-assisted pull requests are welcome. Point your tool at [AGENTS.md](AGENTS.md)
 
 - Make sure every line belongs to the task and is code you are comfortable maintaining.
 - Clean out unused imports, dead code, decorative emoji, and unrelated formatting changes.
-- Run `.venv/bin/pytest -v` and mention anything you could not test locally (for example, a live PostgreSQL or MySQL server).
+- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/check_repo.py`, and `.venv/bin/pytest -v` and mention anything you could not test locally (for example, a live PostgreSQL or MySQL server).

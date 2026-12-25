@@ -16,7 +16,6 @@ from carinasql.db.base import (
 )
 from carinasql.sql_utils import qualify_table
 
-
 _MYSQL_SYSTEM_SCHEMAS = frozenset(
     {"information_schema", "mysql", "performance_schema", "sys"}
 )

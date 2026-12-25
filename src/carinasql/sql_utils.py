@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import date, datetime, time
-from decimal import Decimal
 import hashlib
 import json
 import math
 import re
+from collections.abc import Sequence
+from datetime import date, datetime, time
+from decimal import Decimal
 from typing import Any, Literal
 
 _NON_DOM_CHARS = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -280,7 +280,7 @@ def sanitize_dom_id(prefix: str, *parts: str) -> str:
 
     joined = "|".join(parts)
     slug = _NON_DOM_CHARS.sub("-", joined).strip("-")[:32]
-    digest = hashlib.sha1(f"{prefix}|{joined}".encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(f"{prefix}|{joined}".encode()).hexdigest()[:8]
     if slug:
         return f"{clean_prefix}-{slug}-{digest}"
     return f"{clean_prefix}-{digest}"

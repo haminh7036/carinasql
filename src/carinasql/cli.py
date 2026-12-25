@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 from carinasql import APP_NAME, __version__
 from carinasql.config import ConnectionProfile, profile_from_target

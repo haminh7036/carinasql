@@ -5,7 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, TabbedContent, TextArea, Tree
+from textual.widgets import (
+    Button,
+    Checkbox,
+    DataTable,
+    Input,
+    OptionList,
+    TabbedContent,
+    TextArea,
+    Tree,
+)
 
 from carinasql.config import ConnectionProfile, ConnectionStore, SecretStore
 from carinasql.db.demo import ensure_demo_db

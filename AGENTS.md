@@ -63,7 +63,7 @@ Engineering conventions and architecture reference for CarinaSQL.
 
 ## Verification
 
-- Run `.venv/bin/pytest -v` and confirm 0 failures and 0 warnings before finishing.
+- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/check_repo.py`, and `.venv/bin/pytest -v` and confirm 0 lint errors, 0 convention errors, 0 test failures, and 0 warnings before finishing.
 - Add or update a focused regression test for every bug fix and new non-trivial branch, parser, or data-write path.
 - For UI or TCSS changes, inspect rendered output (live terminal or `app.export_screenshot()` rendered via `rsvg-convert`) for clipping, wrapping, alignment, and border consistency.
 - Check `git diff --stat` and `git status -s` to confirm no stray or generated files are left behind.

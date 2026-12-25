@@ -100,7 +100,7 @@ def export_rows_to_json(
     with path.open("w", encoding="utf-8") as fh:
         fh.write("[")
         for row in rows:
-            record = {key: _json_value(val) for key, val in zip(keys, row)}
+            record = {key: _json_value(val) for key, val in zip(keys, row, strict=True)}
             serialized = json.dumps(record, ensure_ascii=False, allow_nan=False)
             if count == 0:
                 fh.write("\n  ")
@@ -171,7 +171,7 @@ def prompt_export(
     subtitle: str = "",
 ) -> None:
     """Open ExportModal and invoke on_confirm with the selected ExportConfig."""
-    from carinasql.ui.modals import ExportConfig, ExportModal
+    from carinasql.ui.modals import ExportModal
 
     if not columns:
         widget.notify("No data loaded to export.", severity="warning")

@@ -14,7 +14,16 @@ from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.events import Key
 from textual.widget import Widget
-from textual.widgets import Button, DataTable, Input, OptionList, Static, TabbedContent, TabPane, TextArea
+from textual.widgets import (
+    Button,
+    DataTable,
+    Input,
+    OptionList,
+    Static,
+    TabbedContent,
+    TabPane,
+    TextArea,
+)
 from textual.widgets.option_list import Option
 
 from carinasql.db import (
@@ -634,7 +643,7 @@ class TableTabPane(TabPane):
         for idx, row in enumerate(result.rows):
             cells = [
                 self._format_grid_cell(idx, col, val, col_idx)
-                for col_idx, (col, val) in enumerate(zip(result.columns, row))
+                for col_idx, (col, val) in enumerate(zip(result.columns, row, strict=True))
             ]
             grid.add_row(*cells, key=str(idx))
 
