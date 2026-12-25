@@ -21,13 +21,13 @@ Run tests and checks:
 
 ```bash
 .venv/bin/ruff check src tests scripts
-.venv/bin/python scripts/check_repo.py
+.venv/bin/python scripts/lint_conventions.py
 .venv/bin/pytest -v
 ```
 
 ## Practical Guidelines
 
-CarinaSQL values code that is easy to read and maintain over cleverness or strict formality. See [AGENTS.md](AGENTS.md) for architecture notes and UI conventions.
+CarinaSQL values code that is easy to read and maintain over cleverness or strict formality. See [AGENTS.md](AGENTS.md) for conventions and [ARCHITECTURE.md](ARCHITECTURE.md) for cross-cutting lifecycles and invariants.
 
 - Solve the real problem directly. Skip hypothetical edge cases that do not happen in real-world use, extra config flags, and unnecessary abstractions.
 - Reuse existing helpers (`src/carinasql/db/base.py`, `src/carinasql/sql_utils.py`, `BaseModal`, `src/carinasql/ui/app.tcss`).
@@ -40,4 +40,4 @@ AI-assisted pull requests are welcome. Point your tool at [AGENTS.md](AGENTS.md)
 
 - Make sure every line belongs to the task and is code you are comfortable maintaining.
 - Clean out unused imports, dead code, decorative emoji, and unrelated formatting changes.
-- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/check_repo.py`, and `.venv/bin/pytest -v` and mention anything you could not test locally (for example, a live PostgreSQL or MySQL server).
+- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/lint_conventions.py`, and `.venv/bin/pytest -v` and mention anything you could not test locally (for example, a live PostgreSQL or MySQL server).

@@ -4,6 +4,7 @@ Engineering conventions and architecture reference for CarinaSQL.
 
 ## Architecture Map
 
+- `src/carinasql/cli.py`: `build_parser()`, `main()` (`carinasql` / `csql` CLI entry point, `--demo`, DSN/path startup).
 - `src/carinasql/config.py`: `ConnectionProfile` (including optional SSH fields), `SecretStore` (OS keyring), `ConnectionStore` (mode `0o600`, no plaintext passwords/passphrases), `write_json_atomic()`, `profile_from_target()`.
 - `src/carinasql/ssh.py`: `SshTunnel` (`asyncssh` local port forwarding on a background asyncio thread) and `create_ssh_tunnel()`.
 - `src/carinasql/state.py`: `SavedTab`, `WorkspaceState` (including pane dimensions), `WorkspaceStore`, `HistoryStore` (mode `0o600`).
@@ -21,6 +22,8 @@ Engineering conventions and architecture reference for CarinaSQL.
 - `src/carinasql/ui/helpers.py`: SQL syntax detection, CSV/JSON/SQL `INSERT` export serializers, and shared `prompt_export()`.
 - `src/carinasql/ui/app.py`: `CarinaApp` shell, workspace tab lifecycle, multi-DB driver management, keybindings.
 - `tests/`: unit tests and async Textual Pilot tests.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for cross-cutting lifecycles and invariants.
 
 ## Engineering Conventions
 
@@ -63,7 +66,8 @@ Engineering conventions and architecture reference for CarinaSQL.
 
 ## Verification
 
-- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/check_repo.py`, and `.venv/bin/pytest -v` and confirm 0 lint errors, 0 convention errors, 0 test failures, and 0 warnings before finishing.
+- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/lint_conventions.py`, and `.venv/bin/pytest -v` and confirm 0 lint errors, 0 convention errors, 0 test failures, and 0 warnings before finishing.
+- Update `AGENTS.md` / `ARCHITECTURE.md` in the same change when adding modules or changing lifecycles (`scripts/lint_conventions.py` validates paths, symbols, and module coverage).
 - Add or update a focused regression test for every bug fix and new non-trivial branch, parser, or data-write path.
 - For UI or TCSS changes, inspect rendered output (live terminal or `app.export_screenshot()` rendered via `rsvg-convert`) for clipping, wrapping, alignment, and border consistency.
 - Check `git diff --stat` and `git status -s` to confirm no stray or generated files are left behind.
