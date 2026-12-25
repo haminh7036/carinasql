@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 from typing import Any
 
 from carinasql.db.base import (
@@ -41,6 +42,14 @@ class MySQLDriver(DatabaseDriver):
                 "charset": "utf8mb4",
                 "autocommit": False,
             }
+            ssl_mode = (self.profile.ssl_mode or "").lower()
+            if ssl_mode in ("require", "prefer"):
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                kwargs["ssl"] = ctx
+            elif ssl_mode in ("verify-ca", "verify-full"):
+                kwargs["ssl"] = ssl.create_default_context()
             try:
                 self._conn = pymysql.connect(**kwargs)
             except Exception as exc:

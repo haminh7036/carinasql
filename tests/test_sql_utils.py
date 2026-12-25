@@ -8,11 +8,14 @@ import pytest
 
 from carinasql.sql_utils import (
     build_delete_statement,
+    build_insert_statement,
     build_update_statement,
     format_cell,
     qualify_table,
     quote_ident,
     sanitize_dom_id,
+    split_sql_statements,
+    statement_at_offset,
 )
 
 
@@ -87,3 +90,38 @@ def test_format_cell() -> None:
     formatted = format_cell(long_text, max_len=20)
     assert len(formatted) == 20
     assert formatted.endswith("…")
+
+
+def test_build_insert_statement() -> None:
+    sql, params, preview = build_insert_statement(
+        "sqlite", "main", "customers", {"name": "An", "email": None}
+    )
+    assert sql == 'INSERT INTO "main"."customers" ("name", "email") VALUES (?, ?)'
+    assert params == ["An", None]
+    assert preview == 'INSERT INTO "main"."customers" ("name", "email") VALUES (\'An\', NULL);'
+
+    sql_empty, params_empty, preview_empty = build_insert_statement("sqlite", "main", "logs", {})
+    assert sql_empty == 'INSERT INTO "main"."logs" DEFAULT VALUES'
+    assert params_empty == []
+    assert preview_empty == 'INSERT INTO "main"."logs" DEFAULT VALUES;'
+
+    sql_my, _, _ = build_insert_statement("mysql", "app", "logs", {})
+    assert sql_my == "INSERT INTO `app`.`logs` () VALUES ()"
+
+
+def test_split_sql_statements_and_statement_at_offset() -> None:
+    script = (
+        "-- leading comment;\n"
+        "INSERT INTO t VALUES ('a;b', 'it''s;ok');\n"
+        "/* block ; comment */\n"
+        "SELECT $$hello;world$$;\n"
+        "   -- trailing comment only\n"
+    )
+    stmts = [text for _, _, text in split_sql_statements(script)]
+    assert len(stmts) == 2
+    assert stmts[0].startswith("-- leading comment;\nINSERT INTO t VALUES")
+    assert stmts[1].startswith("/* block ; comment */\nSELECT $$hello;world$$")
+
+    second_idx = script.index("SELECT $$")
+    assert statement_at_offset(script, 5) == stmts[0]
+    assert statement_at_offset(script, second_idx + 2) == stmts[1]

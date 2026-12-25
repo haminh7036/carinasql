@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Callable
 from typing import Any, Literal
 
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal
+from textual.events import Key
+from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, Static, TabbedContent, TabPane, TextArea
 
 from carinasql.db import (
@@ -19,12 +23,43 @@ from carinasql.db import (
     PageResult,
 )
 from carinasql.sql_utils import build_delete_statement, format_cell
-from carinasql.ui.helpers import detect_sql_language, prompt_export_csv
-from carinasql.ui.modals import ConfirmSqlModal, EditCellModal
+from carinasql.ui.helpers import copy_cell_value, detect_sql_language, prompt_export_csv
+from carinasql.ui.modals import CellDetailModal, ConfirmSqlModal, EditCellModal, InsertRowModal
+
+PAGE_SIZES = (50, 100, 250, 500)
 
 
 class TableTabPane(TabPane):
     """Independent workspace tab inspecting a single table or view."""
+
+    BINDINGS = [
+        Binding("slash", "focus_filter", "Filter"),
+        Binding("s", "sort_current_column", "Sort"),
+        Binding("[", "prev_page", "Prev", show=False),
+        Binding("]", "next_page", "Next", show=False),
+        Binding("r", "reload_table", "Reload", show=False),
+        Binding("c", "clear_filter", "Clear", show=False),
+        Binding("i", "insert_row", "Insert", show=False),
+        Binding("v", "view_cell", "View", show=False),
+        Binding("y", "copy_cell", "Copy", show=False),
+        Binding("p", "cycle_page_size", "Page Size", show=False),
+        Binding("e", "edit_cell", "Edit"),
+        Binding("d", "delete_row", "Del"),
+        Binding("x", "export_csv", "CSV"),
+        Binding("1", "switch_subtab(0)", "Data", show=False),
+        Binding("2", "switch_subtab(1)", "Columns", show=False),
+        Binding("3", "switch_subtab(2)", "Indexes", show=False),
+        Binding("4", "switch_subtab(3)", "FKs", show=False),
+        Binding("5", "switch_subtab(4)", "DDL", show=False),
+    ]
+
+    _SUBTAB_CLASSES = (
+        ("tab-data", ".data-grid"),
+        ("tab-columns", ".cols-grid"),
+        ("tab-indexes", ".idx-grid"),
+        ("tab-fks", ".fk-grid"),
+        ("tab-ddl", ".ddl-view"),
+    )
 
     def __init__(
         self,
@@ -37,6 +72,11 @@ class TableTabPane(TabPane):
         table_name: str,
         object_type: Literal["table", "view"] = "table",
         page_size: int = 100,
+        where_clause: str = "",
+        sort_col: str | None = None,
+        sort_dir: str = "ASC",
+        page: int = 1,
+        on_state_changed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(title, id=pane_id)
         self.pane_id = pane_id
@@ -45,13 +85,14 @@ class TableTabPane(TabPane):
         self.schema = schema
         self.table_name = table_name
         self.object_type = object_type
+        self._on_state_changed = on_state_changed
 
-        self.page = 1
+        self.page = max(1, page)
         self.page_size = page_size
         self.total_rows = 0
-        self.where_clause = ""
-        self.sort_col: str | None = None
-        self.sort_dir: str = "ASC"
+        self.where_clause = where_clause
+        self.sort_col: str | None = sort_col
+        self.sort_dir: str = "DESC" if sort_dir.upper() == "DESC" else "ASC"
 
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
@@ -63,10 +104,11 @@ class TableTabPane(TabPane):
             with TabPane("Data", id=f"{self.pane_id}-tab-data"):
                 with Horizontal(classes="filter-bar"):
                     yield Input(
-                        placeholder="WHERE filter (e.g. status = 'paid' AND total > 100)",
+                        value=self.where_clause,
+                        placeholder="WHERE filter (Enter: apply, Esc: grid, Ctrl+L: clear)",
                         classes="filter-input",
                     )
-                    yield Button("Apply", classes="btn-apply btn-primary")
+                    yield Button("Apply (Enter)", classes="btn-apply btn-primary")
                     yield Button("Clear", classes="btn-clear")
                 yield Static("", classes="table-error")
                 yield DataTable(cursor_type="cell", zebra_stripes=True, classes="data-grid")
@@ -74,9 +116,9 @@ class TableTabPane(TabPane):
                     yield Button("Prev", classes="btn-prev")
                     yield Static("Loading...", classes="page-info")
                     yield Button("Next", classes="btn-next")
-                    yield Button("Reload", classes="btn-refresh")
+                    yield Button("+Row", classes="btn-insert")
                     yield Button("Edit", classes="btn-edit")
-                    yield Button("Delete", classes="btn-delete btn-danger")
+                    yield Button("Del", classes="btn-delete btn-danger")
                     yield Button("Export", classes="btn-export")
             with TabPane("Columns", id=f"{self.pane_id}-tab-columns"):
                 yield DataTable(cursor_type="row", zebra_stripes=True, classes="meta-grid cols-grid")
@@ -93,6 +135,155 @@ class TableTabPane(TabPane):
                     classes="ddl-view",
                 )
 
+    def _notify_state_changed(self) -> None:
+        if self._on_state_changed is not None:
+            self._on_state_changed()
+
+    def _subtab_id(self, suffix: str) -> str:
+        return f"{self.pane_id}-{suffix}"
+
+    def _active_subtab_widget(self) -> Widget:
+        subtabs = self.query_one(".table-subtabs", TabbedContent)
+        active = subtabs.active
+        for suffix, selector in self._SUBTAB_CLASSES:
+            if active == self._subtab_id(suffix):
+                return self.query_one(selector, Widget)
+        return self.query_one(".data-grid", DataTable)
+
+    def focus_primary(self) -> None:
+        self._active_subtab_widget().focus()
+
+    def focus_regions(self) -> list[Widget]:
+        subtabs = self.query_one(".table-subtabs", TabbedContent)
+        if subtabs.active == self._subtab_id("tab-data"):
+            return [
+                self.query_one(".filter-input", Input),
+                self.query_one(".data-grid", DataTable),
+            ]
+        return [self._active_subtab_widget()]
+
+    def _in_text_input(self) -> bool:
+        return isinstance(self.app.focused, Input)
+
+    def action_focus_filter(self) -> None:
+        if self._in_text_input():
+            return
+        subtabs = self.query_one(".table-subtabs", TabbedContent)
+        subtabs.active = self._subtab_id("tab-data")
+        self.query_one(".filter-input", Input).focus()
+
+    async def action_sort_current_column(self) -> None:
+        if self._in_text_input():
+            return
+        grid = self.query_one(".data-grid", DataTable)
+        col_idx = grid.cursor_column
+        if 0 <= col_idx < len(self.columns):
+            await self._toggle_sort(self.columns[col_idx])
+
+    async def action_prev_page(self) -> None:
+        if self._in_text_input():
+            return
+        if self.page > 1:
+            self.page -= 1
+            await self.load_page()
+            self._notify_state_changed()
+
+    async def action_next_page(self) -> None:
+        if self._in_text_input():
+            return
+        total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
+        if self.page < total_pages:
+            self.page += 1
+            await self.load_page()
+            self._notify_state_changed()
+
+    async def action_reload_table(self) -> None:
+        if self._in_text_input():
+            return
+        await self.reload_all()
+
+    async def action_clear_filter(self) -> None:
+        if self._in_text_input():
+            return
+        if self.where_clause:
+            await self.apply_filter("")
+
+    def action_edit_cell(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_edit_selected_cell()
+
+    def action_insert_row(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_insert_row()
+
+    def action_view_cell(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_view_selected_cell()
+
+    def action_copy_cell(self) -> None:
+        if self._in_text_input():
+            return
+        self.copy_selected_cell()
+
+    async def action_cycle_page_size(self) -> None:
+        if self._in_text_input():
+            return
+        try:
+            idx = PAGE_SIZES.index(self.page_size)
+            self.page_size = PAGE_SIZES[(idx + 1) % len(PAGE_SIZES)]
+        except ValueError:
+            self.page_size = PAGE_SIZES[0]
+        self.page = 1
+        await self.load_page()
+        self._notify_state_changed()
+
+    def action_delete_row(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_delete_selected_row()
+
+    def action_export_csv(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_export_csv()
+
+    def action_switch_subtab(self, index: int) -> None:
+        if self._in_text_input():
+            return
+        if 0 <= index < len(self._SUBTAB_CLASSES):
+            suffix, selector = self._SUBTAB_CLASSES[index]
+            subtabs = self.query_one(".table-subtabs", TabbedContent)
+            subtabs.active = self._subtab_id(suffix)
+            self.app.call_after_refresh(self.query_one(selector, Widget).focus)
+
+    def on_key(self, event: Key) -> None:
+        focused = self.app.focused
+        if isinstance(focused, Input) and focused.has_class("filter-input"):
+            if event.key == "escape":
+                event.stop()
+                event.prevent_default()
+                self.query_one(".data-grid", DataTable).focus()
+            elif event.key == "ctrl+l":
+                event.stop()
+                event.prevent_default()
+                self.run_worker(self._clear_filter_and_focus_grid(), exclusive=False)
+            elif event.key in ("f5", "ctrl+r"):
+                event.stop()
+                event.prevent_default()
+                self.run_worker(self._submit_filter_from_input(), exclusive=False)
+
+    async def _clear_filter_and_focus_grid(self) -> None:
+        await self.apply_filter("")
+        self.query_one(".data-grid", DataTable).focus()
+
+    async def _submit_filter_from_input(self) -> None:
+        ok = await self.apply_filter(self.query_one(".filter-input", Input).value)
+        if ok:
+            self.query_one(".data-grid", DataTable).focus()
+
     async def on_mount(self) -> None:
         await self.reload_all()
 
@@ -100,7 +291,7 @@ class TableTabPane(TabPane):
         """Load data page and table metadata concurrently without blocking UI."""
         await asyncio.gather(self.load_page(), self.load_metadata())
 
-    async def load_page(self) -> None:
+    async def load_page(self) -> bool:
         error_box = self.query_one(".table-error", Static)
         try:
             result: PageResult = await asyncio.to_thread(
@@ -117,7 +308,7 @@ class TableTabPane(TabPane):
             error_box.update(f"Error: {exc}")
             error_box.add_class("visible")
             self.query_one(".page-info", Static).update("Query failed")
-            return
+            return False
 
         error_box.update("")
         error_box.remove_class("visible")
@@ -141,8 +332,9 @@ class TableTabPane(TabPane):
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
         sort_suffix = f" | {self.sort_col} {self.sort_dir}" if self.sort_col else ""
         self.query_one(".page-info", Static).update(
-            f"{self.page}/{total_pages} | {self.total_rows} rows | {result.elapsed_ms:.1f}ms{sort_suffix}"
+            f"{self.page}/{total_pages} ({self.page_size}/pg) | {self.total_rows} rows | {result.elapsed_ms:.1f}ms{sort_suffix}"
         )
+        return True
 
     async def load_metadata(self) -> None:
         try:
@@ -314,47 +506,66 @@ class TableTabPane(TabPane):
         self.notify(f"Deleted {affected} row(s).")
         await self.load_page()
 
+    def open_insert_row(self) -> None:
+        if self.object_type == "view":
+            self.notify("Views are read-only.", severity="warning")
+            return
+        if not self.columns_meta:
+            self.notify("Column metadata not loaded yet.", severity="warning")
+            return
+
+        def _on_submit(values: dict[str, Any] | None) -> None:
+            if values is not None:
+                self.run_worker(self._apply_row_insert(values), exclusive=False)
+
+        self.app.push_screen(
+            InsertRowModal(
+                dialect=self.driver.dialect,
+                schema=self.schema,
+                table=self.table_name,
+                columns=self.columns_meta,
+            ),
+            _on_submit,
+        )
+
+    async def _apply_row_insert(self, values: dict[str, Any]) -> None:
+        try:
+            affected = await asyncio.to_thread(
+                self.driver.insert_row,
+                self.schema,
+                self.table_name,
+                values,
+            )
+        except DatabaseError as exc:
+            self.notify(f"Insert failed: {exc}", severity="error")
+            return
+        self.notify(f"Inserted {affected} row(s).")
+        await self.load_page()
+
+    def _selected_cell(self) -> tuple[str, Any] | None:
+        if not self.raw_rows:
+            return None
+        grid = self.query_one(".data-grid", DataTable)
+        row_idx = grid.cursor_row
+        col_idx = grid.cursor_column
+        if row_idx < 0 or row_idx >= len(self.raw_rows) or col_idx < 0 or col_idx >= len(self.columns):
+            return None
+        return self.columns[col_idx], self.raw_rows[row_idx][col_idx]
+
+    def open_view_selected_cell(self) -> None:
+        cell = self._selected_cell()
+        if cell is not None:
+            self.app.push_screen(CellDetailModal(cell[0], cell[1]))
+
+    def copy_selected_cell(self) -> None:
+        cell = self._selected_cell()
+        if cell is not None:
+            copy_cell_value(self, cell[1])
+
     def open_export_csv(self) -> None:
         prompt_export_csv(self, self.columns, self.raw_rows, f"{self.table_name}.csv")
 
-    async def apply_filter(self, where_clause: str) -> None:
-        self.where_clause = where_clause.strip()
-        self.query_one(".filter-input", Input).value = self.where_clause
-        self.page = 1
-        await self.load_page()
-
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.has_class("filter-input"):
-            await self.apply_filter(event.value)
-
-    async def on_button_pressed(self, event: Button.Pressed) -> None:
-        btn = event.button
-        if btn.has_class("btn-apply"):
-            await self.apply_filter(self.query_one(".filter-input", Input).value)
-        elif btn.has_class("btn-clear"):
-            await self.apply_filter("")
-        elif btn.has_class("btn-prev"):
-            if self.page > 1:
-                self.page -= 1
-                await self.load_page()
-        elif btn.has_class("btn-next"):
-            total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
-            if self.page < total_pages:
-                self.page += 1
-                await self.load_page()
-        elif btn.has_class("btn-refresh"):
-            await self.reload_all()
-        elif btn.has_class("btn-edit"):
-            self.open_edit_selected_cell()
-        elif btn.has_class("btn-delete"):
-            self.open_delete_selected_row()
-        elif btn.has_class("btn-export"):
-            self.open_export_csv()
-
-    async def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
-        if not event.data_table.has_class("data-grid"):
-            return
-        col_name = str(event.column_key.value)
+    async def _toggle_sort(self, col_name: str) -> None:
         if not col_name or col_name not in self.columns:
             return
         if self.sort_col != col_name:
@@ -367,6 +578,52 @@ class TableTabPane(TabPane):
             self.sort_dir = "ASC"
         self.page = 1
         await self.load_page()
+        self._notify_state_changed()
+
+    async def apply_filter(self, where_clause: str) -> bool:
+        self.where_clause = where_clause.strip()
+        self.query_one(".filter-input", Input).value = self.where_clause
+        self.page = 1
+        ok = await self.load_page()
+        self._notify_state_changed()
+        return ok
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.has_class("filter-input"):
+            ok = await self.apply_filter(event.value)
+            if ok:
+                self.query_one(".data-grid", DataTable).focus()
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        btn = event.button
+        if btn.has_class("btn-apply"):
+            await self.apply_filter(self.query_one(".filter-input", Input).value)
+        elif btn.has_class("btn-clear"):
+            await self.apply_filter("")
+        elif btn.has_class("btn-prev"):
+            if self.page > 1:
+                self.page -= 1
+                await self.load_page()
+                self._notify_state_changed()
+        elif btn.has_class("btn-next"):
+            total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
+            if self.page < total_pages:
+                self.page += 1
+                await self.load_page()
+                self._notify_state_changed()
+        elif btn.has_class("btn-insert"):
+            self.open_insert_row()
+        elif btn.has_class("btn-edit"):
+            self.open_edit_selected_cell()
+        elif btn.has_class("btn-delete"):
+            self.open_delete_selected_row()
+        elif btn.has_class("btn-export"):
+            self.open_export_csv()
+
+    async def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        if not event.data_table.has_class("data-grid"):
+            return
+        await self._toggle_sort(str(event.column_key.value))
 
     def on_data_table_cell_selected(self, event: DataTable.CellSelected) -> None:
         if event.data_table.has_class("data-grid"):

@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Literal
 
+from rich.text import Text
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.widget import Widget
 from textual.widgets import Button, Footer, Header, Static, TabbedContent, TabPane
 
 from carinasql import APP_NAME, __version__
 from carinasql.config import ConnectionProfile, ConnectionStore
-from carinasql.db import DatabaseDriver, DatabaseError, create_driver
+from carinasql.db import DatabaseDriver, DatabaseError, TableObject, create_driver
+from carinasql.sql_complete import SchemaCatalog
 from carinasql.sql_utils import sanitize_dom_id
-from carinasql.ui.modals import ConnectionModal
+from carinasql.state import HistoryStore, SavedTab, WorkspaceState, WorkspaceStore
+from carinasql.ui.modals import ConfirmSqlModal, ConnectionModal, PasswordPromptModal, QuickJumpModal
 from carinasql.ui.sidebar import SchemaSnapshot, Sidebar
 from carinasql.ui.tabs.query_tab import QueryTabPane
 from carinasql.ui.tabs.table_tab import TableTabPane
@@ -27,24 +33,27 @@ class CarinaApp(App[None]):
     CSS_PATH = "app.tcss"
 
     BINDINGS = [
-        ("ctrl+t", "new_query_tab", "New SQL Tab"),
-        ("ctrl+w", "close_active_tab", "Close Tab"),
-        ("ctrl+n", "new_connection", "New Connection"),
-        ("ctrl+b", "toggle_sidebar", "Sidebar"),
-        ("ctrl+left", "prev_tab", "Prev Tab"),
-        ("ctrl+right", "next_tab", "Next Tab"),
-        ("ctrl+pageup", "prev_tab", "Prev Tab"),
-        ("ctrl+pagedown", "next_tab", "Next Tab"),
-        ("alt+1", "switch_tab_index(0)", "Tab 1"),
-        ("alt+2", "switch_tab_index(1)", "Tab 2"),
-        ("alt+3", "switch_tab_index(2)", "Tab 3"),
-        ("alt+4", "switch_tab_index(3)", "Tab 4"),
-        ("alt+5", "switch_tab_index(4)", "Tab 5"),
-        ("alt+6", "switch_tab_index(5)", "Tab 6"),
-        ("alt+7", "switch_tab_index(6)", "Tab 7"),
-        ("alt+8", "switch_tab_index(7)", "Tab 8"),
-        ("alt+9", "switch_tab_index(8)", "Tab 9"),
-        ("ctrl+q", "quit", "Quit"),
+        Binding("ctrl+t", "new_query_tab", "SQL", priority=True),
+        Binding("ctrl+w", "close_active_tab", "Close", priority=True),
+        Binding("ctrl+n", "new_connection", "Conn", priority=True),
+        Binding("ctrl+b", "toggle_sidebar", "Sidebar", priority=True),
+        Binding("f6", "cycle_focus", "Focus", priority=True),
+        Binding("ctrl+g", "cycle_focus", "Focus", show=False, priority=True),
+        Binding("ctrl+k", "quick_jump", "Jump", priority=True),
+        Binding("ctrl+left", "prev_tab", "Prev Tab", show=False),
+        Binding("ctrl+right", "next_tab", "Next Tab", show=False),
+        Binding("ctrl+pageup", "prev_tab", "Prev Tab", show=False, priority=True),
+        Binding("ctrl+pagedown", "next_tab", "Next Tab", show=False, priority=True),
+        Binding("alt+1", "switch_tab_index(0)", "Tab 1", show=False, priority=True),
+        Binding("alt+2", "switch_tab_index(1)", "Tab 2", show=False, priority=True),
+        Binding("alt+3", "switch_tab_index(2)", "Tab 3", show=False, priority=True),
+        Binding("alt+4", "switch_tab_index(3)", "Tab 4", show=False, priority=True),
+        Binding("alt+5", "switch_tab_index(4)", "Tab 5", show=False, priority=True),
+        Binding("alt+6", "switch_tab_index(5)", "Tab 6", show=False, priority=True),
+        Binding("alt+7", "switch_tab_index(6)", "Tab 7", show=False, priority=True),
+        Binding("alt+8", "switch_tab_index(7)", "Tab 8", show=False, priority=True),
+        Binding("alt+9", "switch_tab_index(8)", "Tab 9", show=False, priority=True),
+        Binding("ctrl+q", "quit", "Quit"),
     ]
 
     def __init__(
@@ -53,13 +62,29 @@ class CarinaApp(App[None]):
         initial_profile: ConnectionProfile | None = None,
         store: ConnectionStore | None = None,
         persist_initial: bool = False,
+        workspace_store: WorkspaceStore | None = None,
+        history_store: HistoryStore | None = None,
     ) -> None:
         super().__init__()
         self._initial_profile = initial_profile
         self._persist_initial = persist_initial
+        self._persist_workspace = initial_profile is None
         self.store = store if store is not None else ConnectionStore()
+        config_dir = self.store.path.parent
+        self.workspace_store = (
+            workspace_store
+            if workspace_store is not None
+            else WorkspaceStore(config_dir / "workspace.json")
+        )
+        self.history_store = (
+            history_store
+            if history_store is not None
+            else HistoryStore(config_dir / "history.json")
+        )
         self.drivers: dict[str, DatabaseDriver] = {}
         self.profiles: dict[str, ConnectionProfile] = {}
+        self.catalogs: dict[str, SchemaCatalog] = {}
+        self.schema_objects: dict[str, dict[str, list[TableObject]]] = {}
         self._tab_order: list[str] = []
         self._query_counter = 0
 
@@ -77,14 +102,17 @@ class CarinaApp(App[None]):
                             classes="welcome-body",
                         )
                         yield Static(
-                            "Keys:\n"
-                            "  Ctrl+N           New connection\n"
-                            "  Ctrl+T           New SQL query tab\n"
-                            "  Ctrl+W           Close active tab\n"
-                            "  Ctrl+B           Toggle sidebar\n"
-                            "  Ctrl+Left/Right  Switch tabs (or Alt+1..9)\n"
-                            "  F5 / Ctrl+R      Run SQL in active query tab\n"
-                            "  Enter on cell    Edit cell (requires primary key)",
+                            Text(
+                                "Keys:\n"
+                                "  Ctrl+N             New connection  |  Sidebar: e edit, d disconnect, Del delete\n"
+                                "  Ctrl+T / Ctrl+W    New / close tab  |  Ctrl+K: jump to table/view\n"
+                                "  Ctrl+B             Toggle sidebar  |  F6 / Ctrl+G: cycle focus\n"
+                                "  Ctrl+PgUp/PgDn     Switch tabs (or Alt+1..9, Ctrl+Left/Right)\n"
+                                "  F5 / Ctrl+R        Run SQL  |  F9: run stmt  |  Ctrl+O/S: open/save .sql\n"
+                                "  Alt+H              History  |  Tab / Ctrl+Space: autocomplete\n"
+                                "  Table grid         /: filter (Enter/Ctrl+L/c)  s: sort  i: +row  e: edit  d: del\n"
+                                "                     v: view cell  y: copy cell  p: page size  [/]: page  1..5: sub-tabs"
+                            ),
                             classes="welcome-body",
                         )
                         with Horizontal(classes="welcome-actions"):
@@ -101,14 +129,70 @@ class CarinaApp(App[None]):
 
     async def on_mount(self) -> None:
         self._tab_order.append("welcome-tab")
+        for saved in self.store.load():
+            self.profiles[saved.id] = saved
+
         if self._initial_profile is not None:
             connected = await self.connect_profile(
                 self._initial_profile, persist=self._persist_initial
             )
             if connected:
                 await self.open_query_tab(self._initial_profile.id)
+            return
+
+        ws = self.workspace_store.load()
+        referenced_ids = {t.connection_id for t in ws.tabs}
+
+        for profile in list(self.profiles.values()):
+            if profile.dialect == "sqlite":
+                if profile.file_path == ":memory:" or Path(profile.file_path).exists():
+                    await self.connect_profile(profile, persist=False, refresh=False)
+            elif profile.id in referenced_ids and profile.save_password:
+                pw = await asyncio.to_thread(self.store.load_password, profile)
+                if pw is not None:
+                    profile.password = pw
+                    await self.connect_profile(profile, persist=False, refresh=False)
+
+        await self.refresh_sidebar()
+
+        restored_ids: list[str] = []
+        for tab in ws.tabs:
+            if tab.connection_id not in self.drivers:
+                continue
+            if tab.kind == "table" and tab.table_name:
+                pane_id = await self.open_table_tab(
+                    connection_id=tab.connection_id,
+                    schema=tab.schema,
+                    table_name=tab.table_name,
+                    object_type=tab.object_type,
+                    where_clause=tab.where_clause,
+                    sort_col=tab.sort_col,
+                    sort_dir=tab.sort_dir,
+                    page=tab.page,
+                    page_size=tab.page_size,
+                    save=False,
+                    focus=False,
+                )
+                if pane_id:
+                    restored_ids.append(pane_id)
+            elif tab.kind == "query":
+                pane_id = await self.open_query_tab(
+                    connection_id=tab.connection_id,
+                    initial_sql=tab.sql,
+                    title=tab.title or None,
+                    save=False,
+                    focus=False,
+                )
+                if pane_id:
+                    restored_ids.append(pane_id)
+
+        if restored_ids:
+            idx = min(ws.active_index, len(restored_ids) - 1)
+            self._workspace_tabs.active = restored_ids[idx]
+            self.call_after_refresh(self._focus_active_pane)
 
     def on_unmount(self) -> None:
+        self.save_workspace()
         for driver in list(self.drivers.values()):
             try:
                 driver.close()
@@ -116,7 +200,61 @@ class CarinaApp(App[None]):
                 pass
         self.drivers.clear()
 
-    async def connect_profile(self, profile: ConnectionProfile, *, persist: bool = True) -> bool:
+    def save_workspace(self) -> None:
+        if not self._persist_workspace:
+            return
+        try:
+            tabs_widget = self._workspace_tabs
+        except Exception:
+            return
+        saved_tabs: list[SavedTab] = []
+        active_tab_id = tabs_widget.active
+        active_index = 0
+        for pane_id in self._tab_order:
+            if pane_id == "welcome-tab":
+                continue
+            try:
+                pane = tabs_widget.get_pane(pane_id)
+            except Exception:
+                continue
+            if pane_id == active_tab_id:
+                active_index = len(saved_tabs)
+            if isinstance(pane, TableTabPane):
+                saved_tabs.append(
+                    SavedTab(
+                        kind="table",
+                        connection_id=pane.connection_id,
+                        schema=pane.schema,
+                        table_name=pane.table_name,
+                        object_type=pane.object_type,
+                        where_clause=pane.where_clause,
+                        sort_col=pane.sort_col,
+                        sort_dir=pane.sort_dir,
+                        page=pane.page,
+                        page_size=pane.page_size,
+                    )
+                )
+            elif isinstance(pane, QueryTabPane):
+                saved_tabs.append(
+                    SavedTab(
+                        kind="query",
+                        connection_id=pane.connection_id,
+                        title=pane.title_text,
+                        sql=pane.current_sql(),
+                    )
+                )
+        try:
+            self.workspace_store.save(WorkspaceState(active_index=active_index, tabs=saved_tabs))
+        except OSError:
+            pass
+
+    async def connect_profile(
+        self,
+        profile: ConnectionProfile,
+        *,
+        persist: bool = True,
+        refresh: bool = True,
+    ) -> bool:
         driver = create_driver(profile)
         try:
             await asyncio.to_thread(driver.connect)
@@ -138,25 +276,116 @@ class CarinaApp(App[None]):
                 self.store.upsert(profile)
             except OSError as exc:
                 self.notify(f"Could not save profile: {exc}", severity="warning")
+            saved_secret = await asyncio.to_thread(self.store.save_secret, profile)
+            if not saved_secret and profile.save_password and profile.password:
+                self.notify(
+                    "OS keyring unavailable; password kept for this session only.",
+                    severity="warning",
+                )
 
-        await self.refresh_sidebar()
+        if refresh:
+            await self.refresh_sidebar()
         self.notify(f"Connected: {profile.name} ({profile.dialect})")
         return True
 
+    async def connect_saved_profile(self, connection_id: str) -> None:
+        profile = self.profiles.get(connection_id)
+        if profile is None:
+            return
+        if profile.dialect == "sqlite" or profile.password:
+            await self.connect_profile(profile, persist=False)
+            return
+        if profile.save_password:
+            pw = await asyncio.to_thread(self.store.load_password, profile)
+            if pw is not None:
+                profile.password = pw
+                await self.connect_profile(profile, persist=False)
+                return
+
+        def _on_password(result: tuple[str, bool] | None) -> None:
+            if result is None:
+                return
+            password, save_to_keyring = result
+            profile.password = password
+            if save_to_keyring:
+                profile.save_password = True
+            self.run_worker(
+                self.connect_profile(profile, persist=save_to_keyring),
+                exclusive=False,
+            )
+
+        self.push_screen(PasswordPromptModal(profile), _on_password)
+
+    async def _load_catalog_columns(
+        self,
+        conn_id: str,
+        driver: DatabaseDriver,
+        schema_map: dict[str, list[TableObject]],
+    ) -> None:
+        prev = self.catalogs.get(conn_id)
+        tables: dict[str, list[str]] = {}
+        views: dict[str, list[str]] = {}
+        for schema_name, objects in schema_map.items():
+            for obj in objects:
+                target = tables if obj.object_type == "table" else views
+                try:
+                    cols = await asyncio.to_thread(driver.get_columns, schema_name, obj.name)
+                    target[obj.name] = [c.name for c in cols]
+                except DatabaseError:
+                    if prev is not None:
+                        prev_source = prev.tables if obj.object_type == "table" else prev.views
+                        target[obj.name] = list(prev_source.get(obj.name, []))
+                    else:
+                        target[obj.name] = []
+        self.catalogs[conn_id] = SchemaCatalog(
+            tables=tables,
+            views=views,
+            schemas=list(schema_map.keys()),
+        )
+
     async def refresh_sidebar(self) -> None:
         snapshots: list[SchemaSnapshot] = []
+        catalog_tasks = []
+        active_objects: dict[str, dict[str, list[TableObject]]] = {}
         for conn_id, driver in list(self.drivers.items()):
             profile = self.profiles[conn_id]
             try:
                 schema_names = await asyncio.to_thread(driver.list_schemas)
-                schema_map = {}
+                schema_map: dict[str, list[TableObject]] = {}
                 for schema_name in schema_names:
                     objs = await asyncio.to_thread(driver.list_objects, schema_name)
                     schema_map[schema_name] = objs
-                snapshots.append(SchemaSnapshot(profile=profile, schemas=schema_map))
+                active_objects[conn_id] = schema_map
+                snapshots.append(SchemaSnapshot(profile=profile, schemas=schema_map, connected=True))
+
+                prev = self.catalogs.get(conn_id)
+                self.catalogs[conn_id] = SchemaCatalog(
+                    tables={
+                        o.name: (prev.tables.get(o.name, []) if prev else [])
+                        for objs in schema_map.values()
+                        for o in objs
+                        if o.object_type == "table"
+                    },
+                    views={
+                        o.name: (prev.views.get(o.name, []) if prev else [])
+                        for objs in schema_map.values()
+                        for o in objs
+                        if o.object_type == "view"
+                    },
+                    schemas=list(schema_map.keys()),
+                )
+                catalog_tasks.append(self._load_catalog_columns(conn_id, driver, schema_map))
             except DatabaseError as exc:
                 self.notify(f"Introspection failed for {profile.name}: {exc}", severity="error")
+
+        self.schema_objects = active_objects
+        for conn_id, profile in self.profiles.items():
+            if conn_id not in self.drivers:
+                snapshots.append(SchemaSnapshot(profile=profile, schemas={}, connected=False))
+
         self.query_one("#sidebar", Sidebar).populate(snapshots)
+        if catalog_tasks:
+            await asyncio.gather(*catalog_tasks)
 
     def _active_connection_id(self) -> str | None:
         tabs = self._workspace_tabs
@@ -172,23 +401,47 @@ class CarinaApp(App[None]):
             return next(iter(self.drivers.keys()))
         return None
 
+    def _focus_active_pane(self) -> None:
+        tabs = self._workspace_tabs
+        active_id = tabs.active
+        if not active_id:
+            return
+        try:
+            pane = tabs.get_pane(active_id)
+        except Exception:
+            return
+        if isinstance(pane, (TableTabPane, QueryTabPane)):
+            pane.focus_primary()
+        elif active_id == "welcome-tab":
+            self.query_one("#btn-welcome-conn", Button).focus()
+
     async def open_table_tab(
         self,
         connection_id: str,
         schema: str,
         table_name: str,
         object_type: Literal["table", "view"] = "table",
-    ) -> None:
+        *,
+        where_clause: str = "",
+        sort_col: str | None = None,
+        sort_dir: str = "ASC",
+        page: int = 1,
+        page_size: int = 100,
+        save: bool = True,
+        focus: bool = True,
+    ) -> str | None:
         driver = self.drivers.get(connection_id)
         if driver is None:
             self.notify("Connection is not active.", severity="error")
-            return
+            return None
 
         pane_id = sanitize_dom_id("tbl", connection_id, schema, table_name)
         tabs = self._workspace_tabs
         if pane_id in self._tab_order:
             tabs.active = pane_id
-            return
+            if focus:
+                self.call_after_refresh(self._focus_active_pane)
+            return pane_id
 
         title = f"{table_name}" if len(self.drivers) == 1 else f"{driver.profile.name}.{table_name}"
         pane = TableTabPane(
@@ -199,36 +452,59 @@ class CarinaApp(App[None]):
             schema=schema,
             table_name=table_name,
             object_type=object_type,
+            page_size=page_size,
+            where_clause=where_clause,
+            sort_col=sort_col,
+            sort_dir=sort_dir,
+            page=page,
+            on_state_changed=self.save_workspace,
         )
         await tabs.add_pane(pane)
         self._tab_order.append(pane_id)
         tabs.active = pane_id
+        if focus:
+            self.call_after_refresh(pane.focus_primary)
+        if save:
+            self.save_workspace()
+        return pane_id
 
     async def open_query_tab(
         self,
         connection_id: str | None = None,
         initial_sql: str = "",
-    ) -> None:
+        *,
+        title: str | None = None,
+        save: bool = True,
+        focus: bool = True,
+    ) -> str | None:
         conn_id = connection_id or self._active_connection_id()
         if not conn_id or conn_id not in self.drivers:
             self.notify("Connect to a database first (Ctrl+N).", severity="warning")
-            return
+            return None
 
         driver = self.drivers[conn_id]
         self._query_counter += 1
         pane_id = f"query-tab-{self._query_counter}"
-        title = f"Query {self._query_counter}"
+        tab_title = title or f"Query {self._query_counter}"
         pane = QueryTabPane(
             pane_id=pane_id,
-            title=title,
+            title=tab_title,
             connection_id=conn_id,
             driver=driver,
             initial_sql=initial_sql,
+            history_store=self.history_store,
+            catalog_provider=lambda cid=conn_id: self.catalogs.get(cid, SchemaCatalog({}, {})),
+            on_state_changed=self.save_workspace,
         )
         tabs = self._workspace_tabs
         await tabs.add_pane(pane)
         self._tab_order.append(pane_id)
         tabs.active = pane_id
+        if focus:
+            self.call_after_refresh(pane.focus_primary)
+        if save:
+            self.save_workspace()
+        return pane_id
 
     async def action_new_query_tab(self) -> None:
         await self.open_query_tab()
@@ -244,6 +520,8 @@ class CarinaApp(App[None]):
         if self._tab_order:
             next_idx = min(idx, len(self._tab_order) - 1)
             tabs.active = self._tab_order[next_idx]
+            self.call_after_refresh(self._focus_active_pane)
+        self.save_workspace()
 
     def action_new_connection(self) -> None:
         def _on_saved(profile: ConnectionProfile | None) -> None:
@@ -252,9 +530,56 @@ class CarinaApp(App[None]):
 
         self.push_screen(ConnectionModal(), _on_saved)
 
+    def action_edit_connection(self, connection_id: str) -> None:
+        profile = self.profiles.get(connection_id)
+        if profile is None:
+            return
+
+        def _on_saved(updated: ConnectionProfile | None) -> None:
+            if updated is not None:
+                self.run_worker(self.connect_profile(updated, persist=True), exclusive=False)
+
+        self.push_screen(ConnectionModal(profile), _on_saved)
+
     def action_toggle_sidebar(self) -> None:
         sidebar = self.query_one("#sidebar", Sidebar)
+        was_hidden = sidebar.has_class("hidden")
         sidebar.toggle_class("hidden")
+        if was_hidden:
+            self.call_after_refresh(self.query_one("#schema-tree").focus)
+        elif self.focused is not None and sidebar in self.focused.ancestors_with_self:
+            self.call_after_refresh(self._focus_active_pane)
+
+    def action_cycle_focus(self) -> None:
+        regions: list[Widget] = []
+        sidebar = self.query_one("#sidebar", Sidebar)
+        if not sidebar.has_class("hidden"):
+            regions.append(self.query_one("#schema-tree", Widget))
+
+        tabs = self._workspace_tabs
+        active_id = tabs.active
+        if active_id:
+            try:
+                pane = tabs.get_pane(active_id)
+            except Exception:
+                pane = None
+            if isinstance(pane, (TableTabPane, QueryTabPane)):
+                regions.extend(pane.focus_regions())
+            elif active_id == "welcome-tab":
+                regions.append(self.query_one("#btn-welcome-conn", Button))
+
+        if not regions:
+            return
+
+        focused = self.focused
+        current_idx = -1
+        if focused is not None:
+            for idx, region in enumerate(regions):
+                if focused is region or region in focused.ancestors_with_self:
+                    current_idx = idx
+                    break
+        next_region = regions[(current_idx + 1) % len(regions)]
+        next_region.focus()
 
     def action_prev_tab(self) -> None:
         if len(self._tab_order) <= 1:
@@ -265,6 +590,7 @@ class CarinaApp(App[None]):
         except ValueError:
             idx = 0
         tabs.active = self._tab_order[(idx - 1) % len(self._tab_order)]
+        self.call_after_refresh(self._focus_active_pane)
 
     def action_next_tab(self) -> None:
         if len(self._tab_order) <= 1:
@@ -275,10 +601,12 @@ class CarinaApp(App[None]):
         except ValueError:
             idx = 0
         tabs.active = self._tab_order[(idx + 1) % len(self._tab_order)]
+        self.call_after_refresh(self._focus_active_pane)
 
     def action_switch_tab_index(self, index: int) -> None:
         if 0 <= index < len(self._tab_order):
             self._workspace_tabs.active = self._tab_order[index]
+            self.call_after_refresh(self._focus_active_pane)
 
     async def on_sidebar_new_connection_requested(
         self, _: Sidebar.NewConnectionRequested
@@ -294,6 +622,121 @@ class CarinaApp(App[None]):
         self, _: Sidebar.RefreshTreeRequested
     ) -> None:
         await self.refresh_sidebar()
+
+    async def on_sidebar_connection_connect_requested(
+        self, event: Sidebar.ConnectionConnectRequested
+    ) -> None:
+        await self.connect_saved_profile(event.connection_id)
+
+    async def disconnect_connection(self, connection_id: str) -> None:
+        driver = self.drivers.pop(connection_id, None)
+        self.catalogs.pop(connection_id, None)
+        self.schema_objects.pop(connection_id, None)
+        if driver is not None:
+            try:
+                await asyncio.to_thread(driver.close)
+            except Exception:
+                pass
+        tabs = self._workspace_tabs
+        to_close: list[str] = []
+        for pane_id in list(self._tab_order):
+            if pane_id == "welcome-tab":
+                continue
+            try:
+                pane = tabs.get_pane(pane_id)
+            except Exception:
+                continue
+            if isinstance(pane, (TableTabPane, QueryTabPane)) and pane.connection_id == connection_id:
+                to_close.append(pane_id)
+        for pane_id in to_close:
+            self._tab_order.remove(pane_id)
+            await tabs.remove_pane(pane_id)
+        if self._tab_order and tabs.active not in self._tab_order:
+            tabs.active = self._tab_order[-1]
+        await self.refresh_sidebar()
+        self.save_workspace()
+        profile = self.profiles.get(connection_id)
+        if profile is not None:
+            self.notify(f"Disconnected: {profile.name}")
+
+    def request_delete_connection(self, connection_id: str) -> None:
+        profile = self.profiles.get(connection_id)
+        if profile is None:
+            return
+        preview = (
+            f"Remove saved connection '{profile.name}' ({profile.dialect})\n"
+            "and delete its saved keyring password (if any)?"
+        )
+
+        def _on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                self.run_worker(self.delete_connection(connection_id), exclusive=False)
+
+        self.push_screen(
+            ConfirmSqlModal("Delete Connection", preview, confirm_label="Delete"),
+            _on_confirm,
+        )
+
+    async def delete_connection(self, connection_id: str) -> None:
+        profile = self.profiles.get(connection_id)
+        await self.disconnect_connection(connection_id)
+        self.profiles.pop(connection_id, None)
+        try:
+            await asyncio.to_thread(self.store.remove, connection_id)
+        except OSError as exc:
+            self.notify(f"Could not delete profile: {exc}", severity="warning")
+        await self.refresh_sidebar()
+        self.save_workspace()
+        if profile is not None:
+            self.notify(f"Deleted connection: {profile.name}")
+
+    def action_quick_jump(self) -> None:
+        items: list[tuple[str, str, str, str, Literal["table", "view"]]] = []
+        for conn_id, schema_map in self.schema_objects.items():
+            profile = self.profiles.get(conn_id)
+            conn_name = profile.name if profile is not None else conn_id
+            for schema_name, objects in schema_map.items():
+                for obj in objects:
+                    items.append((conn_id, conn_name, schema_name, obj.name, obj.object_type))
+        if not items:
+            self.notify("No tables loaded. Connect to a database first.", severity="warning")
+            return
+
+        def _on_pick(
+            picked: tuple[str, str, str, Literal["table", "view"]] | None,
+        ) -> None:
+            if picked is None:
+                return
+            conn_id, schema, name, obj_type = picked
+            self.run_worker(
+                self.open_table_tab(conn_id, schema, name, obj_type),
+                exclusive=False,
+            )
+
+        self.push_screen(
+            QuickJumpModal(items, show_connection=len(self.drivers) > 1),
+            _on_pick,
+        )
+
+    async def on_sidebar_connection_edit_requested(
+        self, event: Sidebar.ConnectionEditRequested
+    ) -> None:
+        self.action_edit_connection(event.connection_id)
+
+    async def on_sidebar_connection_disconnect_requested(
+        self, event: Sidebar.ConnectionDisconnectRequested
+    ) -> None:
+        await self.disconnect_connection(event.connection_id)
+
+    async def on_sidebar_connection_delete_requested(
+        self, event: Sidebar.ConnectionDeleteRequested
+    ) -> None:
+        self.request_delete_connection(event.connection_id)
+
+    async def on_sidebar_quick_jump_requested(
+        self, _: Sidebar.QuickJumpRequested
+    ) -> None:
+        self.action_quick_jump()
 
     async def on_sidebar_table_open_requested(
         self, event: Sidebar.TableOpenRequested

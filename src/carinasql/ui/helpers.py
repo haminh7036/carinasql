@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -62,3 +63,37 @@ def prompt_export_csv(
         widget.notify(f"Exported {count} rows to {path}")
 
     widget.app.push_screen(ExportCsvModal(default_path), _on_export)
+
+
+def raw_cell_text(value: Any) -> str:
+    """Return un-truncated text representation for clipboard copy."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    return str(value)
+
+
+def format_full_cell(value: Any) -> tuple[str, str | None]:
+    """Return (display_text, optional_language) for full cell inspection."""
+    if value is None:
+        return "NULL", None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<BLOB {len(value)} bytes>\n{bytes(value).hex()}", None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return value, None
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(parsed, indent=2, ensure_ascii=False), "json"
+        return value, None
+    return str(value), None
+
+
+def copy_cell_value(widget: Widget, value: Any) -> None:
+    """Copy a cell's raw value to the system clipboard."""
+    widget.app.copy_to_clipboard(raw_cell_text(value))
+    widget.notify("Copied cell to clipboard.")

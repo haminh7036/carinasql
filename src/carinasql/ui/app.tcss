@@ -450,7 +450,9 @@ ModalScreen {
     width: 58;
     max-width: 92%;
     height: auto;
-    max-height: 92%;
+    max-height: 96%;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
     padding: 1 2;
     background: $surface;
     border: round $border-focus;
@@ -464,7 +466,7 @@ ModalScreen {
     width: 1fr;
     text-style: bold;
     color: $accent;
-    padding-bottom: 1;
+    padding-bottom: 0;
     margin-bottom: 1;
     border-bottom: solid $border;
 }
@@ -476,7 +478,7 @@ ModalScreen {
 
 .modal-label {
     color: $text-muted;
-    margin-top: 1;
+    margin-top: 0;
 }
 
 #sqlite-fields,
@@ -509,7 +511,7 @@ ModalScreen {
 }
 
 .modal-status {
-    margin-top: 1;
+    margin-top: 0;
     color: $text-muted;
     height: auto;
 }
@@ -536,4 +538,57 @@ ModalScreen {
 
 .hidden {
     display: none;
+}
+
+.sql-autocomplete {
+    position: absolute;
+    overlay: screen;
+    display: none;
+    width: 42;
+    max-height: 10;
+    background: $surface;
+    border: round $border-focus;
+    color: $text;
+    scrollbar-size: 1 1;
+}
+
+.sql-autocomplete > .option-list--option-highlighted {
+    background: $accent-soft;
+    color: #f8fafc;
+}
+
+#history-list {
+    height: 14;
+    margin-top: 1;
+    background: $bg;
+    border: round $border;
+    color: $text;
+    scrollbar-size: 1 1;
+}
+
+#history-list > .option-list--option-highlighted,
+#jump-list > .option-list--option-highlighted {
+    background: $accent-soft;
+    color: #f8fafc;
+}
+
+#jump-list {
+    height: 14;
+    margin-top: 1;
+    background: $bg;
+    border: round $border;
+    color: $text;
+    scrollbar-size: 1 1;
+}
+
+#cell-detail-text {
+    height: 14;
+    background: $bg;
+    border: round $border;
+}
+
+#insert-fields {
+    max-height: 16;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
 }

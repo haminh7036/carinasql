@@ -7,6 +7,7 @@ from typing import Literal
 
 from rich.text import Text
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.message import Message
 from textual.widget import Widget
@@ -20,6 +21,7 @@ from carinasql.db import TableObject
 class SchemaSnapshot:
     profile: ConnectionProfile
     schemas: dict[str, list[TableObject]]
+    connected: bool = True
 
 
 @dataclass(slots=True)
@@ -29,10 +31,18 @@ class _NodeData:
     schema: str = ""
     name: str = ""
     object_type: Literal["table", "view"] = "table"
+    connected: bool = True
 
 
 class Sidebar(Widget):
     """Left sidebar with connection actions and schema/table tree."""
+
+    BINDINGS = [
+        Binding("e", "edit_highlighted_connection", "Edit"),
+        Binding("d", "disconnect_highlighted_connection", "Disconnect"),
+        Binding("delete", "delete_highlighted_connection", "Delete"),
+        Binding("slash", "quick_jump", "Jump"),
+    ]
 
     class NewConnectionRequested(Message):
         """Posted when user requests a new connection."""
@@ -46,6 +56,37 @@ class Sidebar(Widget):
 
     class RefreshTreeRequested(Message):
         """Posted when user clicks Refresh."""
+
+    class ConnectionConnectRequested(Message):
+        """Posted when user selects an offline saved connection."""
+
+        def __init__(self, connection_id: str) -> None:
+            self.connection_id = connection_id
+            super().__init__()
+
+    class ConnectionEditRequested(Message):
+        """Posted when user presses edit on a connection node."""
+
+        def __init__(self, connection_id: str) -> None:
+            self.connection_id = connection_id
+            super().__init__()
+
+    class ConnectionDisconnectRequested(Message):
+        """Posted when user disconnects an active connection node."""
+
+        def __init__(self, connection_id: str) -> None:
+            self.connection_id = connection_id
+            super().__init__()
+
+    class ConnectionDeleteRequested(Message):
+        """Posted when user deletes a saved connection node."""
+
+        def __init__(self, connection_id: str) -> None:
+            self.connection_id = connection_id
+            super().__init__()
+
+    class QuickJumpRequested(Message):
+        """Posted when user presses '/' in the schema sidebar."""
 
     class TableOpenRequested(Message):
         """Posted when user selects a table or view node."""
@@ -82,12 +123,22 @@ class Sidebar(Widget):
         tree = self.query_one("#schema-tree", Tree)
         tree.clear()
         for snap in snapshots:
-            conn_label = Text(f"{snap.profile.name} [{snap.profile.dialect}]")
+            short_dialect = "pg" if snap.profile.dialect == "postgresql" else snap.profile.dialect
+            if snap.connected:
+                conn_label = Text(f"{snap.profile.name} [{short_dialect}]")
+            else:
+                conn_label = Text(f"{snap.profile.name} [{short_dialect}] (offline)")
             conn_node = tree.root.add(
                 conn_label,
-                data=_NodeData(kind="connection", connection_id=snap.profile.id),
-                expand=True,
+                data=_NodeData(
+                    kind="connection",
+                    connection_id=snap.profile.id,
+                    connected=snap.connected,
+                ),
+                expand=snap.connected,
             )
+            if not snap.connected:
+                continue
             for schema_name, objects in snap.schemas.items():
                 schema_node = conn_node.add(
                     schema_name,
@@ -148,6 +199,32 @@ class Sidebar(Widget):
         if snapshots and self._active_connection_id is None:
             self._active_connection_id = snapshots[0].profile.id
 
+    def action_edit_highlighted_connection(self) -> None:
+        tree = self.query_one("#schema-tree", Tree)
+        node = tree.cursor_node
+        if node is not None and node.data is not None and node.data.kind == "connection":
+            self.post_message(self.ConnectionEditRequested(node.data.connection_id))
+
+    def action_disconnect_highlighted_connection(self) -> None:
+        tree = self.query_one("#schema-tree", Tree)
+        node = tree.cursor_node
+        if (
+            node is not None
+            and node.data is not None
+            and node.data.kind == "connection"
+            and node.data.connected
+        ):
+            self.post_message(self.ConnectionDisconnectRequested(node.data.connection_id))
+
+    def action_delete_highlighted_connection(self) -> None:
+        tree = self.query_one("#schema-tree", Tree)
+        node = tree.cursor_node
+        if node is not None and node.data is not None and node.data.kind == "connection":
+            self.post_message(self.ConnectionDeleteRequested(node.data.connection_id))
+
+    def action_quick_jump(self) -> None:
+        self.post_message(self.QuickJumpRequested())
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-sidebar-conn":
             self.post_message(self.NewConnectionRequested())
@@ -166,7 +243,9 @@ class Sidebar(Widget):
         if data is None:
             return
         self._active_connection_id = data.connection_id
-        if data.kind == "object":
+        if data.kind == "connection" and not data.connected:
+            self.post_message(self.ConnectionConnectRequested(data.connection_id))
+        elif data.kind == "object":
             self.post_message(
                 self.TableOpenRequested(
                     connection_id=data.connection_id,

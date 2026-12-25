@@ -13,10 +13,12 @@ from typing import Any, Literal
 from carinasql.config import ConnectionProfile
 from carinasql.sql_utils import (
     build_delete_statement,
+    build_insert_statement,
     build_update_statement,
     placeholder_for,
     qualify_table,
     quote_ident,
+    split_sql_statements,
 )
 
 
@@ -236,6 +238,18 @@ class DatabaseDriver(ABC):
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
 
+    def insert_row(
+        self,
+        schema: str,
+        table: str,
+        values: dict[str, Any],
+    ) -> int:
+        """Insert a single row into a table."""
+        sql, params, _ = build_insert_statement(
+            self.dialect, self._normalize_schema(schema), table, values
+        )
+        return self._run_write(sql, params)
+
     def update_cell(
         self,
         schema: str,
@@ -263,40 +277,71 @@ class DatabaseDriver(ABC):
         return self._run_write(sql, params)
 
     def execute_query(self, sql: str) -> QueryResult:
-        """Execute an arbitrary SQL statement."""
-        statement = sql.strip()
-        if not statement:
+        """Execute one or more semicolon-separated SQL statements."""
+        statements = [stmt for _, _, stmt in split_sql_statements(sql)]
+        if not statements:
             return QueryResult([], [], 0, 0.0, "Empty query.", False)
         with self._lock:
             conn = self._require_conn()
             start = time.perf_counter()
+            last_columns: list[str] = []
+            last_rows: list[tuple[Any, ...]] = []
+            last_tabular = False
+            total_affected = 0
             try:
-                with self._cursor(conn) as cur:
-                    cur.execute(statement)
-                    if cur.description is not None:
-                        columns = [self._desc_name(d) for d in cur.description]
-                        rows = [tuple(r) for r in cur.fetchall()]
-                        self._commit_after_select(conn)
-                        elapsed_ms = (time.perf_counter() - start) * 1000.0
-                        return QueryResult(
-                            columns=columns,
-                            rows=rows,
-                            row_count=len(rows),
-                            elapsed_ms=elapsed_ms,
-                            message=f"{len(rows)} rows in {elapsed_ms:.1f} ms",
-                            is_tabular=True,
-                        )
-                    affected = cur.rowcount if cur.rowcount >= 0 else 0
-                conn.commit()
+                for idx, statement in enumerate(statements, start=1):
+                    try:
+                        with self._cursor(conn) as cur:
+                            cur.execute(statement)
+                            if cur.description is not None:
+                                last_columns = [self._desc_name(d) for d in cur.description]
+                                last_rows = [tuple(r) for r in cur.fetchall()]
+                                last_tabular = True
+                            else:
+                                affected = cur.rowcount if cur.rowcount >= 0 else 0
+                                total_affected += int(affected)
+                                last_columns = []
+                                last_rows = []
+                                last_tabular = False
+                    except Exception as exc:
+                        self._rollback_quietly()
+                        if len(statements) == 1:
+                            raise DatabaseError(str(exc)) from exc
+                        raise DatabaseError(
+                            f"Statement {idx}/{len(statements)}: {exc}"
+                        ) from exc
+
+                if len(statements) > 1 or not last_tabular:
+                    conn.commit()
+                else:
+                    self._commit_after_select(conn)
+
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
+                if len(statements) == 1:
+                    if last_tabular:
+                        message = f"{len(last_rows)} rows in {elapsed_ms:.1f} ms"
+                    else:
+                        message = f"Affected {total_affected} rows in {elapsed_ms:.1f} ms"
+                elif last_tabular:
+                    message = (
+                        f"{len(statements)} statements ({len(last_rows)} rows) "
+                        f"in {elapsed_ms:.1f} ms"
+                    )
+                else:
+                    message = (
+                        f"{len(statements)} statements (affected {total_affected} rows) "
+                        f"in {elapsed_ms:.1f} ms"
+                    )
                 return QueryResult(
-                    columns=[],
-                    rows=[],
-                    row_count=affected,
+                    columns=last_columns,
+                    rows=last_rows,
+                    row_count=len(last_rows) if last_tabular else total_affected,
                     elapsed_ms=elapsed_ms,
-                    message=f"Affected {affected} rows in {elapsed_ms:.1f} ms",
-                    is_tabular=False,
+                    message=message,
+                    is_tabular=last_tabular,
                 )
+            except DatabaseError:
+                raise
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc

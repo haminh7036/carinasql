@@ -82,6 +82,46 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         persisted = driver.execute_query("SELECT notes FROM orders WHERE id = 2")
         assert persisted.rows == [("ret-note",)]
 
+        # Insert row helper
+        assert (
+            driver.insert_row(
+                "main",
+                "customers",
+                {
+                    "name": "Helper User",
+                    "email": "helper@example.com",
+                    "country": "VN",
+                    "created_at": "2026-06-02",
+                },
+            )
+            == 1
+        )
+        helper_id = driver.execute_query(
+            "SELECT id FROM customers WHERE email = 'helper@example.com'"
+        ).rows[0][0]
+        assert driver.delete_row("main", "customers", {"id": helper_id}) == 1
+
+        # Multi-statement script executes sequentially and returns final tabular result
+        multi = driver.execute_query(
+            "INSERT INTO customers (name, email, country, created_at) "
+            "VALUES ('Multi User', 'multi@example.com', 'VN', '2026-06-03'); "
+            "SELECT name FROM customers WHERE email = 'multi@example.com';"
+        )
+        assert multi.is_tabular
+        assert multi.rows == [("Multi User",)]
+        assert "2 statements" in multi.message
+
+        # Mid-script failure rolls back earlier DML
+        with pytest.raises(DatabaseError, match="Statement 2/2"):
+            driver.execute_query(
+                "UPDATE customers SET name = 'ShouldRollback' WHERE id = 1; "
+                "SELECT * FROM nonexistent_table_xyz;"
+            )
+        assert (
+            driver.execute_query("SELECT name FROM customers WHERE id = 1").rows[0][0]
+            == "An Nguyen"
+        )
+
         # Invalid SQL raises DatabaseError
         with pytest.raises(DatabaseError):
             driver.execute_query("SELECT * FROM nonexistent_table_xyz")

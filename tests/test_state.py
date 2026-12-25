@@ -1,0 +1,60 @@
+"""Unit tests for WorkspaceStore and HistoryStore."""
+
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+
+from carinasql.state import HistoryStore, SavedTab, WorkspaceState, WorkspaceStore
+
+
+def test_workspace_store_roundtrip_and_invalid_json(tmp_path: Path) -> None:
+    ws_path = tmp_path / "workspace.json"
+    store = WorkspaceStore(ws_path)
+    assert store.load() == WorkspaceState()
+
+    state = WorkspaceState(
+        active_index=1,
+        tabs=[
+            SavedTab(
+                kind="table",
+                connection_id="c1",
+                schema="main",
+                table_name="orders",
+                object_type="table",
+                where_clause="status = 'paid'",
+                sort_col="total",
+                sort_dir="DESC",
+                page=2,
+            ),
+            SavedTab(
+                kind="query",
+                connection_id="c1",
+                title="Sales",
+                sql="SELECT * FROM orders",
+            ),
+        ],
+    )
+    store.save(state)
+    assert stat.S_IMODE(ws_path.stat().st_mode) == 0o600
+    assert store.load() == state
+
+    ws_path.write_text("{invalid json", encoding="utf-8")
+    assert store.load() == WorkspaceState()
+
+
+def test_history_store_dedupe_cap_and_isolation(tmp_path: Path) -> None:
+    hist_path = tmp_path / "history.json"
+    store = HistoryStore(hist_path, max_per_connection=3)
+
+    store.record("c1", "SELECT 1")
+    store.record("c1", "SELECT 2")
+    store.record("c2", "SELECT 'other'")
+    store.record("c1", "SELECT 1")  # moves to end without duplicating
+    assert stat.S_IMODE(hist_path.stat().st_mode) == 0o600
+    assert store.list_for("c1") == ["SELECT 2", "SELECT 1"]
+    assert store.list_for("c2") == ["SELECT 'other'"]
+
+    store.record("c1", "SELECT 3")
+    store.record("c1", "SELECT 4")
+    assert store.list_for("c1") == ["SELECT 1", "SELECT 3", "SELECT 4"]

@@ -29,6 +29,7 @@ classifiers = [
 dependencies = [
     "textual>=8.0.0",
     "platformdirs>=4.0.0",
+    "keyring>=25.0.0",
     "tree-sitter>=0.25.0",
     "tree-sitter-sql>=0.3.11",
 ]

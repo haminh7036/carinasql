@@ -4,7 +4,9 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 
 ## Architecture Map
 
-- `src/carinasql/config.py`: `ConnectionProfile`, `ConnectionStore` (mode `0o600`), `profile_from_target()`.
+- `src/carinasql/config.py`: `ConnectionProfile`, `SecretStore` (OS keyring), `ConnectionStore` (mode `0o600`, no plaintext passwords), `write_json_atomic()`, `profile_from_target()`.
+- `src/carinasql/state.py`: `SavedTab`, `WorkspaceState`, `WorkspaceStore`, `HistoryStore` (mode `0o600`).
+- `src/carinasql/sql_complete.py`: `SchemaCatalog`, `CompletionItem`, schema-aware SQL autocomplete engine.
 - `src/carinasql/sql_utils.py`: dialect quoting, parameterized `UPDATE`/`DELETE` builders, DOM ID helper, cell formatting.
 - `src/carinasql/db/base.py`: `DatabaseDriver` ABC, shared lock/transaction/pagination/query/write logic, normalized `DatabaseError`.
 - `src/carinasql/db/{sqlite,postgres,mysql}.py`: dialect-specific connection setup and schema introspection only.

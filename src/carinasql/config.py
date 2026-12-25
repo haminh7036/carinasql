@@ -10,14 +10,57 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, unquote, urlparse
 
+import keyring
+from keyring.errors import KeyringError, PasswordDeleteError
 from platformdirs import user_config_dir
 
 Dialect = Literal["sqlite", "postgresql", "mysql"]
+KEYRING_SERVICE = "carinasql"
 
 DEFAULT_PORTS: dict[str, int] = {
     "postgresql": 5432,
     "mysql": 3306,
 }
+
+
+def write_json_atomic(path: Path, data: object) -> None:
+    """Write JSON atomically with mode 0o600."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2) + "\n"
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, path)
+
+
+class SecretStore:
+    """OS keyring wrapper for saved connection passwords."""
+
+    def get_password(self, profile_id: str) -> str | None:
+        try:
+            return keyring.get_password(KEYRING_SERVICE, profile_id)
+        except (KeyringError, RuntimeError):
+            return None
+
+    def set_password(self, profile_id: str, password: str) -> bool:
+        try:
+            keyring.set_password(KEYRING_SERVICE, profile_id, password)
+            return True
+        except (KeyringError, RuntimeError):
+            return False
+
+    def delete_password(self, profile_id: str) -> None:
+        try:
+            keyring.delete_password(KEYRING_SERVICE, profile_id)
+        except (PasswordDeleteError, KeyringError, RuntimeError):
+            pass
 
 
 @dataclass(slots=True)
@@ -34,13 +77,16 @@ class ConnectionProfile:
     password: str = ""
     file_path: str = ""
     ssl_mode: str = ""
+    save_password: bool = False
 
     def __post_init__(self) -> None:
         if not self.port and self.dialect in DEFAULT_PORTS:
             self.port = DEFAULT_PORTS[self.dialect]
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("password", None)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> ConnectionProfile:
@@ -59,9 +105,10 @@ class ConnectionProfile:
             port=port,
             database=str(data.get("database") or ""),
             username=str(data.get("username") or ""),
-            password=str(data.get("password") or ""),
+            password="",
             file_path=str(data.get("file_path") or ""),
             ssl_mode=str(data.get("ssl_mode") or ""),
+            save_password=bool(data.get("save_password", False)),
         )
 
 
@@ -70,10 +117,11 @@ def default_config_path() -> Path:
 
 
 class ConnectionStore:
-    """JSON-backed connection profile store with restrictive file permissions."""
+    """JSON-backed connection profile store paired with OS keyring secrets."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, secrets: SecretStore | None = None) -> None:
         self.path = Path(path) if path is not None else default_config_path()
+        self.secrets = secrets if secrets is not None else SecretStore()
 
     def load(self) -> list[ConnectionProfile]:
         if not self.path.exists():
@@ -94,19 +142,23 @@ class ConnectionStore:
         return profiles
 
     def save(self, profiles: list[ConnectionProfile]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps([p.to_dict() for p in profiles], indent=2) + "\n"
-        tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, self.path)
+        write_json_atomic(self.path, [p.to_dict() for p in profiles])
+
+    def load_password(self, profile: ConnectionProfile) -> str | None:
+        if profile.dialect == "sqlite" or not profile.save_password:
+            return None
+        return self.secrets.get_password(profile.id)
+
+    def save_secret(self, profile: ConnectionProfile) -> bool:
+        if profile.dialect == "sqlite":
+            return True
+        if profile.save_password and profile.password:
+            return self.secrets.set_password(profile.id, profile.password)
+        if not profile.save_password:
+            self.secrets.delete_password(profile.id)
+            return True
+        # save_password is True but password is empty: keep any existing keyring entry
+        return True
 
     def upsert(self, profile: ConnectionProfile) -> list[ConnectionProfile]:
         profiles = self.load()
@@ -122,6 +174,7 @@ class ConnectionStore:
     def remove(self, profile_id: str) -> list[ConnectionProfile]:
         profiles = [p for p in self.load() if p.id != profile_id]
         self.save(profiles)
+        self.secrets.delete_password(profile_id)
         return profiles
 
 

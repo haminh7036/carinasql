@@ -113,6 +113,152 @@ def build_delete_statement(
     return sql, params, preview
 
 
+def build_insert_statement(
+    dialect: str,
+    schema: str | None,
+    table: str,
+    values: dict[str, Any],
+) -> tuple[str, list[Any], str]:
+    """Build parameterized INSERT SQL and a human-readable preview string."""
+    target = qualify_table(schema, table, dialect)
+    if not values:
+        if dialect == "mysql":
+            sql = f"INSERT INTO {target} () VALUES ()"
+        else:
+            sql = f"INSERT INTO {target} DEFAULT VALUES"
+        return sql, [], f"{sql};"
+
+    ph = placeholder_for(dialect)
+    cols = [quote_ident(col, dialect) for col in values]
+    params = list(values.values())
+    placeholders = ", ".join(ph for _ in params)
+    preview_vals = ", ".join(format_sql_literal(v) for v in params)
+    sql = f"INSERT INTO {target} ({', '.join(cols)}) VALUES ({placeholders})"
+    preview = f"INSERT INTO {target} ({', '.join(cols)}) VALUES ({preview_vals});"
+    return sql, params, preview
+
+
+_DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
+
+
+def _has_sql_code(segment: str) -> bool:
+    """Return True if segment contains anything other than whitespace and SQL comments."""
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and segment[i + 1] == "-":
+            newline = segment.find("\n", i + 2)
+            if newline == -1:
+                return False
+            i = newline + 1
+            continue
+        if ch == "/" and i + 1 < n and segment[i + 1] == "*":
+            end = segment.find("*/", i + 2)
+            if end == -1:
+                return False
+            i = end + 2
+            continue
+        return True
+    return False
+
+
+def split_sql_statements(sql: str) -> list[tuple[int, int, str]]:
+    """Split SQL text into (start, end, text) tuples on top-level semicolons."""
+    statements: list[tuple[int, int, str]] = []
+    n = len(sql)
+    stmt_start = 0
+    i = 0
+
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            newline = sql.find("\n", i + 2)
+            i = n if newline == -1 else newline + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in ('"', "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "$":
+            tag_match = _DOLLAR_TAG_RE.match(sql, i)
+            if tag_match:
+                tag = tag_match.group(0)
+                close = sql.find(tag, tag_match.end())
+                i = n if close == -1 else close + len(tag)
+                continue
+        if ch == ";":
+            _append_statement(statements, sql, stmt_start, i)
+            i += 1
+            stmt_start = i
+            continue
+        i += 1
+
+    _append_statement(statements, sql, stmt_start, n)
+    return statements
+
+
+def _append_statement(
+    out: list[tuple[int, int, str]],
+    sql: str,
+    raw_start: int,
+    raw_end: int,
+) -> None:
+    start = raw_start
+    end = raw_end
+    while start < end and sql[start].isspace():
+        start += 1
+    while end > start and sql[end - 1].isspace():
+        end -= 1
+    if start < end:
+        snippet = sql[start:end]
+        if _has_sql_code(snippet):
+            out.append((start, end, snippet))
+
+
+def statement_at_offset(sql: str, offset: int) -> str:
+    """Return the SQL statement containing character offset (or nearest preceding)."""
+    statements = split_sql_statements(sql)
+    if not statements:
+        return ""
+    preceding = ""
+    for start, end, text in statements:
+        if start <= offset <= end + 1:
+            return text
+        if end < offset:
+            preceding = text
+    return preceding if preceding else statements[0][2]
+
+
 def sanitize_dom_id(prefix: str, *parts: str) -> str:
     """Create a deterministic Textual-safe DOM ID with a short collision-resistant hash."""
     clean_prefix = _NON_DOM_CHARS.sub("-", prefix).strip("-") or "id"
