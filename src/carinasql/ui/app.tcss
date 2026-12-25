@@ -356,10 +356,17 @@ DataTable > .datatable--header-hover {
 }
 
 .filter-bar Button,
-.pager-bar Button,
-.query-toolbar Button {
+.pager-bar Button {
     margin-right: 1;
     padding: 0 1;
+    min-width: 0;
+}
+
+.query-toolbar Button,
+.query-toolbar Button.-style-default,
+.query-toolbar Button.-style-flat {
+    margin-right: 1;
+    padding: 0;
     min-width: 0;
 }
 
@@ -416,6 +423,17 @@ DataTable > .datatable--header-hover {
     width: auto;
     color: $accent;
     padding: 0 1;
+}
+
+.query-toolbar .btn-query-db,
+.query-toolbar .btn-query-db.-style-default,
+.query-toolbar .btn-query-db.-style-flat {
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    margin-right: 1;
+    color: $accent;
+    background: $surface-elevated;
 }
 
 .query-status {
@@ -567,12 +585,14 @@ ModalScreen {
 }
 
 #history-list > .option-list--option-highlighted,
-#jump-list > .option-list--option-highlighted {
+#jump-list > .option-list--option-highlighted,
+#db-picker-list > .option-list--option-highlighted {
     background: $accent-soft;
     color: #f8fafc;
 }
 
-#jump-list {
+#jump-list,
+#db-picker-list {
     height: 14;
     margin-top: 1;
     background: $bg;

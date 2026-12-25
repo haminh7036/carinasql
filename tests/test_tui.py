@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import Checkbox, DataTable, Input, OptionList, TabbedContent, TextArea, Tree
+from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, TabbedContent, TextArea, Tree
 
 from carinasql.config import ConnectionProfile, ConnectionStore, SecretStore
 from carinasql.db.demo import ensure_demo_db
+from carinasql.state import SavedTab, WorkspaceState, WorkspaceStore
 from carinasql.ui.app import CarinaApp
 from carinasql.ui.modals import (
     CellDetailModal,
@@ -625,7 +626,7 @@ async def test_markup_brackets_safe_and_sidebar_keys_and_ddl_refresh(tmp_path: P
         await q_pane.execute_current_query()
         await pilot.pause(0.3)
         assert any(
-            o.name == "audit_tmp" for o in app.schema_objects["a"]["main"]
+            o.name == "audit_tmp" for o in app.schema_objects[("a", "")]["main"]
         )
 
         # Sidebar 'd' disconnects active connection 'a', active ID rolls to 'b'
@@ -707,12 +708,14 @@ async def test_connection_modal_requires_sqlite_path(tmp_path: Path) -> None:
         assert "SQLite file path is required" in status_text
 
 
-async def test_postgres_sidebar_database_switch(tmp_path: Path) -> None:
-    from carinasql.db.base import DatabaseDriver, TableObject
-    from carinasql.ui.sidebar import Sidebar
+def _make_fake_pg_driver_cls(db_data: dict[str, dict[str, list[tuple[int, str]]]], opened: list[str], closed: list[str]):
+    from dataclasses import replace
+
+    from carinasql.db.base import ColumnInfo, DatabaseDriver, PageResult, TableObject
 
     class _FakePgDriver(DatabaseDriver):
         dialect = "postgresql"
+        supports_multi_database = True
 
         def __init__(self, profile: ConnectionProfile) -> None:
             super().__init__(profile)
@@ -720,66 +723,256 @@ async def test_postgres_sidebar_database_switch(tmp_path: Path) -> None:
 
         def connect(self) -> None:
             self._conn = object()
+            opened.append(self._db)
 
         def close(self) -> None:
-            self._conn = None
+            if self._conn is not None:
+                self._conn = None
+                closed.append(self._db)
 
-        def _valid_column_names(self, cur, schema, table):
-            return {"id"}
-
-        def list_schemas(self):
-            return ["public"]
-
-        def list_objects(self, schema):
-            if self._db == "comic_dev":
-                return [TableObject(schema="public", name="comics", object_type="table")]
-            return []
-
-        def list_databases(self):
-            return ["comic_dev", "postgres"]
-
-        def current_database(self):
+        def current_database(self) -> str:
             return self._db
 
-        def switch_database(self, database: str) -> None:
-            self._db = database
-            self.profile.database = database
+        def open_database(self, database: str) -> _FakePgDriver:
+            child = _FakePgDriver(replace(self.profile, database=database))
+            child.connect()
+            return child
 
-        def get_columns(self, schema, table):
+        def _valid_column_names(self, cur, schema, table):
+            return {"id", "label"}
+
+        def list_databases(self) -> list[str]:
+            return sorted(db_data.keys())
+
+        def list_schemas(self) -> list[str]:
+            return ["public"]
+
+        def list_objects(self, schema: str) -> list[TableObject]:
+            return [
+                TableObject(schema="public", name=tbl, object_type="table")
+                for tbl in sorted(db_data.get(self._db, {}).keys())
+            ]
+
+        def list_all_columns(self, schema: str) -> dict[str, list[str]]:
+            return {
+                tbl: ["id", "label", f"{self._db}_col"]
+                for tbl in db_data.get(self._db, {})
+            }
+
+        def get_columns(self, schema: str, table: str) -> list[ColumnInfo]:
+            return [
+                ColumnInfo("id", "integer", False, None, True),
+                ColumnInfo("label", "text", False, None, False),
+            ]
+
+        def get_indexes(self, schema: str, table: str):
             return []
 
-        def get_indexes(self, schema, table):
+        def get_foreign_keys(self, schema: str, table: str):
             return []
 
-        def get_foreign_keys(self, schema, table):
-            return []
+        def get_ddl(self, schema: str, table: str) -> str:
+            return f"CREATE TABLE public.{table} (id integer PRIMARY KEY, label text);"
 
-        def get_ddl(self, schema, table):
-            return ""
+        def fetch_page(
+            self,
+            schema: str,
+            table: str,
+            page: int = 1,
+            page_size: int = 100,
+            where: str = "",
+            sort_col: str | None = None,
+            sort_dir: str = "ASC",
+            cached_total: int | None = None,
+        ) -> PageResult:
+            rows = list(db_data.get(self._db, {}).get(table, []))
+            return PageResult(
+                columns=["id", "label"],
+                rows=rows,
+                total_rows=len(rows),
+                page=page,
+                page_size=page_size,
+                elapsed_ms=1.0,
+            )
+
+    return _FakePgDriver
+
+
+async def test_postgres_concurrent_multi_database_tabs_and_disconnect(tmp_path: Path) -> None:
+    from carinasql.ui.modals import DatabasePickerModal
+
+    db_data = {
+        "comic_dev": {"items": [(1, "from_comic")]},
+        "postgres": {"items": [(2, "from_postgres")]},
+    }
+    opened: list[str] = []
+    closed: list[str] = []
+    fake_cls = _make_fake_pg_driver_cls(db_data, opened, closed)
 
     store = ConnectionStore(tmp_path / "connections.json", secrets=FakeSecretStore())
     profile = ConnectionProfile(id="pg1", name="local-pg", dialect="postgresql", database="postgres")
     app = CarinaApp(store=store)
-    driver = _FakePgDriver(profile)
+    driver = fake_cls(profile)
     driver.connect()
 
     async with app.run_test(size=(120, 40)) as pilot:
         app.profiles[profile.id] = profile
         app.drivers[profile.id] = driver
+        app.db_drivers[(profile.id, "postgres")] = driver
         await app.refresh_sidebar()
-        await app.open_query_tab("pg1", initial_sql="SELECT 1")
         await pilot.pause(0.2)
 
         tree = app.query_one("#schema-tree", Tree)
         conn_node = tree.root.children[0]
-        db_labels = [str(n.label) for n in conn_node.children]
-        assert "comic_dev" in db_labels
-        assert "postgres (active)" in db_labels
+        assert [str(n.label) for n in conn_node.children] == ["comic_dev", "postgres *"]
+        assert conn_node.children[0].is_expanded is False
+        assert conn_node.children[1].is_expanded is True
 
-        await app.switch_connection_database("pg1", "comic_dev")
-        await pilot.pause(0.2)
-        assert driver.current_database() == "comic_dev"
-        q_pane = app.query_one(QueryTabPane)
-        assert "comic_dev" in str(q_pane.query_one(".query-conn-label").render())
+        # Lazy expand comic_dev via Right arrow while keeping postgres open and cursor on comic_dev
+        tree.focus()
+        tree.move_cursor(conn_node.children[0], animate=False)
+        await pilot.pause(0.05)
+        await pilot.press("right")
+        await pilot.pause(0.3)
+
+        assert ("pg1", "comic_dev") in app.db_drivers
+        assert ("pg1", "postgres") in app.db_drivers
         conn_node2 = tree.root.children[0]
-        assert "comic_dev (active)" in [str(n.label) for n in conn_node2.children]
+        assert [str(n.label) for n in conn_node2.children] == ["comic_dev *", "postgres *"]
+        assert conn_node2.children[0].is_expanded is True
+        assert conn_node2.children[1].is_expanded is True
+        assert tree.cursor_node is not None
+        assert tree.cursor_node.data is not None
+        assert tree.cursor_node.data.name == "comic_dev"
+
+        # Open same-named table in both databases side by side
+        p_comic = await app.open_table_tab("pg1", "public", "items", "table", database="comic_dev")
+        p_pg = await app.open_table_tab("pg1", "public", "items", "table", database="postgres")
+        await pilot.pause(0.2)
+        assert p_comic is not None and p_pg is not None and p_comic != p_pg
+
+        workspace = app.query_one("#workspace-tabs", TabbedContent)
+        tbl_panes = {p.database: p for p in workspace.query(TableTabPane)}
+        assert set(tbl_panes.keys()) == {"comic_dev", "postgres"}
+        assert tbl_panes["comic_dev"].raw_rows == [(1, "from_comic")]
+        assert tbl_panes["postgres"].raw_rows == [(2, "from_postgres")]
+
+        # Separate autocomplete catalogs per database
+        assert "comic_dev_col" in app.catalogs[("pg1", "comic_dev")].tables["items"]
+        assert "postgres_col" not in app.catalogs[("pg1", "comic_dev")].tables["items"]
+        assert "postgres_col" in app.catalogs[("pg1", "postgres")].tables["items"]
+
+        # Query tab bound to comic_dev switches to postgres via Alt+D without closing table tabs
+        await app.open_query_tab("pg1", database="comic_dev", initial_sql="SELECT 1")
+        await pilot.pause(0.2)
+        q_pane = workspace.query_one(QueryTabPane)
+        assert q_pane.database == "comic_dev"
+        assert "comic_dev" in str(q_pane.query_one(".btn-query-db", Button).label)
+
+        await pilot.press("alt+d")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, DatabasePickerModal)
+        await pilot.press("down")
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert q_pane.database == "postgres"
+        assert "postgres" in str(q_pane.query_one(".btn-query-db", Button).label)
+        assert len(list(workspace.query(TableTabPane))) == 2
+
+        # Quick Jump lists tables from both databases
+        await pilot.press("ctrl+k")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, QuickJumpModal)
+        jump_opts = app.screen.query_one("#jump-list", OptionList)
+        labels = [str(jump_opts.get_option_at_index(i).prompt) for i in range(jump_opts.option_count)]
+        assert any("comic_dev.public" in lbl for lbl in labels)
+        assert any("postgres.public" in lbl for lbl in labels)
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        # Disconnect comic_dev only: keeps postgres driver & postgres table/query tabs open
+        tree.focus()
+        comic_node = tree.root.children[0].children[0]
+        tree.move_cursor(comic_node, animate=False)
+        await pilot.pause(0.05)
+        await pilot.press("d")
+        await pilot.pause(0.2)
+        assert ("pg1", "comic_dev") not in app.db_drivers
+        assert ("pg1", "postgres") in app.db_drivers
+        remaining_tbls = [p.database for p in workspace.query(TableTabPane)]
+        assert remaining_tbls == ["postgres"]
+        assert len(list(workspace.query(QueryTabPane))) == 1
+        assert "comic_dev" in closed
+
+        # Disconnect server node: closes remaining DB drivers and tabs
+        tree.move_cursor(tree.root.children[0], animate=False)
+        await pilot.pause(0.05)
+        await pilot.press("d")
+        await pilot.pause(0.2)
+        assert "pg1" not in app.drivers
+        assert not app.db_drivers
+        assert list(workspace.query(TableTabPane)) == []
+        assert list(workspace.query(QueryTabPane)) == []
+        assert "postgres" in closed
+
+
+async def test_postgres_multi_database_workspace_restore(tmp_path: Path) -> None:
+    db_data = {
+        "comic_dev": {"items": [(1, "from_comic")]},
+        "postgres": {"items": [(2, "from_postgres")]},
+    }
+    opened: list[str] = []
+    closed: list[str] = []
+    fake_cls = _make_fake_pg_driver_cls(db_data, opened, closed)
+
+    secrets = FakeSecretStore()
+    store = ConnectionStore(tmp_path / "connections.json", secrets=secrets)
+    profile = ConnectionProfile(
+        id="pg1",
+        name="local-pg",
+        dialect="postgresql",
+        host="127.0.0.1",
+        database="postgres",
+        username="minh",
+        save_password=True,
+    )
+    store.upsert(profile)
+    secrets.set_password("pg1", "secret")
+
+    ws_store = WorkspaceStore(tmp_path / "workspace.json")
+    ws_store.save(
+        WorkspaceState(
+            active_index=1,
+            tabs=[
+                SavedTab(
+                    kind="table",
+                    connection_id="pg1",
+                    database="comic_dev",
+                    schema="public",
+                    table_name="items",
+                ),
+                SavedTab(
+                    kind="query",
+                    connection_id="pg1",
+                    database="postgres",
+                    title="PG Query",
+                    sql="SELECT 2",
+                ),
+            ],
+        )
+    )
+
+    with patch("carinasql.ui.app.create_driver", side_effect=lambda p: fake_cls(p)):
+        app = CarinaApp(store=store, workspace_store=ws_store)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(0.4)
+            assert ("pg1", "postgres") in app.db_drivers
+            assert ("pg1", "comic_dev") in app.db_drivers
+            workspace = app.query_one("#workspace-tabs", TabbedContent)
+            tbl = workspace.query_one(TableTabPane)
+            q_pane = workspace.query_one(QueryTabPane)
+            assert tbl.database == "comic_dev"
+            assert tbl.raw_rows == [(1, "from_comic")]
+            assert q_pane.database == "postgres"
+            assert q_pane.current_sql() == "SELECT 2"
+            assert workspace.active == q_pane.pane_id

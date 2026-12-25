@@ -16,24 +16,31 @@ from textual.widgets import Button, Tree
 from carinasql.config import ConnectionProfile
 from carinasql.db import TableObject
 
+NodeKey = tuple[str, str, str, str, str]
+
 
 @dataclass(slots=True)
 class SchemaSnapshot:
     profile: ConnectionProfile
-    schemas: dict[str, list[TableObject]]
+    schemas: dict[str, list[TableObject]] = field(default_factory=dict)
     connected: bool = True
     databases: list[str] = field(default_factory=list)
-    active_database: str = ""
+    database_schemas: dict[str, dict[str, list[TableObject]]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class _NodeData:
     kind: Literal["connection", "database", "schema", "group", "object"]
     connection_id: str
+    database: str = ""
     schema: str = ""
     name: str = ""
     object_type: Literal["table", "view"] = "table"
     connected: bool = True
+
+
+def _node_key(data: _NodeData) -> NodeKey:
+    return (data.kind, data.connection_id, data.database, data.schema, data.name)
 
 
 class Sidebar(Widget):
@@ -44,6 +51,8 @@ class Sidebar(Widget):
         Binding("d", "disconnect_highlighted_connection", "Disconnect"),
         Binding("delete", "delete_highlighted_connection", "Delete"),
         Binding("slash", "quick_jump", "Jump"),
+        Binding("right", "expand_or_enter", "Expand", show=False),
+        Binding("left", "collapse_or_parent", "Collapse", show=False),
     ]
 
     class NewConnectionRequested(Message):
@@ -52,8 +61,9 @@ class Sidebar(Widget):
     class NewQueryRequested(Message):
         """Posted when user requests a new SQL query tab."""
 
-        def __init__(self, connection_id: str | None) -> None:
+        def __init__(self, connection_id: str | None, database: str = "") -> None:
             self.connection_id = connection_id
+            self.database = database
             super().__init__()
 
     class RefreshTreeRequested(Message):
@@ -90,8 +100,16 @@ class Sidebar(Widget):
     class QuickJumpRequested(Message):
         """Posted when user presses '/' in the schema sidebar."""
 
-    class DatabaseSwitchRequested(Message):
-        """Posted when user selects an inactive database node."""
+    class DatabaseOpenRequested(Message):
+        """Posted when user expands an unopened database node."""
+
+        def __init__(self, connection_id: str, database: str) -> None:
+            self.connection_id = connection_id
+            self.database = database
+            super().__init__()
+
+    class DatabaseDisconnectRequested(Message):
+        """Posted when user disconnects an open database node."""
 
         def __init__(self, connection_id: str, database: str) -> None:
             self.connection_id = connection_id
@@ -107,16 +125,23 @@ class Sidebar(Widget):
             schema: str,
             table_name: str,
             object_type: Literal["table", "view"],
+            database: str = "",
         ) -> None:
             self.connection_id = connection_id
             self.schema = schema
             self.table_name = table_name
             self.object_type = object_type
+            self.database = database
             super().__init__()
 
     def __init__(self, *, id: str = "sidebar") -> None:
         super().__init__(id=id)
         self._active_connection_id: str | None = None
+        self._active_database: str = ""
+
+    @property
+    def active_target(self) -> tuple[str | None, str]:
+        return (self._active_connection_id, self._active_database)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="sidebar-actions"):
@@ -128,9 +153,61 @@ class Sidebar(Widget):
         tree.guide_depth = 2
         yield tree
 
-    def populate(self, snapshots: list[SchemaSnapshot]) -> None:
-        """Rebuild the schema tree from loaded connection snapshots."""
+    def _capture_tree_state(
+        self,
+        tree: Tree[_NodeData | None],
+    ) -> tuple[set[NodeKey], set[NodeKey], set[NodeKey], set[NodeKey], NodeKey | None]:
+        seen_keys: set[NodeKey] = set()
+        expanded_keys: set[NodeKey] = set()
+        prev_connected_conn_keys: set[NodeKey] = set()
+        prev_connected_db_keys: set[NodeKey] = set()
+
+        def _walk(node: Any) -> None:
+            for child in node.children:
+                data = child.data
+                if data is not None:
+                    key = _node_key(data)
+                    seen_keys.add(key)
+                    if child.is_expanded:
+                        expanded_keys.add(key)
+                    if data.kind == "connection" and data.connected:
+                        prev_connected_conn_keys.add(key)
+                    elif data.kind == "database" and data.connected:
+                        prev_connected_db_keys.add(key)
+                _walk(child)
+
+        _walk(tree.root)
+        cursor_node = tree.cursor_node
+        prev_cursor_key = (
+            _node_key(cursor_node.data)
+            if cursor_node is not None and cursor_node.data is not None
+            else None
+        )
+        return (
+            seen_keys,
+            expanded_keys,
+            prev_connected_conn_keys,
+            prev_connected_db_keys,
+            prev_cursor_key,
+        )
+
+    def populate(
+        self,
+        snapshots: list[SchemaSnapshot],
+        *,
+        focus_key: NodeKey | None = None,
+    ) -> None:
+        """Rebuild the schema tree while preserving expansion state and cursor position."""
         tree = self.query_one("#schema-tree", Tree)
+        (
+            seen_keys,
+            expanded_keys,
+            prev_connected_conn_keys,
+            prev_connected_db_keys,
+            prev_cursor_key,
+        ) = self._capture_tree_state(tree)
+        node_by_key: dict[NodeKey, Any] = {}
+
         tree.clear()
         for snap in snapshots:
             short_dialect = "pg" if snap.profile.dialect == "postgresql" else snap.profile.dialect
@@ -138,110 +215,216 @@ class Sidebar(Widget):
                 conn_label = Text(f"{snap.profile.name} [{short_dialect}]")
             else:
                 conn_label = Text(f"{snap.profile.name} [{short_dialect}] (offline)")
+            conn_data = _NodeData(
+                kind="connection",
+                connection_id=snap.profile.id,
+                connected=snap.connected,
+            )
+            conn_key = _node_key(conn_data)
+            expand_conn = snap.connected and (
+                conn_key not in prev_connected_conn_keys or conn_key in expanded_keys
+            )
             conn_node = tree.root.add(
                 conn_label,
-                data=_NodeData(
-                    kind="connection",
-                    connection_id=snap.profile.id,
-                    connected=snap.connected,
-                ),
-                expand=snap.connected,
+                data=conn_data,
+                expand=expand_conn,
             )
+            node_by_key[conn_key] = conn_node
             if not snap.connected:
                 continue
             if snap.databases:
                 for db_name in snap.databases:
-                    if db_name == snap.active_database:
+                    if db_name in snap.database_schemas:
+                        db_data = _NodeData(
+                            kind="database",
+                            connection_id=snap.profile.id,
+                            database=db_name,
+                            name=db_name,
+                            connected=True,
+                        )
+                        db_key = _node_key(db_data)
+                        should_expand = (
+                            db_key not in prev_connected_db_keys
+                            or db_key in expanded_keys
+                            or db_key == focus_key
+                        )
                         db_node = conn_node.add(
-                            Text(f"{db_name} (active)"),
-                            data=_NodeData(
-                                kind="database",
-                                connection_id=snap.profile.id,
-                                name=db_name,
-                                connected=True,
-                            ),
-                            expand=True,
+                            Text(f"{db_name} *", style="bold"),
+                            data=db_data,
+                            expand=should_expand,
+                            allow_expand=True,
                         )
-                        self._add_schema_nodes(db_node, snap.profile.id, snap.schemas)
+                        node_by_key[db_key] = db_node
+                        self._add_schema_nodes(
+                            db_node,
+                            snap.profile.id,
+                            snap.database_schemas[db_name],
+                            database=db_name,
+                            seen_keys=seen_keys,
+                            expanded_keys=expanded_keys,
+                            node_by_key=node_by_key,
+                        )
                     else:
-                        conn_node.add_leaf(
-                            Text(db_name),
-                            data=_NodeData(
-                                kind="database",
-                                connection_id=snap.profile.id,
-                                name=db_name,
-                                connected=False,
-                            ),
+                        db_data = _NodeData(
+                            kind="database",
+                            connection_id=snap.profile.id,
+                            database=db_name,
+                            name=db_name,
+                            connected=False,
                         )
+                        db_node = conn_node.add(
+                            Text(db_name),
+                            data=db_data,
+                            expand=False,
+                            allow_expand=True,
+                        )
+                        node_by_key[_node_key(db_data)] = db_node
             else:
-                self._add_schema_nodes(conn_node, snap.profile.id, snap.schemas)
+                self._add_schema_nodes(
+                    conn_node,
+                    snap.profile.id,
+                    snap.schemas,
+                    database="",
+                    seen_keys=seen_keys,
+                    expanded_keys=expanded_keys,
+                    node_by_key=node_by_key,
+                )
+
+        target_key = focus_key or prev_cursor_key
+        if target_key is not None and target_key in node_by_key:
+            target_node = node_by_key[target_key]
+
+            def _restore_cursor() -> None:
+                tree.move_cursor(target_node, animate=False)
+                tree.scroll_to_node(target_node, animate=False)
+
+            # Defer cursor restore until Textual recomputes line offsets after tree.clear().
+            tree.call_after_refresh(_restore_cursor)
 
         connected_ids = [snap.profile.id for snap in snapshots if snap.connected]
         if self._active_connection_id not in connected_ids:
             self._active_connection_id = connected_ids[0] if connected_ids else None
+            self._active_database = ""
+        elif self._active_database:
+            active_snap = next(
+                (s for s in snapshots if s.profile.id == self._active_connection_id), None
+            )
+            if active_snap is None or (
+                active_snap.databases and self._active_database not in active_snap.databases
+            ):
+                self._active_database = ""
 
     def _add_schema_nodes(
         self,
         parent: Any,
         connection_id: str,
         schemas: dict[str, list[TableObject]],
+        *,
+        database: str,
+        seen_keys: set[NodeKey],
+        expanded_keys: set[NodeKey],
+        node_by_key: dict[NodeKey, Any],
     ) -> None:
         for schema_name, objects in schemas.items():
-            schema_node = parent.add(
-                schema_name,
-                data=_NodeData(
-                    kind="schema",
-                    connection_id=connection_id,
-                    schema=schema_name,
-                ),
-                expand=True,
-            )
             tables = [o for o in objects if o.object_type == "table"]
             views = [o for o in objects if o.object_type == "view"]
-            if tables:
-                tbl_group = schema_node.add(
-                    f"Tables ({len(tables)})",
-                    data=_NodeData(
-                        kind="group",
-                        connection_id=connection_id,
-                        schema=schema_name,
-                        name="tables",
-                    ),
-                    expand=True,
+            schema_data = _NodeData(
+                kind="schema",
+                connection_id=connection_id,
+                database=database,
+                schema=schema_name,
+            )
+            schema_key = _node_key(schema_data)
+            if not tables and not views:
+                node_by_key[schema_key] = parent.add_leaf(
+                    Text(f"{schema_name} (0)"),
+                    data=schema_data,
                 )
+                continue
+
+            expand_schema = schema_key not in seen_keys or schema_key in expanded_keys
+            schema_node = parent.add(
+                Text(schema_name),
+                data=schema_data,
+                expand=expand_schema,
+            )
+            node_by_key[schema_key] = schema_node
+            if tables:
+                tbl_group_data = _NodeData(
+                    kind="group",
+                    connection_id=connection_id,
+                    database=database,
+                    schema=schema_name,
+                    name="tables",
+                )
+                tbl_group_key = _node_key(tbl_group_data)
+                tbl_group = schema_node.add(
+                    Text(f"Tables ({len(tables)})"),
+                    data=tbl_group_data,
+                    expand=tbl_group_key not in seen_keys or tbl_group_key in expanded_keys,
+                )
+                node_by_key[tbl_group_key] = tbl_group
                 for tbl in tables:
-                    tbl_group.add_leaf(
-                        tbl.name,
-                        data=_NodeData(
-                            kind="object",
-                            connection_id=connection_id,
-                            schema=tbl.schema,
-                            name=tbl.name,
-                            object_type="table",
-                        ),
+                    obj_data = _NodeData(
+                        kind="object",
+                        connection_id=connection_id,
+                        database=database,
+                        schema=tbl.schema,
+                        name=tbl.name,
+                        object_type="table",
+                    )
+                    node_by_key[_node_key(obj_data)] = tbl_group.add_leaf(
+                        Text(tbl.name),
+                        data=obj_data,
                     )
             if views:
-                view_group = schema_node.add(
-                    f"Views ({len(views)})",
-                    data=_NodeData(
-                        kind="group",
-                        connection_id=connection_id,
-                        schema=schema_name,
-                        name="views",
-                    ),
-                    expand=True,
+                view_group_data = _NodeData(
+                    kind="group",
+                    connection_id=connection_id,
+                    database=database,
+                    schema=schema_name,
+                    name="views",
                 )
+                view_group_key = _node_key(view_group_data)
+                view_group = schema_node.add(
+                    Text(f"Views ({len(views)})"),
+                    data=view_group_data,
+                    expand=view_group_key not in seen_keys or view_group_key in expanded_keys,
+                )
+                node_by_key[view_group_key] = view_group
                 for view in views:
-                    view_group.add_leaf(
-                        view.name,
-                        data=_NodeData(
-                            kind="object",
-                            connection_id=connection_id,
-                            schema=view.schema,
-                            name=view.name,
-                            object_type="view",
-                        ),
+                    obj_data = _NodeData(
+                        kind="object",
+                        connection_id=connection_id,
+                        database=database,
+                        schema=view.schema,
+                        name=view.name,
+                        object_type="view",
                     )
+                    node_by_key[_node_key(obj_data)] = view_group.add_leaf(
+                        Text(view.name),
+                        data=obj_data,
+                    )
+
+    def action_expand_or_enter(self) -> None:
+        tree = self.query_one("#schema-tree", Tree)
+        if self.app.focused is not tree or tree.cursor_node is None:
+            return
+        node = tree.cursor_node
+        if node.allow_expand and not node.is_expanded:
+            node.expand()
+        elif node.is_expanded and node.children:
+            tree.move_cursor(node.children[0], animate=False)
+
+    def action_collapse_or_parent(self) -> None:
+        tree = self.query_one("#schema-tree", Tree)
+        if self.app.focused is not tree or tree.cursor_node is None:
+            return
+        node = tree.cursor_node
+        if node.is_expanded and node.children:
+            node.collapse()
+        elif node.parent is not None and node.parent is not tree.root:
+            tree.move_cursor(node.parent, animate=False)
 
     def action_edit_highlighted_connection(self) -> None:
         tree = self.query_one("#schema-tree", Tree)
@@ -252,13 +435,14 @@ class Sidebar(Widget):
     def action_disconnect_highlighted_connection(self) -> None:
         tree = self.query_one("#schema-tree", Tree)
         node = tree.cursor_node
-        if (
-            node is not None
-            and node.data is not None
-            and node.data.kind == "connection"
-            and node.data.connected
-        ):
+        if node is None or node.data is None:
+            return
+        if node.data.kind == "connection" and node.data.connected:
             self.post_message(self.ConnectionDisconnectRequested(node.data.connection_id))
+        elif node.data.kind == "database" and node.data.connected:
+            self.post_message(
+                self.DatabaseDisconnectRequested(node.data.connection_id, node.data.name)
+            )
 
     def action_delete_highlighted_connection(self) -> None:
         tree = self.query_one("#schema-tree", Tree)
@@ -273,30 +457,44 @@ class Sidebar(Widget):
         if event.button.id == "btn-sidebar-conn":
             self.post_message(self.NewConnectionRequested())
         elif event.button.id == "btn-sidebar-sql":
-            self.post_message(self.NewQueryRequested(self._active_connection_id))
+            self.post_message(
+                self.NewQueryRequested(self._active_connection_id, self._active_database)
+            )
         elif event.button.id == "btn-sidebar-refresh":
             self.post_message(self.RefreshTreeRequested())
 
+    def on_tree_node_expanded(self, event: Tree.NodeExpanded[_NodeData | None]) -> None:
+        data = event.node.data
+        if data is not None and data.kind == "database" and not data.connected:
+            self._active_connection_id = data.connection_id
+            self._active_database = data.name
+            self.post_message(self.DatabaseOpenRequested(data.connection_id, data.name))
+
     def on_tree_node_highlighted(self, event: Tree.NodeHighlighted[_NodeData | None]) -> None:
         data = event.node.data
-        if data is not None:
-            self._active_connection_id = data.connection_id
+        if data is None:
+            return
+        if data.kind == "connection" and not data.connected:
+            return
+        self._active_connection_id = data.connection_id
+        self._active_database = data.database
 
     def on_tree_node_selected(self, event: Tree.NodeSelected[_NodeData | None]) -> None:
         data = event.node.data
         if data is None:
             return
-        self._active_connection_id = data.connection_id
         if data.kind == "connection" and not data.connected:
             self.post_message(self.ConnectionConnectRequested(data.connection_id))
-        elif data.kind == "database" and not data.connected:
-            self.post_message(self.DatabaseSwitchRequested(data.connection_id, data.name))
-        elif data.kind == "object":
+            return
+        self._active_connection_id = data.connection_id
+        self._active_database = data.database
+        if data.kind == "object":
             self.post_message(
                 self.TableOpenRequested(
                     connection_id=data.connection_id,
                     schema=data.schema,
                     table_name=data.name,
                     object_type=data.object_type,
+                    database=data.database,
                 )
             )

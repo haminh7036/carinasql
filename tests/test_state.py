@@ -19,6 +19,7 @@ def test_workspace_store_roundtrip_and_invalid_json(tmp_path: Path) -> None:
             SavedTab(
                 kind="table",
                 connection_id="c1",
+                database="comic_dev",
                 schema="main",
                 table_name="orders",
                 object_type="table",
@@ -30,6 +31,7 @@ def test_workspace_store_roundtrip_and_invalid_json(tmp_path: Path) -> None:
             SavedTab(
                 kind="query",
                 connection_id="c1",
+                database="verina",
                 title="Sales",
                 sql="SELECT * FROM orders",
             ),
@@ -38,6 +40,16 @@ def test_workspace_store_roundtrip_and_invalid_json(tmp_path: Path) -> None:
     store.save(state)
     assert stat.S_IMODE(ws_path.stat().st_mode) == 0o600
     assert store.load() == state
+
+    # Backward compatibility: legacy JSON without "database" loads as empty string
+    ws_path.write_text(
+        '{"active_index": 0, "tabs": [{"kind": "table", "connection_id": "c1", '
+        '"schema": "main", "table_name": "orders"}]}',
+        encoding="utf-8",
+    )
+    legacy = store.load()
+    assert len(legacy.tabs) == 1
+    assert legacy.tabs[0].database == ""
 
     ws_path.write_text("{invalid json", encoding="utf-8")
     assert store.load() == WorkspaceState()

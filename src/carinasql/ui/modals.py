@@ -665,7 +665,7 @@ class InsertRowModal(BaseModal[dict[str, Any] | None]):
             self.dismiss(self._collect_values())
 
 
-class QuickJumpModal(_FilterListModal[tuple[str, str, str, Literal["table", "view"]]]):
+class QuickJumpModal(_FilterListModal[tuple[str, str, str, str, Literal["table", "view"]]]):
     """Filterable dialog to jump directly to any loaded table or view."""
 
     filter_id = "jump-filter"
@@ -677,24 +677,49 @@ class QuickJumpModal(_FilterListModal[tuple[str, str, str, Literal["table", "vie
 
     def __init__(
         self,
-        items: list[tuple[str, str, str, str, Literal["table", "view"]]],
-        *,
-        show_connection: bool = False,
+        items: list[tuple[str, str, str, str, str, Literal["table", "view"]]],
     ) -> None:
-        self._show_connection = show_connection
         super().__init__("Jump to Table / View", items)
 
     def _matches(self, item: Any, needle: str) -> bool:
-        return needle in item[3].lower() or needle in item[2].lower() or needle in item[1].lower()
+        return (
+            needle in item[4].lower()
+            or needle in item[3].lower()
+            or needle in item[1].lower()
+            or needle in item[2].lower()
+        )
 
     def _format_option(self, item: Any) -> str:
-        _, conn_name, schema, obj_name, obj_type = item
-        scope = f"{conn_name}.{schema}" if self._show_connection else schema
-        return f"{obj_name} [{obj_type}] {scope}"
+        _, _, scope_label, _, obj_name, obj_type = item
+        return f"{obj_name} [{obj_type}] {scope_label}"
 
-    def _result_value(self, item: Any) -> tuple[str, str, str, Literal["table", "view"]]:
-        conn_id, _, schema, obj_name, obj_type = item
-        return (conn_id, schema, obj_name, obj_type)
+    def _result_value(self, item: Any) -> tuple[str, str, str, str, Literal["table", "view"]]:
+        conn_id, database, _, schema, obj_name, obj_type = item
+        return (conn_id, database, schema, obj_name, obj_type)
+
+
+class DatabasePickerModal(_FilterListModal[str]):
+    """Filterable dialog to select a database on a multi-database server."""
+
+    filter_id = "db-picker-filter"
+    filter_placeholder = "Filter databases..."
+    list_id = "db-picker-list"
+    cancel_id = "btn-db-cancel"
+    ok_id = "btn-db-ok"
+    ok_label = "Select"
+
+    def __init__(self, databases: list[str], current_database: str = "") -> None:
+        self._current = current_database
+        super().__init__("Select Database", databases)
+
+    def _matches(self, item: Any, needle: str) -> bool:
+        return needle in item.lower()
+
+    def _format_option(self, item: Any) -> str:
+        return f"{item} (current)" if item == self._current else item
+
+    def _result_value(self, item: Any) -> str:
+        return item
 
 
 class PasswordPromptModal(BaseModal[tuple[str, bool] | None]):

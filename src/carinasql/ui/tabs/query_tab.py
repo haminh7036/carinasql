@@ -150,13 +150,14 @@ class QueryTabPane(TabPane):
 
     BINDINGS = [
         Binding("f5", "run_query", "Run SQL", priority=True),
-        Binding("ctrl+r", "run_query", "Run SQL", priority=True),
+        Binding("ctrl+r", "run_query", "Run SQL", show=False, priority=True),
         Binding("f9", "run_statement", "Run Stmt", show=False, priority=True),
         Binding("alt+enter", "run_statement", "Run Stmt", show=False, priority=True),
+        Binding("alt+d", "switch_database", "DB", priority=True),
         Binding("ctrl+o", "open_sql_file", "Open SQL", show=False, priority=True),
         Binding("ctrl+s", "save_sql_file", "Save SQL", show=False, priority=True),
-        Binding("alt+up", "history_prev", "Prev query", priority=True),
-        Binding("alt+down", "history_next", "Next query", priority=True),
+        Binding("alt+up", "history_prev", "Prev query", show=False, priority=True),
+        Binding("alt+down", "history_next", "Next query", show=False, priority=True),
         Binding("alt+h", "open_history", "History", priority=True),
         Binding("v", "view_cell", "View", show=False),
         Binding("y", "copy_cell", "Copy", show=False),
@@ -170,22 +171,26 @@ class QueryTabPane(TabPane):
         title: str,
         connection_id: str,
         driver: DatabaseDriver,
+        database: str = "",
         initial_sql: str = "",
         history_store: HistoryStore | None = None,
         catalog_provider: Callable[[], SchemaCatalog] | None = None,
         on_state_changed: Callable[[], None] | None = None,
         on_schema_changed: Callable[[], None] | None = None,
+        on_switch_database: Callable[[QueryTabPane], None] | None = None,
     ) -> None:
         super().__init__(title, id=pane_id)
         self.pane_id = pane_id
         self.title_text = title
         self.connection_id = connection_id
         self.driver = driver
+        self.database = database
         self._initial_sql = initial_sql
         self._history_store = history_store
         self._catalog_provider = catalog_provider
         self._on_state_changed = on_state_changed
         self._on_schema_changed = on_schema_changed
+        self._on_switch_database = on_switch_database
 
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
@@ -208,16 +213,22 @@ class QueryTabPane(TabPane):
                 classes="query-editor",
             )
             with Horizontal(classes="query-toolbar"):
-                yield Button("Run (F5)", classes="btn-run btn-primary")
+                yield Button("Run", classes="btn-run btn-primary")
                 yield Button("Open", classes="btn-open-sql")
                 yield Button("Save", classes="btn-save-sql")
                 yield Button("History", classes="btn-history")
                 yield Button("Clear", classes="btn-clear")
                 yield Button("Export", classes="btn-export")
-                yield Static(
-                    self._connection_label_text(),
-                    classes="query-conn-label",
-                )
+                if self.driver.supports_multi_database:
+                    yield Button(
+                        self._connection_label_text(),
+                        classes="btn-query-db",
+                    )
+                else:
+                    yield Static(
+                        self._connection_label_text(),
+                        classes="query-conn-label",
+                    )
                 yield Static("Ready", classes="query-status")
             yield Static("", classes="query-error")
             yield DataTable(cursor_type="cell", zebra_stripes=True, classes="query-grid")
@@ -226,12 +237,37 @@ class QueryTabPane(TabPane):
             yield popup
 
     def _connection_label_text(self) -> Text:
-        active_db = self.driver.current_database()
-        suffix = active_db if (self.driver.dialect == "postgresql" and active_db) else self.driver.dialect
-        return Text(f"[{self.driver.profile.name} / {suffix}]")
+        active_db = self.database or self.driver.current_database()
+        if self.driver.supports_multi_database and active_db:
+            raw = f"{self.driver.profile.name}/{active_db}"
+            if len(raw) > 20:
+                raw = raw[:17] + "..."
+            return Text(raw)
+        return Text(f"[{self.driver.profile.name}/{self.driver.dialect}]")
 
     def refresh_connection_label(self) -> None:
-        self.query_one(".query-conn-label", Static).update(self._connection_label_text())
+        label = self._connection_label_text()
+        if self.driver.supports_multi_database:
+            self.query_one(".btn-query-db", Button).label = label
+        else:
+            self.query_one(".query-conn-label", Static).update(label)
+
+    def rebind_driver(
+        self,
+        driver: DatabaseDriver,
+        database: str,
+        catalog_provider: Callable[[], SchemaCatalog],
+    ) -> None:
+        self.driver = driver
+        self.database = database
+        self._catalog_provider = catalog_provider
+        self.hide_completion()
+        self.refresh_connection_label()
+        self._notify_state_changed()
+
+    def action_switch_database(self) -> None:
+        if self.driver.supports_multi_database and self._on_switch_database is not None:
+            self._on_switch_database(self)
 
     def current_sql(self) -> str:
         try:
@@ -536,3 +572,5 @@ class QueryTabPane(TabPane):
             self._notify_state_changed()
         elif btn.has_class("btn-export"):
             self.open_export_csv()
+        elif btn.has_class("btn-query-db"):
+            self.action_switch_database()

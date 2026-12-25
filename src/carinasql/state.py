@@ -16,6 +16,7 @@ class SavedTab:
 
     kind: Literal["table", "query"]
     connection_id: str
+    database: str = ""
     schema: str = ""
     table_name: str = ""
     object_type: Literal["table", "view"] = "table"
@@ -56,6 +57,7 @@ class SavedTab:
         return cls(
             kind=kind,  # type: ignore[arg-type]
             connection_id=connection_id,
+            database=str(data.get("database") or ""),
             schema=str(data.get("schema") or ""),
             table_name=str(data.get("table_name") or ""),
             object_type=obj_type,  # type: ignore[arg-type]

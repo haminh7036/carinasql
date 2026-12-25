@@ -158,6 +158,7 @@ class TableTabPane(TabPane):
         schema: str,
         table_name: str,
         object_type: Literal["table", "view"] = "table",
+        database: str = "",
         page_size: int = 100,
         where_clause: str = "",
         sort_col: str | None = None,
@@ -168,6 +169,7 @@ class TableTabPane(TabPane):
         super().__init__(title, id=pane_id)
         self.pane_id = pane_id
         self.connection_id = connection_id
+        self.database = database
         self.driver = driver
         self.schema = schema
         self.table_name = table_name

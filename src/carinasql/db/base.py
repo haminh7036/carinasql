@@ -86,6 +86,7 @@ class DatabaseDriver(ABC):
     """Interface and shared query/mutation logic for SQL backend drivers."""
 
     dialect: str
+    supports_multi_database: bool = False
 
     def __init__(self, profile: ConnectionProfile) -> None:
         self.profile = profile
@@ -184,9 +185,9 @@ class DatabaseDriver(ABC):
         """Return the active database name for this connection."""
         return self.profile.database
 
-    def switch_database(self, database: str) -> None:
-        """Switch the active database on this connection."""
-        raise DatabaseError(f"Switching database is not supported for {self.dialect}.")
+    def open_database(self, database: str) -> DatabaseDriver:
+        """Open a sibling connection to another database on the same server."""
+        raise DatabaseError(f"Opening multiple databases is not supported for {self.dialect}.")
 
     def connection_summary(self) -> str:
         """Return a short human-readable summary of the open connection."""

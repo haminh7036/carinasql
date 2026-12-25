@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from carinasql.db.base import (
@@ -28,6 +29,7 @@ def _import_psycopg() -> Any:
 
 class PostgresDriver(DatabaseDriver):
     dialect = "postgresql"
+    supports_multi_database = True
 
     def __init__(self, profile: Any) -> None:
         super().__init__(profile)
@@ -70,22 +72,11 @@ class PostgresDriver(DatabaseDriver):
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
 
-    def switch_database(self, database: str) -> None:
-        if database == self._current_database and self.is_connected():
-            return
-        prev_db = self._current_database
-        self._current_database = database
-        self.close()
-        try:
-            self.connect()
-        except DatabaseError:
-            self._current_database = prev_db
-            try:
-                self.connect()
-            except DatabaseError:
-                pass
-            raise
-        self.profile.database = database
+    def open_database(self, database: str) -> PostgresDriver:
+        child_profile = replace(self.profile, database=database)
+        driver = PostgresDriver(child_profile)
+        driver.connect()
+        return driver
 
     def connection_summary(self) -> str:
         with self._lock:

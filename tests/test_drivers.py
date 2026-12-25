@@ -156,7 +156,9 @@ def test_postgres_sslmode_read_commits_and_bulk_columns(monkeypatch: Any) -> Non
     assert fake_conn.commits == 2
 
 
-def test_postgres_list_databases_switch_and_summary(monkeypatch: Any) -> None:
+def test_postgres_list_databases_open_database_and_summary(monkeypatch: Any) -> None:
+    from carinasql.db.base import DatabaseError
+
     cur = _FakeCursor(rows=[("comic_dev",), ("postgres",)])
     calls: list[dict[str, Any]] = []
 
@@ -171,30 +173,50 @@ def test_postgres_list_databases_switch_and_summary(monkeypatch: Any) -> None:
     fake_psycopg.connect = _connect  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
 
+    assert PostgresDriver.supports_multi_database is True
+    assert MySQLDriver.supports_multi_database is False
+
     drv = PostgresDriver(
-        ConnectionProfile(name="pg", dialect="postgresql", host="127.0.0.1", username="minh")
+        ConnectionProfile(
+            name="pg",
+            dialect="postgresql",
+            host="db.local",
+            port=5433,
+            username="minh",
+            password="secret",
+            ssl_mode="require",
+        )
     )
     drv.connect()
     assert drv.current_database() == "postgres"
     assert drv.list_databases() == ["comic_dev", "postgres"]
 
-    # Successful switch updates current_database and profile.database
-    drv.switch_database("comic_dev")
-    assert drv.current_database() == "comic_dev"
-    assert drv.profile.database == "comic_dev"
+    # open_database returns an independent sibling driver without mutating primary
+    child = drv.open_database("comic_dev")
+    assert isinstance(child, PostgresDriver)
+    assert child is not drv
+    assert child.current_database() == "comic_dev"
+    assert child.profile.database == "comic_dev"
+    assert child.profile.host == "db.local"
+    assert child.profile.port == 5433
+    assert child.profile.username == "minh"
+    assert child.profile.password == "secret"
+    assert child.profile.ssl_mode == "require"
+    assert drv.current_database() == "postgres"
+    assert drv.profile.database == ""
     assert calls[-1]["dbname"] == "comic_dev"
 
-    # Failed switch restores previous database
+    # Failed open_database raises DatabaseError and leaves primary open
     try:
-        drv.switch_database("missing_db")
-    except Exception:
-        pass
-    assert drv.current_database() == "comic_dev"
-    assert drv.profile.database == "comic_dev"
-    assert calls[-1]["dbname"] == "comic_dev"
+        drv.open_database("missing_db")
+        raise AssertionError("Expected DatabaseError for missing_db")
+    except DatabaseError as exc:
+        assert "missing_db" in str(exc) or "does not exist" in str(exc)
+    assert drv.is_connected() is True
+    assert drv.current_database() == "postgres"
 
     # connection_summary formats user, db, and count
-    cur._rows = [("minh", "comic_dev")]
+    cur._rows = [("minh", "postgres")]
     summary = drv.connection_summary()
-    assert "comic_dev" in summary
+    assert "postgres" in summary
     assert "minh" in summary
