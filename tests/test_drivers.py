@@ -256,3 +256,125 @@ def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> Non
     assert my_fks[0].ref_schema == "shop_crm"
     assert my_fks[0].ref_table == "customers"
     assert my_fks[0].ref_column == "id"
+
+
+def test_postgres_autocommit_ddl_and_view_ddl(monkeypatch: Any) -> None:
+    from carinasql.db.base import DatabaseError
+
+    class _AutocommitConn(_FakeConn):
+        def __init__(self, cursor: _FakeCursor) -> None:
+            super().__init__(cursor)
+            self._autocommit = False
+            self.autocommit_events: list[bool] = []
+            self.exec_autocommit_states: list[bool] = []
+
+        @property
+        def autocommit(self) -> bool:
+            return self._autocommit
+
+        @autocommit.setter
+        def autocommit(self, value: bool) -> None:
+            self._autocommit = value
+            self.autocommit_events.append(value)
+
+    class _RecordingCursor(_FakeCursor):
+        def __init__(self, conn: _AutocommitConn) -> None:
+            super().__init__()
+            self._owner = conn
+            self.fail_sql = ""
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            self._owner.exec_autocommit_states.append(self._owner.autocommit)
+            if self.fail_sql and self.fail_sql in sql:
+                raise RuntimeError("boom")
+
+    holder: dict[str, _AutocommitConn] = {}
+
+    def _connect(**_: Any) -> _AutocommitConn:
+        conn = _AutocommitConn(_FakeCursor())
+        conn._cursor = _RecordingCursor(conn)
+        holder["conn"] = conn
+        return conn
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = _connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    drv = PostgresDriver(
+        ConnectionProfile(name="pg", dialect="postgresql", database="postgres", username="minh")
+    )
+    drv.connect()
+    conn = holder["conn"]
+
+    drv.execute_ddl('CREATE DATABASE "analytics"', autocommit=True)
+    assert conn.rollbacks == 1
+    assert conn.autocommit is False
+    assert conn.autocommit_events == [True, False]
+    assert conn.exec_autocommit_states == [True]
+
+    conn._cursor.fail_sql = "DROP DATABASE"
+    try:
+        drv.execute_ddl('DROP DATABASE "analytics"', autocommit=True)
+        raise AssertionError("Expected DatabaseError")
+    except DatabaseError as exc:
+        assert "boom" in str(exc)
+    assert conn.autocommit is False
+    assert conn.autocommit_events == [True, False, True, False]
+
+    # get_ddl returns CREATE OR REPLACE VIEW when pg_views has a row
+    view_cur = _FakeCursor(rows=[("SELECT id, name FROM public.customers;",)])
+    conn._cursor = view_cur  # type: ignore[assignment]
+    view_ddl = drv.get_ddl("public", "v_customers")
+    assert view_ddl == (
+        'CREATE OR REPLACE VIEW "public"."v_customers" AS\n'
+        "SELECT id, name FROM public.customers;"
+    )
+
+    # Falls back to CREATE TABLE when pg_views has no row
+    def _table_execute(self: _FakeCursor, sql: str, params: Any = None) -> None:
+        self.executed.append((sql, params))
+        if "pg_views" in sql:
+            self._rows = []
+        elif "pg_index" in sql:
+            self._rows = [("id",)]
+        elif "information_schema.columns" in sql:
+            self._rows = [("id", "integer", "NO", None)]
+        else:
+            self._rows = []
+
+    tbl_cur = _FakeCursor()
+    tbl_cur.execute = types.MethodType(_table_execute, tbl_cur)  # type: ignore[method-assign]
+    conn._cursor = tbl_cur  # type: ignore[assignment]
+    tbl_ddl = drv.get_ddl("public", "customers")
+    assert tbl_ddl.startswith('CREATE TABLE "public"."customers" (')
+
+
+def test_mysql_list_schemas_filters_system_and_keeps_pinned(monkeypatch: Any) -> None:
+    cur = _FakeCursor(
+        rows=[
+            ("information_schema",),
+            ("shop",),
+            ("mysql",),
+            ("analytics",),
+            ("performance_schema",),
+            ("sys",),
+        ]
+    )
+    fake_conn = _FakeConn(cur)
+    fake_pymysql = types.ModuleType("pymysql")
+    fake_pymysql.connect = lambda **_: fake_conn  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymysql", fake_pymysql)
+
+    drv = MySQLDriver(
+        ConnectionProfile(name="my", dialect="mysql", database="shop", username="root")
+    )
+    drv.connect()
+    assert drv.list_schemas() == ["analytics", "shop"]
+    assert any(sql == "SHOW DATABASES" for sql, _ in cur.executed)
+
+    pinned_sys = MySQLDriver(
+        ConnectionProfile(name="my2", dialect="mysql", database="mysql", username="root")
+    )
+    pinned_sys.connect()
+    assert pinned_sys.list_schemas() == ["analytics", "mysql", "shop"]

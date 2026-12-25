@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 import re
-from typing import Any
+from typing import Any, Literal
 
 _NON_DOM_CHARS = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -303,3 +304,126 @@ def format_cell(value: Any, max_len: int = 120) -> str:
     if len(text) > max_len:
         return text[: max_len - 1] + "…"
     return text
+
+
+_NUMERIC_TYPE_TOKENS = (
+    "int",
+    "serial",
+    "numeric",
+    "decimal",
+    "real",
+    "float",
+    "double",
+    "dec",
+    "fixed",
+    "number",
+)
+
+
+def build_rename_table_statement(
+    dialect: str,
+    schema: str | None,
+    table: str,
+    new_name: str,
+) -> tuple[str, str]:
+    """Build dialect-quoted table rename SQL and preview."""
+    cleaned = new_name.strip()
+    if not cleaned:
+        raise ValueError("New table name is required.")
+    source = qualify_table(schema, table, dialect)
+    if dialect == "mysql":
+        dest = qualify_table(schema, cleaned, dialect)
+        sql = f"RENAME TABLE {source} TO {dest}"
+    else:
+        sql = f"ALTER TABLE {source} RENAME TO {quote_ident(cleaned, dialect)}"
+    return sql, f"{sql};"
+
+
+def build_truncate_table_statement(
+    dialect: str,
+    schema: str | None,
+    table: str,
+) -> tuple[str, str]:
+    """Build dialect-quoted truncate SQL (DELETE FROM on SQLite) and preview."""
+    target = qualify_table(schema, table, dialect)
+    sql = f"DELETE FROM {target}" if dialect == "sqlite" else f"TRUNCATE TABLE {target}"
+    return sql, f"{sql};"
+
+
+def build_drop_object_statement(
+    dialect: str,
+    schema: str | None,
+    name: str,
+    object_type: Literal["table", "view"],
+) -> tuple[str, str]:
+    """Build dialect-quoted DROP TABLE / DROP VIEW SQL and preview."""
+    kind = "VIEW" if object_type == "view" else "TABLE"
+    sql = f"DROP {kind} {qualify_table(schema, name, dialect)}"
+    return sql, f"{sql};"
+
+
+def build_create_database_statement(dialect: str, database: str) -> tuple[str, str]:
+    """Build dialect-quoted CREATE DATABASE SQL and preview for PostgreSQL/MySQL."""
+    if dialect not in ("postgresql", "mysql"):
+        raise ValueError(f"Creating databases is not supported for {dialect}.")
+    cleaned = database.strip()
+    if not cleaned:
+        raise ValueError("Database name is required.")
+    sql = f"CREATE DATABASE {quote_ident(cleaned, dialect)}"
+    return sql, f"{sql};"
+
+
+def build_drop_database_statement(dialect: str, database: str) -> tuple[str, str]:
+    """Build dialect-quoted DROP DATABASE SQL and preview for PostgreSQL/MySQL."""
+    if dialect not in ("postgresql", "mysql"):
+        raise ValueError(f"Dropping databases is not supported for {dialect}.")
+    cleaned = database.strip()
+    if not cleaned:
+        raise ValueError("Database name is required.")
+    sql = f"DROP DATABASE {quote_ident(cleaned, dialect)}"
+    return sql, f"{sql};"
+
+
+def build_select_template(
+    dialect: str,
+    schema: str | None,
+    table: str,
+    columns: Sequence[str],
+) -> str:
+    """Build a SELECT template for a table or view."""
+    target = qualify_table(schema, table, dialect)
+    if not columns:
+        return f"SELECT *\nFROM {target}\nLIMIT 100;"
+    quoted = [quote_ident(c, dialect) for c in columns]
+    if len(quoted) <= 4:
+        return f"SELECT {', '.join(quoted)}\nFROM {target}\nLIMIT 100;"
+    col_lines = ",\n    ".join(quoted)
+    return f"SELECT\n    {col_lines}\nFROM {target}\nLIMIT 100;"
+
+
+def _template_placeholder(data_type: str, nullable: bool) -> str:
+    if nullable:
+        return "NULL"
+    lower = data_type.lower()
+    if any(token in lower for token in _NUMERIC_TYPE_TOKENS):
+        return "0"
+    if "bool" in lower:
+        return "FALSE"
+    return "''"
+
+
+def build_insert_template(
+    dialect: str,
+    schema: str | None,
+    table: str,
+    columns: Sequence[tuple[str, str, bool]],
+) -> str:
+    """Build an INSERT template from (name, data_type, nullable) column tuples."""
+    target = qualify_table(schema, table, dialect)
+    if not columns:
+        if dialect == "mysql":
+            return f"INSERT INTO {target} () VALUES ();"
+        return f"INSERT INTO {target} DEFAULT VALUES;"
+    col_list = ", ".join(quote_ident(name, dialect) for name, _, _ in columns)
+    val_list = ", ".join(_template_placeholder(dtype, nullable) for _, dtype, nullable in columns)
+    return f"INSERT INTO {target} ({col_list})\nVALUES ({val_list});"

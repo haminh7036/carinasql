@@ -180,6 +180,27 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         # Invalid sort column rejected
         with pytest.raises(DatabaseError):
             driver.fetch_page("main", "orders", sort_col="id; DROP TABLE orders; --")
+
+        # execute_ddl: rename, truncate via DELETE, drop view, drop table, and rollback on error
+        driver.execute_ddl('CREATE TABLE "main"."scratch" (id INTEGER PRIMARY KEY, label TEXT)')
+        driver.execute_ddl('INSERT INTO "main"."scratch" (label) VALUES (\'one\')')
+        driver.execute_ddl('ALTER TABLE "main"."scratch" RENAME TO "scratch_renamed"')
+        assert driver.execute_query("SELECT COUNT(*) FROM scratch_renamed").rows == [(1,)]
+
+        driver.execute_ddl('DELETE FROM "main"."scratch_renamed"')
+        assert driver.execute_query("SELECT COUNT(*) FROM scratch_renamed").rows == [(0,)]
+
+        driver.execute_ddl('CREATE VIEW "main"."v_scratch" AS SELECT id FROM "main"."scratch_renamed"')
+        with pytest.raises(DatabaseError):
+            driver.execute_ddl('DROP TABLE "main"."missing_table_xyz"')
+        # Connection remains usable after failed DDL rollback (10 seeded + Multi User)
+        assert driver.execute_query("SELECT COUNT(*) FROM customers").rows == [(11,)]
+
+        driver.execute_ddl('DROP VIEW "main"."v_scratch"')
+        driver.execute_ddl('DROP TABLE "main"."scratch_renamed"')
+        remaining_names = {o.name for o in driver.list_objects("main")}
+        assert "scratch_renamed" not in remaining_names
+        assert "v_scratch" not in remaining_names
     finally:
         driver.close()
         assert not driver.is_connected()

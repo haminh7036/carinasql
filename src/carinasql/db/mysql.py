@@ -17,6 +17,11 @@ from carinasql.db.base import (
 from carinasql.sql_utils import qualify_table
 
 
+_MYSQL_SYSTEM_SCHEMAS = frozenset(
+    {"information_schema", "mysql", "performance_schema", "sys"}
+)
+
+
 def _import_pymysql() -> Any:
     try:
         import pymysql  # type: ignore[import-not-found]
@@ -72,19 +77,21 @@ class MySQLDriver(DatabaseDriver):
         return {str(r[0]) for r in cur.fetchall()}
 
     def list_schemas(self) -> list[str]:
-        if self.profile.database:
-            return [self.profile.database]
         with self._lock:
             conn = self._require_conn()
             try:
                 with conn.cursor() as cur:
                     cur.execute("SHOW DATABASES")
-                    rows = [str(r[0]) for r in cur.fetchall()]
+                    raw = [str(r[0]) for r in cur.fetchall()]
                 self._commit_after_select(conn)
-                return rows
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
+        return sorted(
+            db
+            for db in raw
+            if db not in _MYSQL_SYSTEM_SCHEMAS or db == self.profile.database
+        )
 
     def connection_summary(self) -> str:
         with self._lock:

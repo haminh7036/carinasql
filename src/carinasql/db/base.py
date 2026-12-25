@@ -308,6 +308,30 @@ class DatabaseDriver(ABC):
         )
         return self._run_write(sql, params)
 
+    def execute_ddl(self, sql: str, *, autocommit: bool = False) -> None:
+        """Execute a single DDL statement under the driver lock."""
+        with self._lock:
+            conn = self._require_conn()
+            if autocommit:
+                self._execute_autocommit(conn, sql)
+                return
+            try:
+                with self._cursor(conn) as cur:
+                    cur.execute(sql)
+                conn.commit()
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def _execute_autocommit(self, conn: Any, sql: str) -> None:
+        try:
+            with self._cursor(conn) as cur:
+                cur.execute(sql)
+            conn.commit()
+        except Exception as exc:
+            self._rollback_quietly()
+            raise DatabaseError(str(exc)) from exc
+
     def apply_staged_changes(
         self,
         schema: str,

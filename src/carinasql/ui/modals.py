@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -470,12 +472,15 @@ class _FilterListModal(BaseModal[T | None]):
     ok_id: str
     ok_label: str
 
-    def __init__(self, title: str, items: list[Any]) -> None:
+    def __init__(self, title: str, items: list[Any], *, subtitle: str = "") -> None:
         super().__init__(title)
+        self._subtitle = subtitle
         self._all_items = list(items)
         self._filtered: list[Any] = list(items)
 
     def compose_body(self) -> ComposeResult:
+        if self._subtitle:
+            yield Static(Text(self._subtitle), classes="modal-meta")
         yield Input(placeholder=self.filter_placeholder, id=self.filter_id)
         yield OptionList(id=self.list_id)
 
@@ -816,3 +821,116 @@ class QueryHistoryModal(_FilterListModal[str]):
 
     def _result_value(self, item: Any) -> str:
         return item
+
+
+@dataclass(slots=True)
+class ActionOption:
+    action_id: str
+    label: str
+
+
+class ObjectActionsModal(_FilterListModal[str]):
+    """Filterable action menu for sidebar tree nodes."""
+
+    filter_id = "actions-filter"
+    filter_placeholder = "Filter actions..."
+    list_id = "actions-list"
+    cancel_id = "btn-actions-cancel"
+    ok_id = "btn-actions-ok"
+    ok_label = "Select"
+
+    def __init__(
+        self,
+        title: str,
+        actions: list[ActionOption],
+        *,
+        subtitle: str = "",
+    ) -> None:
+        super().__init__(title, actions, subtitle=subtitle)
+
+    def _matches(self, item: Any, needle: str) -> bool:
+        return needle in item.label.lower()
+
+    def _format_option(self, item: Any) -> str:
+        return item.label
+
+    def _result_value(self, item: Any) -> str:
+        return item.action_id
+
+
+class SqlNameModal(BaseModal[str | None]):
+    """Identifier input dialog with live SQL preview for Rename Table / Create Database."""
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        label: str,
+        preview_builder: Callable[[str], str],
+        initial_value: str = "",
+        placeholder: str = "",
+        confirm_label: str = "Continue",
+        disallow_value: str | None = None,
+    ) -> None:
+        super().__init__(title)
+        self._label = label
+        self._preview_builder = preview_builder
+        self._initial_value = initial_value
+        self._placeholder = placeholder
+        self._confirm_label = confirm_label
+        self._disallow_value = disallow_value
+
+    def compose_body(self) -> ComposeResult:
+        yield Label(self._label, classes="modal-label")
+        yield Input(
+            value=self._initial_value,
+            placeholder=self._placeholder,
+            id="sql-name-input",
+        )
+        yield Label("SQL Preview", classes="modal-label")
+        yield Static("", id="sql-name-preview", classes="modal-preview")
+        yield Static("", id="sql-name-status", classes="modal-status")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id="btn-name-cancel")
+        yield Button(self._confirm_label, id="btn-name-ok", classes="btn-primary")
+
+    def on_mount(self) -> None:
+        self._refresh_preview()
+        self.query_one("#sql-name-input", Input).focus()
+
+    def _refresh_preview(self) -> None:
+        candidate = self.query_one("#sql-name-input", Input).value.strip() or "<name>"
+        self.query_one("#sql-name-preview", Static).update(
+            Text(self._preview_builder(candidate))
+        )
+
+    def _submit(self) -> None:
+        val = self.query_one("#sql-name-input", Input).value.strip()
+        status = self.query_one("#sql-name-status", Static)
+        if not val:
+            status.update(Text("Name cannot be empty."))
+            status.add_class("error")
+            return
+        if self._disallow_value is not None and val == self._disallow_value:
+            status.update(Text("New name must be different."))
+            status.add_class("error")
+            return
+        self.dismiss(val)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "sql-name-input":
+            status = self.query_one("#sql-name-status", Static)
+            status.update("")
+            status.remove_class("error")
+            self._refresh_preview()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "sql-name-input":
+            self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-name-cancel":
+            self.dismiss(None)
+        elif event.button.id == "btn-name-ok":
+            self._submit()

@@ -179,6 +179,7 @@ class TableTabPane(TabPane):
         sort_col: str | None = None,
         sort_dir: str = "ASC",
         page: int = 1,
+        initial_subtab: int = 0,
         on_state_changed: Callable[[], None] | None = None,
         on_open_table: Callable[[str, str, str, str, str], None] | None = None,
     ) -> None:
@@ -192,6 +193,9 @@ class TableTabPane(TabPane):
         self.object_type = object_type
         self._on_state_changed = on_state_changed
         self._on_open_table = on_open_table
+        self._initial_subtab = (
+            initial_subtab if 0 <= initial_subtab < len(self._SUBTAB_CLASSES) else 0
+        )
 
         self.page = max(1, page)
         self.page_size = page_size
@@ -211,7 +215,11 @@ class TableTabPane(TabPane):
 
     def compose(self) -> ComposeResult:
         sql_lang = detect_sql_language()
-        with TabbedContent(id=f"{self.pane_id}-subtabs", classes="table-subtabs"):
+        with TabbedContent(
+            id=f"{self.pane_id}-subtabs",
+            classes="table-subtabs",
+            initial=self._subtab_id(self._SUBTAB_CLASSES[self._initial_subtab][0]),
+        ):
             with TabPane("Data", id=f"{self.pane_id}-tab-data"):
                 with Horizontal(classes="filter-bar"):
                     yield FilterInput(
@@ -543,14 +551,17 @@ class TableTabPane(TabPane):
             return
         self.open_export_csv()
 
-    def action_switch_subtab(self, index: int) -> None:
-        if self._in_text_input():
-            return
+    def select_subtab(self, index: int) -> None:
         if 0 <= index < len(self._SUBTAB_CLASSES):
             suffix, selector = self._SUBTAB_CLASSES[index]
             subtabs = self.query_one(".table-subtabs", TabbedContent)
             subtabs.active = self._subtab_id(suffix)
             self.app.call_after_refresh(self.query_one(selector, Widget).focus)
+
+    def action_switch_subtab(self, index: int) -> None:
+        if self._in_text_input():
+            return
+        self.select_subtab(index)
 
     def on_key(self, event: Key) -> None:
         focused = self.app.focused

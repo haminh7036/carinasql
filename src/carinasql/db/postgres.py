@@ -94,6 +94,26 @@ class PostgresDriver(DatabaseDriver):
         dbs = self.list_databases()
         return f"Connected: {db} as {user} ({len(dbs)} databases)"
 
+    def _execute_autocommit(self, conn: Any, sql: str) -> None:
+        prev_autocommit = bool(getattr(conn, "autocommit", False))
+        try:
+            if not prev_autocommit:
+                # psycopg refuses switching autocommit while a transaction is open.
+                conn.rollback()
+                conn.autocommit = True
+            with self._cursor(conn) as cur:
+                cur.execute(sql)
+        except Exception as exc:
+            if not getattr(conn, "autocommit", False):
+                self._rollback_quietly()
+            raise DatabaseError(str(exc)) from exc
+        finally:
+            if not prev_autocommit:
+                try:
+                    conn.autocommit = False
+                except Exception:
+                    pass
+
     def _conn_is_open(self) -> bool:
         return self._conn is not None and not getattr(self._conn, "closed", False)
 
@@ -284,9 +304,27 @@ class PostgresDriver(DatabaseDriver):
                 raise DatabaseError(str(exc)) from exc
 
     def get_ddl(self, schema: str, table: str) -> str:
+        qualified = qualify_table(schema, table, self.dialect)
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    cur.execute(
+                        "SELECT definition FROM pg_views "
+                        "WHERE schemaname = %s AND viewname = %s",
+                        (schema, table),
+                    )
+                    view_row = cur.fetchone()
+                self._commit_after_select(conn)
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+        if view_row and view_row[0]:
+            definition = str(view_row[0]).strip().rstrip(";")
+            return f"CREATE OR REPLACE VIEW {qualified} AS\n{definition};"
+
         cols = self.get_columns(schema, table)
         fks = self.get_foreign_keys(schema, table)
-        qualified = qualify_table(schema, table, self.dialect)
         if not cols:
             return f"-- No DDL available for {qualified}"
 

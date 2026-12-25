@@ -630,7 +630,8 @@ ModalScreen {
 
 #history-list > .option-list--option-highlighted,
 #jump-list > .option-list--option-highlighted,
-#db-picker-list > .option-list--option-highlighted {
+#db-picker-list > .option-list--option-highlighted,
+#actions-list > .option-list--option-highlighted {
     background: $accent-soft;
     color: #f8fafc;
 }
@@ -638,6 +639,15 @@ ModalScreen {
 #jump-list,
 #db-picker-list {
     height: 14;
+    margin-top: 1;
+    background: $bg;
+    border: round $border;
+    color: $text;
+    scrollbar-size: 1 1;
+}
+
+#actions-list {
+    height: 10;
     margin-top: 1;
     background: $bg;
     border: round $border;

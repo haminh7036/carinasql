@@ -7,9 +7,16 @@ import re
 import pytest
 
 from carinasql.sql_utils import (
+    build_create_database_statement,
     build_delete_statement,
+    build_drop_database_statement,
+    build_drop_object_statement,
     build_insert_statement,
+    build_insert_template,
+    build_rename_table_statement,
     build_row_update_statement,
+    build_select_template,
+    build_truncate_table_statement,
     build_update_statement,
     format_cell,
     qualify_table,
@@ -175,3 +182,112 @@ def test_split_sql_statements_backslash_by_dialect() -> None:
     assert [s for _, _, s in split_sql_statements(sql, dialect="mysql")] == [
         "SELECT 'C:\\dir\\'; SELECT 2;"
     ]
+
+
+def test_ddl_statement_builders() -> None:
+    sql_sq, prev_sq = build_rename_table_statement("sqlite", "main", "old_t", 'new"t')
+    assert sql_sq == 'ALTER TABLE "main"."old_t" RENAME TO "new""t"'
+    assert prev_sq == sql_sq + ";"
+
+    sql_pg, _ = build_rename_table_statement("postgresql", "public", "old_t", "new_t")
+    assert sql_pg == 'ALTER TABLE "public"."old_t" RENAME TO "new_t"'
+
+    sql_my, prev_my = build_rename_table_statement("mysql", "app", "old_t", "new`t")
+    assert sql_my == "RENAME TABLE `app`.`old_t` TO `app`.`new``t`"
+    assert prev_my == sql_my + ";"
+
+    with pytest.raises(ValueError, match="New table name"):
+        build_rename_table_statement("sqlite", "main", "old_t", "   ")
+
+    assert build_truncate_table_statement("sqlite", "main", "orders") == (
+        'DELETE FROM "main"."orders"',
+        'DELETE FROM "main"."orders";',
+    )
+    assert build_truncate_table_statement("postgresql", "public", "orders") == (
+        'TRUNCATE TABLE "public"."orders"',
+        'TRUNCATE TABLE "public"."orders";',
+    )
+    assert build_truncate_table_statement("mysql", "app", "orders") == (
+        "TRUNCATE TABLE `app`.`orders`",
+        "TRUNCATE TABLE `app`.`orders`;",
+    )
+
+    assert build_drop_object_statement("sqlite", "main", "orders", "table") == (
+        'DROP TABLE "main"."orders"',
+        'DROP TABLE "main"."orders";',
+    )
+    assert build_drop_object_statement("postgresql", "public", "v_orders", "view") == (
+        'DROP VIEW "public"."v_orders"',
+        'DROP VIEW "public"."v_orders";',
+    )
+    assert build_drop_object_statement("mysql", "app", "v_orders", "view") == (
+        "DROP VIEW `app`.`v_orders`",
+        "DROP VIEW `app`.`v_orders`;",
+    )
+
+    assert build_create_database_statement("postgresql", 'dev"db') == (
+        'CREATE DATABASE "dev""db"',
+        'CREATE DATABASE "dev""db";',
+    )
+    assert build_create_database_statement("mysql", "dev`db") == (
+        "CREATE DATABASE `dev``db`",
+        "CREATE DATABASE `dev``db`;",
+    )
+    assert build_drop_database_statement("postgresql", "dev_db") == (
+        'DROP DATABASE "dev_db"',
+        'DROP DATABASE "dev_db";',
+    )
+    assert build_drop_database_statement("mysql", "dev_db") == (
+        "DROP DATABASE `dev_db`",
+        "DROP DATABASE `dev_db`;",
+    )
+
+    with pytest.raises(ValueError, match="not supported"):
+        build_create_database_statement("sqlite", "new_db")
+    with pytest.raises(ValueError, match="not supported"):
+        build_drop_database_statement("sqlite", "old_db")
+    with pytest.raises(ValueError, match="Database name"):
+        build_create_database_statement("postgresql", "  ")
+    with pytest.raises(ValueError, match="Database name"):
+        build_drop_database_statement("mysql", "")
+
+
+def test_select_and_insert_templates() -> None:
+    assert (
+        build_select_template("sqlite", "main", "t", [])
+        == 'SELECT *\nFROM "main"."t"\nLIMIT 100;'
+    )
+    assert (
+        build_select_template("postgresql", "public", "t", ["id", "name", "email"])
+        == 'SELECT "id", "name", "email"\nFROM "public"."t"\nLIMIT 100;'
+    )
+    assert build_select_template("mysql", "app", "t", ["a", "b", "c", "d", "e"]) == (
+        "SELECT\n"
+        "    `a`,\n"
+        "    `b`,\n"
+        "    `c`,\n"
+        "    `d`,\n"
+        "    `e`\n"
+        "FROM `app`.`t`\n"
+        "LIMIT 100;"
+    )
+
+    assert (
+        build_insert_template("sqlite", "main", "logs", [])
+        == 'INSERT INTO "main"."logs" DEFAULT VALUES;'
+    )
+    assert (
+        build_insert_template("mysql", "app", "logs", [])
+        == "INSERT INTO `app`.`logs` () VALUES ();"
+    )
+    cols = [
+        ("id", "integer", False),
+        ("amount", "NUMERIC(10,2)", False),
+        ("active", "boolean", False),
+        ("name", "varchar(50)", False),
+        ("note", "text", True),
+    ]
+    assert build_insert_template("postgresql", "public", "items", cols) == (
+        'INSERT INTO "public"."items" ("id", "amount", "active", "name", "note")\n'
+        "VALUES (0, 0, FALSE, '', NULL);"
+    )

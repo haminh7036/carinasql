@@ -29,6 +29,17 @@ class SchemaSnapshot:
 
 
 @dataclass(slots=True)
+class SidebarTarget:
+    kind: Literal["connection", "database", "schema", "object"]
+    connection_id: str
+    database: str = ""
+    schema: str = ""
+    name: str = ""
+    object_type: Literal["table", "view"] = "table"
+    connected: bool = True
+
+
+@dataclass(slots=True)
 class _NodeData:
     kind: Literal["connection", "database", "schema", "group", "object"]
     connection_id: str
@@ -47,10 +58,12 @@ class Sidebar(Widget):
     """Left sidebar with connection actions and schema/table tree."""
 
     BINDINGS = [
+        Binding("a", "open_actions", "Actions"),
+        Binding("m", "open_actions", "Actions", show=False),
         Binding("e", "edit_highlighted_connection", "Edit"),
         Binding("d", "disconnect_highlighted_connection", "Disconnect"),
-        Binding("delete", "delete_highlighted_connection", "Delete"),
-        Binding("slash", "quick_jump", "Jump"),
+        Binding("delete", "delete_highlighted_connection", "Delete", show=False),
+        Binding("slash", "quick_jump", "Jump", show=False),
         Binding("right", "expand_or_enter", "Expand", show=False),
         Binding("left", "collapse_or_parent", "Collapse", show=False),
     ]
@@ -99,6 +112,13 @@ class Sidebar(Widget):
 
     class QuickJumpRequested(Message):
         """Posted when user presses '/' in the schema sidebar."""
+
+    class ObjectActionsRequested(Message):
+        """Posted when user opens the action menu on a sidebar tree node."""
+
+        def __init__(self, target: SidebarTarget) -> None:
+            self.target = target
+            super().__init__()
 
     class DatabaseOpenRequested(Message):
         """Posted when user expands an unopened database node."""
@@ -452,6 +472,23 @@ class Sidebar(Widget):
 
     def action_quick_jump(self) -> None:
         self.post_message(self.QuickJumpRequested())
+
+    def action_open_actions(self) -> None:
+        tree = self.query_one("#schema-tree", Tree)
+        node = tree.cursor_node
+        if node is None or node.data is None or node.data.kind == "group":
+            return
+        data = node.data
+        target = SidebarTarget(
+            kind=data.kind,
+            connection_id=data.connection_id,
+            database=data.database,
+            schema=data.schema,
+            name=data.name,
+            object_type=data.object_type,
+            connected=data.connected,
+        )
+        self.post_message(self.ObjectActionsRequested(target))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-sidebar-conn":
