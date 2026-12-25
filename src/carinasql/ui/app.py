@@ -166,6 +166,7 @@ class CarinaApp(App[None]):
                                 "  Ctrl+PgUp/PgDn     Switch tabs (or Alt+1..9, Ctrl+Left/Right)\n"
                                 "  F5 / Ctrl+R        Run SQL  |  F9: run stmt  |  F8: explain  |  Alt+F: format\n"
                                 "  Alt+C              Cancel query  |  [/]: result sets  |  Ctrl+O/S: open/save .sql\n"
+                                "  Alt+X              Run .sql script from disk  |  I: import CSV (table tab)\n"
                                 "  Alt+T / M / R      Toggle manual txn / Commit / Rollback  |  Alt+L: row limit\n"
                                 "  Alt+H              History  |  Tab / Ctrl+Space: autocomplete  |  x: export\n"
                                 "  Table grid         /: filter (Enter/Ctrl+L/c)  s: sort  i: +row  Ctrl+D: dup\n"

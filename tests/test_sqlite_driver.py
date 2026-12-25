@@ -497,3 +497,195 @@ def test_sqlite_extended_objects_trigger_ddl_and_sessions_unsupported(tmp_path: 
             driver.cancel_session(1)
     finally:
         driver.close()
+
+
+def test_csv_helpers_inspection_mapping_and_coercion(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    from carinasql.db import ColumnInfo
+    from carinasql.ui.helpers import (
+        auto_map_csv_columns,
+        coerce_csv_value,
+        inspect_csv_file,
+        iter_csv_import_rows,
+    )
+
+    csv_path = tmp_path / "items.csv"
+    csv_path.write_text(
+        "\ufeffID;NAME;EXTRA;PRICE;ACTIVE;DATA\n"
+        "1;Alpha;ignored;12.50;true;0xdeadbeef\n"
+        "2;Beta;ignored;;false;\n",
+        encoding="utf-8",
+    )
+
+    insp = inspect_csv_file(csv_path, delimiter="auto", has_header=True)
+    assert insp.delimiter == ";"
+    assert insp.headers == ["ID", "NAME", "EXTRA", "PRICE", "ACTIVE", "DATA"]
+    assert insp.estimated_rows == 2
+    assert len(insp.preview_rows) == 2
+
+    cols = [
+        ColumnInfo("id", "INTEGER", False, None, True),
+        ColumnInfo("name", "TEXT", False, None, False),
+        ColumnInfo("price", "NUMERIC(10,2)", True, None, False),
+        ColumnInfo("active", "BOOLEAN", False, None, False),
+        ColumnInfo("data", "BLOB", True, None, False),
+    ]
+    mapped = auto_map_csv_columns(insp.headers, cols, has_header=True)
+    assert mapped == ["id", "name", "", "price", "active", "data"]
+
+    pos_mapped = auto_map_csv_columns(["c1", "c2"], cols, has_header=False)
+    assert pos_mapped == ["id", "name"]
+
+    assert coerce_csv_value("", cols[2], empty_as_null=True) is None
+    assert coerce_csv_value("", cols[2], empty_as_null=False) == ""
+    assert coerce_csv_value("42", cols[0]) == 42
+    assert coerce_csv_value("12.50", cols[2], dialect="sqlite") == "12.50"
+    assert coerce_csv_value("12.50", cols[2], dialect="postgresql") == Decimal("12.50")
+    assert coerce_csv_value("yes", cols[3]) is True
+    assert coerce_csv_value("no", cols[3]) is False
+    assert coerce_csv_value("\\x0a0b", cols[4]) == b"\x0a\x0b"
+    tiny = ColumnInfo("flag", "tinyint(1)", False, None, False)
+    assert coerce_csv_value("true", tiny, dialect="mysql") == 1
+    assert coerce_csv_value("false", tiny, dialect="mysql") == 0
+
+    with pytest.raises(ValueError, match="Invalid integer"):
+        coerce_csv_value("abc", cols[0])
+    with pytest.raises(ValueError, match="Invalid decimal"):
+        coerce_csv_value("xyz", cols[2])
+    with pytest.raises(ValueError, match="Invalid boolean"):
+        coerce_csv_value("maybe", cols[3])
+
+    mapping = [(idx, next(c for c in cols if c.name == name)) for idx, name in enumerate(mapped) if name]
+    streamed = list(
+        iter_csv_import_rows(
+            csv_path,
+            delimiter=insp.delimiter,
+            has_header=True,
+            column_mapping=mapping,
+            empty_as_null=True,
+            dialect="sqlite",
+        )
+    )
+    assert streamed == [
+        (1, (1, "Alpha", "12.50", True, b"\xde\xad\xbe\xef")),
+        (2, (2, "Beta", None, False, None)),
+    ]
+
+
+def test_sqlite_import_rows_batches_rollback_cancel_and_readonly(tmp_path: Path) -> None:
+    from carinasql.db import QueryCancelledError
+
+    db_path = tmp_path / "import.db"
+    driver = create_driver(ConnectionProfile(name="imp", dialect="sqlite", file_path=str(db_path)))
+    driver.connect()
+    try:
+        driver.execute_ddl(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, amount NUMERIC)"
+        )
+        progress: list[int] = []
+        rows = [(i, (i, f"item-{i}", f"{i}.5")) for i in range(1, 6)]
+        result = driver.import_rows("main", "items", ["id", "name", "amount"], rows, batch_size=2, on_progress=progress.append)
+        assert result.rows_inserted == 5
+        assert result.batches_executed == 3
+        assert progress == [2, 4, 5]
+
+        # Duplicate UNIQUE constraint rolls back the entire import
+        bad_rows = [(1, (10, "new-a", "1.0")), (2, (11, "item-1", "2.0"))]
+        with pytest.raises(DatabaseError, match="Batch 1"):
+            driver.import_rows("main", "items", ["id", "name", "amount"], bad_rows, batch_size=2)
+        assert driver.fetch_page("main", "items").total_rows == 5
+
+        # Coercion error during streaming rolls back prior committed batches
+        def _failing_iter():
+            yield (1, (20, "ok-20", "1.0"))
+            yield (2, (21, "ok-21", "2.0"))
+            raise ValueError("Row 3 (amount): Invalid decimal 'bad'")
+
+        with pytest.raises(DatabaseError, match="Row 3"):
+            driver.import_rows("main", "items", ["id", "name", "amount"], _failing_iter(), batch_size=2)
+        assert driver.fetch_page("main", "items").total_rows == 5
+
+        # Cancellation rolls back
+        def _cancel_iter():
+            yield (1, (30, "ok-30", "1.0"))
+            driver.cancel_query()
+            yield (2, (31, "ok-31", "2.0"))
+
+        with pytest.raises(QueryCancelledError):
+            driver.import_rows("main", "items", ["id", "name", "amount"], _cancel_iter(), batch_size=1)
+        assert driver.fetch_page("main", "items").total_rows == 5
+    finally:
+        driver.close()
+
+    ro = create_driver(
+        ConnectionProfile(name="imp-ro", dialect="sqlite", file_path=str(db_path), read_only=True)
+    )
+    ro.connect()
+    try:
+        with pytest.raises(DatabaseError, match="read-only"):
+            ro.import_rows("main", "items", ["id", "name", "amount"], [(1, (99, "x", "1.0"))])
+    finally:
+        ro.close()
+
+
+def test_sqlite_execute_script_file_modes_cancel_and_readonly(tmp_path: Path) -> None:
+    from carinasql.db import QueryCancelledError
+
+    db_path = tmp_path / "script.db"
+    driver = create_driver(ConnectionProfile(name="scr", dialect="sqlite", file_path=str(db_path)))
+    driver.connect()
+    try:
+        ok_script = tmp_path / "ok.sql"
+        ok_script.write_text(
+            "CREATE TABLE widgets (id INTEGER PRIMARY KEY, label TEXT);\n"
+            "INSERT INTO widgets VALUES (1, 'a');\n"
+            "INSERT INTO widgets VALUES (2, 'b');\n"
+            "SELECT * FROM widgets;\n",
+            encoding="utf-8",
+        )
+        progress: list[tuple[int, int, int, int]] = []
+        res = driver.execute_script_file(ok_script, transactional=True, on_progress=lambda *a: progress.append(a))
+        assert res.statements_executed == 4
+        assert res.rows_affected == 2
+        assert res.has_ddl is True
+        assert progress
+        assert driver.fetch_page("main", "widgets").total_rows == 2
+
+        # Single-transaction mode rolls back all statements on error
+        fail_script = tmp_path / "fail.sql"
+        fail_script.write_text(
+            "INSERT INTO widgets VALUES (3, 'c');\n"
+            "INSERT INTO no_such_table VALUES (1);\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(DatabaseError, match=r"Statement #2"):
+            driver.execute_script_file(fail_script, transactional=True)
+        assert driver.fetch_page("main", "widgets").total_rows == 2
+
+        # Per-statement mode commits earlier statements and stops on error
+        with pytest.raises(DatabaseError, match=r"Statement #2"):
+            driver.execute_script_file(fail_script, transactional=False)
+        assert driver.fetch_page("main", "widgets").total_rows == 3
+
+        # Cancellation rolls back in single-transaction mode
+        def _cancel_stmts():
+            yield "INSERT INTO widgets VALUES (4, 'd')"
+            driver.cancel_query()
+            yield "INSERT INTO widgets VALUES (5, 'e')"
+
+        with pytest.raises(QueryCancelledError):
+            driver.execute_script(_cancel_stmts(), transactional=True)
+        assert driver.fetch_page("main", "widgets").total_rows == 3
+    finally:
+        driver.close()
+
+    ro = create_driver(
+        ConnectionProfile(name="scr-ro", dialect="sqlite", file_path=str(db_path), read_only=True)
+    )
+    ro.connect()
+    try:
+        with pytest.raises(DatabaseError, match="read-only"):
+            ro.execute_script_file(ok_script)
+    finally:
+        ro.close()

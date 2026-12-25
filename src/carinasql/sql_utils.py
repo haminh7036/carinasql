@@ -6,10 +6,10 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 _NON_DOM_CHARS = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -151,6 +151,271 @@ def build_insert_statement(
 
 
 _DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
+_NORMAL_SPECIAL_RE = re.compile(r"[-/'\"`$;]")
+_NORMAL_SPECIAL_MYSQL_RE = re.compile(r"[-/'\"`$;#]")
+_SQ_SPECIAL_RE = re.compile(r"'")
+_SQ_SPECIAL_MYSQL_RE = re.compile(r"[\\']")
+
+
+def build_batch_insert_statement(
+    dialect: str,
+    schema: str | None,
+    table: str,
+    columns: Sequence[str],
+) -> tuple[str, str]:
+    """Build parameterized batch INSERT SQL and preview template for executemany."""
+    if not columns:
+        raise ValueError("At least one target column is required for batch INSERT.")
+    target = qualify_table(schema, table, dialect)
+    ph = placeholder_for(dialect)
+    quoted_cols = ", ".join(quote_ident(col, dialect) for col in columns)
+    placeholders = ", ".join(ph for _ in columns)
+    sql = f"INSERT INTO {target} ({quoted_cols}) VALUES ({placeholders})"
+    return sql, f"{sql};"
+
+
+def iter_sql_statements(
+    stream: TextIO,
+    *,
+    dialect: str = "sqlite",
+    chunk_size: int = 65536,
+) -> Iterator[str]:
+    """Yield SQL statements incrementally from a text stream on top-level semicolons."""
+    buf = ""
+    pos = 0
+    eof = False
+    stmt_parts: list[str] = []
+    has_code = False
+    backslash_escape = dialect == "mysql"
+    mysql_hash_comment = dialect == "mysql"
+    special_re = _NORMAL_SPECIAL_MYSQL_RE if mysql_hash_comment else _NORMAL_SPECIAL_RE
+    sq_re = _SQ_SPECIAL_MYSQL_RE if backslash_escape else _SQ_SPECIAL_RE
+    read_size = max(1, chunk_size)
+
+    def _ensure(min_chars: int) -> None:
+        nonlocal buf, pos, eof
+        while not eof and len(buf) - pos < min_chars:
+            chunk = stream.read(read_size)
+            if not chunk:
+                eof = True
+                break
+            buf = (buf[pos:] if pos else buf) + chunk
+            pos = 0
+
+    def _emit_segment(segment: str, *, code: bool) -> None:
+        nonlocal has_code
+        if not segment:
+            return
+        if stmt_parts or has_code or code or not segment.isspace():
+            stmt_parts.append(segment)
+        if code:
+            has_code = True
+
+    def _consume_line_comment() -> None:
+        nonlocal pos
+        while True:
+            _ensure(1)
+            if pos >= len(buf):
+                return
+            nl = buf.find("\n", pos)
+            if nl == -1:
+                if has_code:
+                    stmt_parts.append(buf[pos:])
+                pos = len(buf)
+                if eof:
+                    return
+                continue
+            if has_code:
+                stmt_parts.append(buf[pos : nl + 1])
+            pos = nl + 1
+            return
+
+    def _consume_block_comment() -> None:
+        nonlocal pos
+        if has_code:
+            stmt_parts.append("/*")
+        pos += 2
+        while True:
+            _ensure(2)
+            if pos >= len(buf):
+                return
+            end = buf.find("*/", pos)
+            if end == -1:
+                keep = 1 if (not eof and buf.endswith("*")) else 0
+                end_pos = len(buf) - keep
+                if end_pos > pos:
+                    if has_code:
+                        stmt_parts.append(buf[pos:end_pos])
+                    pos = end_pos
+                if eof:
+                    return
+                continue
+            if has_code:
+                stmt_parts.append(buf[pos : end + 2])
+            pos = end + 2
+            return
+
+    def _consume_single_quoted() -> None:
+        nonlocal pos, has_code
+        has_code = True
+        stmt_parts.append("'")
+        pos += 1
+        while True:
+            _ensure(2)
+            if pos >= len(buf):
+                return
+            match = sq_re.search(buf, pos)
+            if match is None:
+                stmt_parts.append(buf[pos:])
+                pos = len(buf)
+                if eof:
+                    return
+                continue
+            idx = match.start()
+            if idx > pos:
+                stmt_parts.append(buf[pos:idx])
+                pos = idx
+            ch = buf[pos]
+            if ch == "\\" and backslash_escape:
+                _ensure(2)
+                take = min(2, len(buf) - pos)
+                stmt_parts.append(buf[pos : pos + take])
+                pos += take
+                continue
+            _ensure(2)
+            if pos + 1 < len(buf) and buf[pos + 1] == "'":
+                stmt_parts.append("''")
+                pos += 2
+                continue
+            stmt_parts.append("'")
+            pos += 1
+            return
+
+    def _consume_quoted_ident(quote: str) -> None:
+        nonlocal pos, has_code
+        has_code = True
+        stmt_parts.append(quote)
+        pos += 1
+        while True:
+            _ensure(2)
+            if pos >= len(buf):
+                return
+            end = buf.find(quote, pos)
+            if end == -1:
+                stmt_parts.append(buf[pos:])
+                pos = len(buf)
+                if eof:
+                    return
+                continue
+            if end > pos:
+                stmt_parts.append(buf[pos:end])
+                pos = end
+            _ensure(2)
+            if pos + 1 < len(buf) and buf[pos + 1] == quote:
+                stmt_parts.append(quote + quote)
+                pos += 2
+                continue
+            stmt_parts.append(quote)
+            pos += 1
+            return
+
+    def _consume_dollar_quoted(tag: str) -> None:
+        nonlocal pos, has_code
+        has_code = True
+        tag_len = len(tag)
+        stmt_parts.append(tag)
+        pos += tag_len
+        while True:
+            _ensure(tag_len)
+            if pos >= len(buf):
+                return
+            end = buf.find(tag, pos)
+            if end == -1:
+                keep = min(tag_len - 1, len(buf) - pos) if not eof else 0
+                end_pos = len(buf) - keep
+                if end_pos > pos:
+                    stmt_parts.append(buf[pos:end_pos])
+                    pos = end_pos
+                if eof:
+                    if pos < len(buf):
+                        stmt_parts.append(buf[pos:])
+                        pos = len(buf)
+                    return
+                continue
+            stmt_parts.append(buf[pos : end + tag_len])
+            pos = end + tag_len
+            return
+
+    while True:
+        _ensure(2)
+        if pos >= len(buf):
+            break
+        match = special_re.search(buf, pos)
+        if match is None:
+            seg = buf[pos:]
+            _emit_segment(seg, code=not seg.isspace())
+            pos = len(buf)
+            continue
+        idx = match.start()
+        if idx > pos:
+            seg = buf[pos:idx]
+            _emit_segment(seg, code=not seg.isspace())
+            pos = idx
+        ch = buf[pos]
+        if ch == ";":
+            if has_code:
+                text = "".join(stmt_parts).strip()
+                if text:
+                    yield text
+            stmt_parts.clear()
+            has_code = False
+            pos += 1
+            continue
+        if ch == "-":
+            _ensure(2)
+            if pos + 1 < len(buf) and buf[pos + 1] == "-":
+                if has_code:
+                    stmt_parts.append("--")
+                pos += 2
+                _consume_line_comment()
+            else:
+                _emit_segment("-", code=True)
+                pos += 1
+            continue
+        if ch == "#":
+            if has_code:
+                stmt_parts.append("#")
+            pos += 1
+            _consume_line_comment()
+            continue
+        if ch == "/":
+            _ensure(2)
+            if pos + 1 < len(buf) and buf[pos + 1] == "*":
+                _consume_block_comment()
+            else:
+                _emit_segment("/", code=True)
+                pos += 1
+            continue
+        if ch == "'":
+            _consume_single_quoted()
+            continue
+        if ch in ('"', "`"):
+            _consume_quoted_ident(ch)
+            continue
+        if ch == "$":
+            _ensure(128)
+            tag_match = _DOLLAR_TAG_RE.match(buf, pos)
+            if tag_match:
+                _consume_dollar_quoted(tag_match.group(0))
+            else:
+                _emit_segment("$", code=True)
+                pos += 1
+            continue
+
+    if has_code:
+        text = "".join(stmt_parts).strip()
+        if text:
+            yield text
 
 
 def _has_sql_code(segment: str) -> bool:

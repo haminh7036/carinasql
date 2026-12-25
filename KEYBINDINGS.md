@@ -50,6 +50,7 @@
 | `Alt+R` | Roll back open or aborted manual transaction in active query tab |
 | `Alt+D` | Switch database in active PostgreSQL query tab |
 | `Ctrl+O` / `Ctrl+S` | Open / save `.sql` file in active query tab |
+| `Alt+X` | Stream and execute a `.sql` script file from disk |
 | `[` / `]` (query grid) | Switch previous / next result set |
 | `Tab` / `Ctrl+Space` | Open or cycle SQL autocomplete (`Shift+Tab` / `Up`/`Down` move, `Enter` accept, `Esc` close) |
 | `Alt+Up` / `Alt+Down` | Navigate persisted query history |
@@ -71,5 +72,6 @@
 | `Ctrl+S` / `u` (table tab) | Commit staged changes atomically / revert staged changes |
 | `g` | Follow foreign key to filtered target table tab |
 | `v` / `y` | View full cell value / copy cell to clipboard |
+| `I` | Import CSV file into the active table |
 | `x` | Export rows/results to CSV, JSON, or SQL `INSERT INTO` |
 | `1` .. `5` | Switch table sub-tabs (`Data`, `Columns`, `Indexes`, `Foreign Keys`, `DDL`) |

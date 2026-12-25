@@ -512,8 +512,11 @@ TableTabPane > .table--cell-deleted {
 
 .page-info {
     width: 1fr;
+    height: 1;
     color: $text-muted;
     padding: 0 1;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
 }
 
 .ddl-view {
@@ -937,4 +940,115 @@ ModalScreen {
 
 #session-query-preview {
     max-height: 5;
+}
+
+.modal-csv-import {
+    height: auto;
+    max-height: 98%;
+    padding: 0 2;
+}
+
+.modal-csv-import .modal-meta {
+    margin-bottom: 0;
+}
+
+.modal-csv-import .modal-title {
+    margin-bottom: 0;
+}
+
+.modal-csv-import .modal-buttons {
+    margin-top: 0;
+    padding-top: 0;
+}
+
+.csv-path-row {
+    height: 3;
+    align: left middle;
+    margin-bottom: 0;
+}
+
+#csv-path-input {
+    width: 1fr;
+    margin-right: 1;
+}
+
+#btn-csv-load {
+    min-width: 0;
+    padding: 0 2;
+}
+
+.csv-options-row {
+    height: 3;
+    align: left middle;
+    margin-bottom: 0;
+}
+
+#csv-delimiter {
+    width: 22;
+    margin-right: 1;
+}
+
+#csv-batch-size {
+    width: 12;
+    margin-right: 2;
+}
+
+.csv-options-row Checkbox {
+    margin: 0 2 0 0;
+}
+
+#csv-mapping-list {
+    height: 7;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
+    border: round $border;
+    background: $bg;
+    padding: 0 1;
+    margin-bottom: 0;
+}
+
+.csv-map-row {
+    height: 1;
+    width: 1fr;
+    align: left middle;
+}
+
+.csv-map-src {
+    width: 28;
+    height: 1;
+    color: $text-muted;
+    padding-right: 1;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
+}
+
+.csv-map-target {
+    width: 1fr;
+    height: 1;
+}
+
+#csv-mapping-list Select > SelectCurrent {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $surface-elevated;
+}
+
+#csv-mapping-list Select:focus > SelectCurrent {
+    border: none;
+    background: $accent-soft;
+}
+
+#csv-preview-table {
+    height: 5;
+    border: round $border;
+    background: $bg;
+}
+
+#csv-sql-preview {
+    height: 1;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
+    color: $teal;
+    margin-bottom: 0;
 }

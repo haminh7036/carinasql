@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import re
 
 import pytest
 
 from carinasql.sql_utils import (
+    build_batch_insert_statement,
     build_cancel_session_statement,
     build_create_database_statement,
     build_delete_statement,
@@ -22,6 +24,7 @@ from carinasql.sql_utils import (
     format_cell,
     format_sql,
     format_sql_export_literal,
+    iter_sql_statements,
     qualify_table,
     quote_ident,
     sanitize_dom_id,
@@ -365,3 +368,75 @@ def test_build_cancel_session_statement() -> None:
         build_cancel_session_statement("mysql", True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="not supported"):
         build_cancel_session_statement("sqlite", 5)
+
+
+def test_build_batch_insert_statement() -> None:
+    assert build_batch_insert_statement("sqlite", "main", "users", ["id", "name"]) == (
+        'INSERT INTO "main"."users" ("id", "name") VALUES (?, ?)',
+        'INSERT INTO "main"."users" ("id", "name") VALUES (?, ?);',
+    )
+    assert build_batch_insert_statement("postgresql", "public", "users", ["a", 'b"c']) == (
+        'INSERT INTO "public"."users" ("a", "b""c") VALUES (%s, %s)',
+        'INSERT INTO "public"."users" ("a", "b""c") VALUES (%s, %s);',
+    )
+    assert build_batch_insert_statement("mysql", "shop", "items", ["id", "price"]) == (
+        "INSERT INTO `shop`.`items` (`id`, `price`) VALUES (%s, %s)",
+        "INSERT INTO `shop`.`items` (`id`, `price`) VALUES (%s, %s);",
+    )
+    with pytest.raises(ValueError, match="At least one target column"):
+        build_batch_insert_statement("sqlite", "main", "users", [])
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 65536])
+def test_iter_sql_statements_parity_and_dialects(chunk_size: int) -> None:
+    sqlite_sql = (
+        "-- leading comment;\n"
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT);\n"
+        ";;\n"
+        "/* block ; comment */ INSERT INTO t VALUES (1, 'a; ''b'' /* not comment */');\n"
+        'INSERT INTO "t" VALUES (2, \'line\nend\') /* trailing */\n'
+        "-- trailing comment only;"
+    )
+    expected_sqlite = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'a; ''b'' /* not comment */')",
+        'INSERT INTO "t" VALUES (2, \'line\nend\') /* trailing */\n-- trailing comment only;',
+    ]
+    got_sqlite = list(
+        iter_sql_statements(io.StringIO(sqlite_sql), dialect="sqlite", chunk_size=chunk_size)
+    )
+    assert got_sqlite == expected_sqlite
+    assert len(got_sqlite) == len(split_sql_statements(sqlite_sql, dialect="sqlite"))
+
+    pg_sql = (
+        "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'a;b'; $$;\n"
+        "CREATE FUNCTION g() RETURNS text LANGUAGE sql AS $tag$ SELECT $inner$;$inner$; $tag$;\n"
+        "SELECT 1"
+    )
+    expected_pg = [s for _, _, s in split_sql_statements(pg_sql, dialect="postgresql")]
+    got_pg = list(
+        iter_sql_statements(io.StringIO(pg_sql), dialect="postgresql", chunk_size=chunk_size)
+    )
+    assert got_pg == expected_pg
+
+    mysql_sql = (
+        "# mysql hash comment;\n"
+        "INSERT INTO `t` VALUES (1, 'it\\'s; fine\\\\');\n"
+        "SELECT 2; # inline comment;"
+    )
+    got_mysql = list(
+        iter_sql_statements(io.StringIO(mysql_sql), dialect="mysql", chunk_size=chunk_size)
+    )
+    assert len(got_mysql) == 2
+    assert got_mysql[0] == "INSERT INTO `t` VALUES (1, 'it\\'s; fine\\\\')"
+    assert got_mysql[1] == "SELECT 2"
+
+    bom_sql = "\ufeffSELECT 1; SELECT 2;"
+    got_bom = list(
+        iter_sql_statements(
+            io.TextIOWrapper(io.BytesIO(bom_sql.encode("utf-8")), encoding="utf-8-sig"),
+            dialect="sqlite",
+            chunk_size=chunk_size,
+        )
+    )
+    assert got_bom == ["SELECT 1", "SELECT 2"]

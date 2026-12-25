@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from carinasql.config import ConnectionProfile
 from carinasql.sql_utils import (
     LEADING_COMMENTS_RE,
+    build_batch_insert_statement,
     build_delete_statement,
     build_insert_statement,
     build_row_update_statement,
+    iter_sql_statements,
     placeholder_for,
     qualify_table,
     quote_ident,
@@ -26,6 +31,7 @@ from carinasql.sql_utils import (
 DEFAULT_QUERY_ROW_LIMIT = 1000
 TransactionState = Literal["idle", "active", "aborted"]
 _TXN_END_RE = re.compile(r"^(?:COMMIT\b|END\b|ROLLBACK\b(?!\s+TO\b))", re.IGNORECASE)
+_SCRIPT_DDL_RE = re.compile(r"^(?:CREATE|ALTER|DROP|TRUNCATE|RENAME)\b", re.IGNORECASE)
 _ABORTED_TXN_HINT = (
     "\nTransaction is aborted — run ROLLBACK (Alt+R or Rollback) to recover."
 )
@@ -139,6 +145,21 @@ class QueryResult:
     result_sets: list[ResultSet] = field(default_factory=list)
     truncated: bool = False
     transaction_state: TransactionState = "idle"
+
+
+@dataclass(slots=True)
+class ImportResult:
+    rows_inserted: int
+    batches_executed: int
+    elapsed_ms: float
+
+
+@dataclass(slots=True)
+class ScriptResult:
+    statements_executed: int
+    rows_affected: int
+    elapsed_ms: float
+    has_ddl: bool = False
 
 
 class DatabaseDriver(ABC):
@@ -806,3 +827,216 @@ class DatabaseDriver(ABC):
                 if not autocommit and self.transaction_state() == "aborted":
                     msg += _ABORTED_TXN_HINT
                 raise DatabaseError(msg) from exc
+
+    def import_rows(
+        self,
+        schema: str,
+        table: str,
+        columns: list[str],
+        rows: Iterable[tuple[int, tuple[Any, ...]]],
+        *,
+        batch_size: int = 500,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> ImportResult:
+        """Stream rows into a table in parameterized executemany batches inside one transaction."""
+        self._require_writable()
+        if not columns:
+            raise DatabaseError("At least one target column is required for CSV import.")
+        chunk_size = max(1, int(batch_size))
+        sql, _ = build_batch_insert_statement(
+            self.dialect, self._normalize_schema(schema), table, columns
+        )
+
+        with self._lock:
+            conn = self._require_conn()
+            self._cancel_requested.clear()
+            start = time.perf_counter()
+            rows_inserted = 0
+            batches_executed = 0
+            batch_params: list[tuple[Any, ...]] = []
+            start_row = 0
+            end_row = 0
+
+            def _flush_batch() -> None:
+                nonlocal rows_inserted, batches_executed, batch_params, start_row, end_row
+                if not batch_params:
+                    return
+                if self._cancel_requested.is_set():
+                    self._rollback_quietly()
+                    raise QueryCancelledError("CSV import cancelled.")
+                batch_idx = batches_executed + 1
+                count = len(batch_params)
+                first_r = start_row
+                last_r = end_row
+                try:
+                    with self._cursor(conn) as cur:
+                        cur.executemany(sql, batch_params)
+                except Exception as exc:
+                    self._rollback_quietly()
+                    if self._is_cancel_error(exc):
+                        raise QueryCancelledError("CSV import cancelled.") from exc
+                    if count == 1:
+                        raise DatabaseError(f"Row {first_r}: {exc}") from exc
+                    raise DatabaseError(
+                        f"Batch {batch_idx} (rows {first_r}-{last_r}): {exc}"
+                    ) from exc
+                rows_inserted += count
+                batches_executed += 1
+                batch_params = []
+                start_row = 0
+                end_row = 0
+                if on_progress is not None:
+                    on_progress(rows_inserted)
+
+            try:
+                for row_num, params in rows:
+                    if not batch_params:
+                        start_row = row_num
+                    batch_params.append(params)
+                    end_row = row_num
+                    if len(batch_params) >= chunk_size:
+                        _flush_batch()
+                _flush_batch()
+                if self._cancel_requested.is_set():
+                    self._rollback_quietly()
+                    raise QueryCancelledError("CSV import cancelled.")
+                conn.commit()
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                return ImportResult(
+                    rows_inserted=rows_inserted,
+                    batches_executed=batches_executed,
+                    elapsed_ms=elapsed_ms,
+                )
+            except (QueryCancelledError, DatabaseError):
+                raise
+            except ValueError as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+            except (OSError, UnicodeDecodeError, csv.Error) as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+            except Exception as exc:
+                self._rollback_quietly()
+                if self._is_cancel_error(exc):
+                    raise QueryCancelledError("CSV import cancelled.") from exc
+                raise DatabaseError(str(exc)) from exc
+
+    def execute_script(
+        self,
+        statements: Iterable[str],
+        *,
+        transactional: bool = True,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> ScriptResult:
+        """Execute a stream of SQL statements sequentially without buffering result rows."""
+        self._require_writable()
+        with self._lock:
+            conn = self._require_conn()
+            self._cancel_requested.clear()
+            start = time.perf_counter()
+            executed = 0
+            total_affected = 0
+            has_ddl = False
+            current_idx = 0
+            try:
+                for idx, statement in enumerate(statements, start=1):
+                    current_idx = idx
+                    if self._cancel_requested.is_set():
+                        if transactional:
+                            self._rollback_quietly()
+                        raise QueryCancelledError(f"Script cancelled before statement #{idx}.")
+                    stripped = LEADING_COMMENTS_RE.sub("", statement)
+                    if _SCRIPT_DDL_RE.match(stripped):
+                        has_ddl = True
+                    try:
+                        with self._cursor(conn) as cur:
+                            cur.execute(statement)
+                            nextset = getattr(cur, "nextset", None)
+                            while True:
+                                if cur.description is not None:
+                                    while cur.fetchmany(1000):
+                                        if self._cancel_requested.is_set():
+                                            if transactional:
+                                                self._rollback_quietly()
+                                            raise QueryCancelledError(
+                                                f"Script cancelled during statement #{idx}."
+                                            )
+                                else:
+                                    affected = cur.rowcount if cur.rowcount >= 0 else 0
+                                    total_affected += int(affected)
+                                if nextset is None or not nextset():
+                                    break
+                        if not transactional:
+                            conn.commit()
+                    except QueryCancelledError:
+                        raise
+                    except Exception as exc:
+                        self._rollback_quietly()
+                        if self._is_cancel_error(exc):
+                            raise QueryCancelledError(
+                                f"Script cancelled at statement #{idx}."
+                            ) from exc
+                        snippet = " ".join(statement.split())[:80]
+                        raise DatabaseError(
+                            f"Statement #{idx}: {exc}\nSQL: {snippet}"
+                        ) from exc
+                    executed = idx
+                    if on_progress is not None:
+                        on_progress(executed, total_affected)
+
+                if self._cancel_requested.is_set():
+                    if transactional:
+                        self._rollback_quietly()
+                    raise QueryCancelledError(f"Script cancelled after {executed} statement(s).")
+                if transactional and executed > 0:
+                    conn.commit()
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                return ScriptResult(
+                    statements_executed=executed,
+                    rows_affected=total_affected,
+                    elapsed_ms=elapsed_ms,
+                    has_ddl=has_ddl,
+                )
+            except (QueryCancelledError, DatabaseError):
+                raise
+            except (OSError, UnicodeDecodeError) as exc:
+                if transactional:
+                    self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+            except Exception as exc:
+                if transactional:
+                    self._rollback_quietly()
+                if self._is_cancel_error(exc):
+                    raise QueryCancelledError(
+                        f"Script cancelled at statement #{current_idx}."
+                    ) from exc
+                raise DatabaseError(str(exc)) from exc
+
+    def execute_script_file(
+        self,
+        path: Path,
+        *,
+        transactional: bool = True,
+        on_progress: Callable[[int, int, int, int], None] | None = None,
+    ) -> ScriptResult:
+        """Stream and execute SQL statements from a file with throttled byte progress."""
+        self._require_writable()
+        total_bytes = path.stat().st_size
+        last_emit = 0.0
+        with path.open("rb") as raw_fh, io.TextIOWrapper(raw_fh, encoding="utf-8-sig") as text_fh:
+            wrapped: Callable[[int, int], None] | None = None
+            if on_progress is not None:
+
+                def _emit(stmts: int, affected: int) -> None:
+                    nonlocal last_emit
+                    now = time.monotonic()
+                    if stmts == 1 or now - last_emit >= 0.1:
+                        last_emit = now
+                        on_progress(stmts, affected, min(raw_fh.tell(), total_bytes), total_bytes)
+
+                wrapped = _emit
+            return self.execute_script(
+                iter_sql_statements(text_fh, dialect=self.dialect),
+                transactional=transactional,
+                on_progress=wrapped,
+            )

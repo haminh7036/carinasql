@@ -30,7 +30,9 @@
 - Per-tab manual transaction mode (`Alt+T` toggle, `Alt+M` commit, `Alt+R` rollback) with isolated database sessions, uncommitted/aborted transaction indicators, PostgreSQL aborted-transaction recovery guidance, and confirmation prompts before closing tabs, switching databases, disconnecting, or quitting.
 - SQL syntax highlighting via `tree-sitter` and `tree-sitter-sql`, plus `sqlglot`-backed schema-aware autocomplete (multi-line clauses, comment/string suppression, CTEs, derived subqueries, and FK `JOIN ... ON` predicates).
 
-## Export & Persistence
+## Import, Export & Persistence
 
+- Import CSV files into tables via a mapping/preview modal (`I` or sidebar `Import CSV...`) with delimiter auto-detection, header toggle, empty-to-`NULL` handling, dialect-aware type coercion, batched parameterized inserts in one transaction, cancellation, and rollback on failure.
+- Execute multi-statement `.sql` script files by streaming directly from disk (`Alt+X` or sidebar `Run SQL Script...`) with live statement/byte progress, `Alt+C` cancellation, statement-index error reporting, and single-transaction or per-statement commit modes.
 - Export table tabs (full matching dataset or active page) and query result sets (including streaming full export when truncated) in CSV, JSON, and SQL `INSERT INTO` formats.
 - Connection profile storage in the platform config directory (`connections.json`, mode `0600`), workspace session restoration including pane sizes (`workspace.json`), and per-connection SQL history (`history.json`).

@@ -26,6 +26,7 @@ from carinasql.ui.modals import (
     CellDetailModal,
     ConfirmSqlModal,
     ConnectionModal,
+    CsvImportModal,
     EditCellModal,
     ExportModal,
     FilePathModal,
@@ -34,6 +35,7 @@ from carinasql.ui.modals import (
     PasswordPromptModal,
     QueryHistoryModal,
     QuickJumpModal,
+    RunScriptModal,
     SqlNameModal,
 )
 from carinasql.ui.tabs.query_tab import QueryTabPane
@@ -1246,7 +1248,7 @@ async def test_sidebar_actions_table_open_ddl_copy_and_sql_generators(tmp_path: 
         tree.move_cursor(tbl_node, animate=False)
         await pilot.pause(0.1)
 
-        # Open action menu with 'a' and check all 8 table actions
+        # Open action menu with 'a' and check all 9 table actions
         await pilot.press("a")
         await pilot.pause(0.15)
         assert isinstance(app.screen, ObjectActionsModal)
@@ -1258,6 +1260,7 @@ async def test_sidebar_actions_table_open_ddl_copy_and_sql_generators(tmp_path: 
             "Copy Qualified Name",
             "Generate SELECT",
             "Generate INSERT",
+            "Import CSV...",
             "Rename Table...",
             "Truncate Table...",
             "Drop Table...",
@@ -1677,6 +1680,7 @@ async def test_sidebar_actions_mysql_create_and_drop_database(tmp_path: Path) ->
         labels = [str(opt_list.get_option_at_index(i).prompt) for i in range(opt_list.option_count)]
         assert labels == [
             "New SQL Tab",
+            "Run SQL Script...",
             "Copy Qualified Name",
             "Create Database...",
             "Drop Database...",
@@ -2719,3 +2723,203 @@ async def test_extended_objects_sidebar_ddl_modal_and_sessions_modal(tmp_path: P
         assert isinstance(app.screen, SessionsModal)
         assert "read-only" in str(app.screen.query_one("#sessions-status", Static).render()).lower()
         assert cancelled == [(101, False), (101, True)]
+
+
+async def test_csv_import_modal_from_table_tab_and_sidebar(tmp_path: Path) -> None:
+    db_path = ensure_demo_db(tmp_path / "demo.db")
+    profile = ConnectionProfile(name="demo", dialect="sqlite", file_path=str(db_path))
+    csv_ok = tmp_path / "new_customers.csv"
+    csv_ok.write_text(
+        "name,email,country,created_at\n"
+        "Zoe Import,zoe@example.com,VN,2026-12-01\n"
+        "Max Import,max@example.com,US,2026-12-02\n",
+        encoding="utf-8",
+    )
+    csv_bad = tmp_path / "bad_customers.csv"
+    csv_bad.write_text(
+        "name,email,country,created_at\n"
+        "Dup One,dup@example.com,VN,2026-12-01\n"
+        "Dup Two,zoe@example.com,US,2026-12-02\n",
+        encoding="utf-8",
+    )
+
+    app = CarinaApp(initial_profile=profile, store=ConnectionStore(tmp_path / "conns.json"))
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.25)
+        conn_id = profile.id
+        await app.open_table_tab(conn_id, "main", "customers", "table")
+        await pilot.pause(0.25)
+        tabs = app.query_one("#workspace-tabs", TabbedContent)
+        pane = tabs.get_pane(tabs.active)
+        assert isinstance(pane, TableTabPane)
+        before_rows = pane.total_rows
+
+        # Open CSV import modal via button
+        await pilot.click(".btn-import")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, CsvImportModal)
+        app.screen.query_one("#csv-path-input", Input).value = str(csv_ok)
+        await pilot.click("#btn-csv-load")
+        await pilot.pause(0.25)
+        assert app.screen.query_one("#csv-preview-table", DataTable).row_count == 2
+        assert app.screen.query_one("#btn-csv-ok", Button).disabled is False
+        await pilot.click("#btn-csv-ok")
+        await pilot.pause(0.3)
+
+        assert not isinstance(app.screen, CsvImportModal)
+        assert pane.total_rows == before_rows + 2
+
+        # Constraint failure rolls back and keeps modal open with error
+        pane.open_import_csv()
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, CsvImportModal)
+        app.screen.query_one("#csv-path-input", Input).value = str(csv_bad)
+        await pilot.click("#btn-csv-load")
+        await pilot.pause(0.25)
+        await pilot.click("#btn-csv-ok")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, CsvImportModal)
+        err_text = str(app.screen.query_one("#csv-import-status", Static).render())
+        assert "Batch" in err_text or "UNIQUE" in err_text
+        assert pane.total_rows == before_rows + 2
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        # Disabled on views
+        await app.open_table_tab(conn_id, "main", "customer_order_summary", "view")
+        await pilot.pause(0.25)
+        view_pane = tabs.get_pane(tabs.active)
+        assert isinstance(view_pane, TableTabPane)
+        assert view_pane.query_one(".btn-import", Button).disabled is True
+
+        # Disabled in read-only mode and hidden from sidebar actions
+        profile.read_only = True
+        await app.open_table_tab(conn_id, "main", "orders", "table")
+        await pilot.pause(0.2)
+        ro_pane = tabs.get_pane(tabs.active)
+        assert isinstance(ro_pane, TableTabPane)
+        assert ro_pane.query_one(".btn-import", Button).disabled is True
+
+        from carinasql.ui.sidebar import SidebarTarget
+        from carinasql.ui.sidebar_actions import _build_sidebar_actions, _filter_readonly
+
+        tbl_target = SidebarTarget(
+            kind="object",
+            connection_id=conn_id,
+            schema="main",
+            name="customers",
+            object_type="table",
+        )
+        _, _, tbl_actions = _build_sidebar_actions(tbl_target, profile)
+        filtered = _filter_readonly(tbl_actions, profile)
+        assert "import_csv" in {a.action_id for a in tbl_actions}
+        assert "import_csv" not in {a.action_id for a in filtered}
+
+
+async def test_streaming_sql_script_runner_in_query_tab_and_cancel(tmp_path: Path) -> None:
+    import threading
+    import time as time_mod
+
+    from carinasql.db import QueryCancelledError
+    from carinasql.ui.sidebar import SidebarTarget
+    from carinasql.ui.sidebar_actions import _build_sidebar_actions, _filter_readonly
+
+    db_path = ensure_demo_db(tmp_path / "script_demo.db")
+    profile = ConnectionProfile(name="demo", dialect="sqlite", file_path=str(db_path))
+    script_ok = tmp_path / "seed.sql"
+    script_ok.write_text(
+        "CREATE TABLE script_items (id INTEGER PRIMARY KEY, label TEXT);\n"
+        "INSERT INTO script_items VALUES (1, 'one');\n"
+        "INSERT INTO script_items VALUES (2, 'two');\n",
+        encoding="utf-8",
+    )
+    script_bad = tmp_path / "bad.sql"
+    script_bad.write_text(
+        "INSERT INTO script_items VALUES (3, 'three');\n"
+        "INSERT INTO missing_tbl VALUES (99);\n",
+        encoding="utf-8",
+    )
+
+    app = CarinaApp(initial_profile=profile, store=ConnectionStore(tmp_path / "conns.json"))
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.25)
+        tabs = app.query_one("#workspace-tabs", TabbedContent)
+        q_pane = tabs.get_pane(tabs.active)
+        assert isinstance(q_pane, QueryTabPane)
+        editor = q_pane.query_one(".query-editor", TextArea)
+        editor.load_text("SELECT 'keep me';")
+
+        # Run valid streaming script from disk
+        q_pane.action_run_sql_script()
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, RunScriptModal)
+        app.screen.query_one("#script-path-input", Input).value = str(script_ok)
+        await pilot.click("#btn-script-ok")
+        await pilot.pause(0.4)
+
+        assert editor.text == "SELECT 'keep me';"
+        status_text = str(q_pane.query_one(".query-status", Static).render())
+        assert "3 statements" in status_text
+        # Sidebar refreshed with newly created table
+        assert any(
+            o.name == "script_items"
+            for o in app.schema_objects.get((profile.id, ""), {}).get("main", [])
+        )
+
+        # Failing script reports statement index and rolls back
+        q_pane.action_run_sql_script()
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, RunScriptModal)
+        app.screen.query_one("#script-path-input", Input).value = str(script_bad)
+        await pilot.click("#btn-script-ok")
+        await pilot.pause(0.35)
+        err_text = str(q_pane.query_one(".query-error", Static).render())
+        assert "Statement #2" in err_text
+        assert q_pane.driver.fetch_page("main", "script_items").total_rows == 2
+
+        # Alt+C cancels an in-flight script execution
+        cancel_event = threading.Event()
+        orig_exec = q_pane._shared_driver.execute_script_file
+        orig_cancel = q_pane._shared_driver.cancel_query
+
+        def _slow_script(*args, **kwargs):
+            for _ in range(50):
+                if cancel_event.is_set():
+                    raise QueryCancelledError("cancelled")
+                time_mod.sleep(0.02)
+            return orig_exec(*args, **kwargs)
+
+        def _fake_cancel():
+            cancel_event.set()
+            return orig_cancel()
+
+        q_pane._shared_driver.execute_script_file = _slow_script  # type: ignore[method-assign]
+        q_pane._shared_driver.cancel_query = _fake_cancel  # type: ignore[method-assign]
+        try:
+            q_pane.action_run_sql_script()
+            await pilot.pause(0.15)
+            assert isinstance(app.screen, RunScriptModal)
+            app.screen.query_one("#script-path-input", Input).value = str(script_ok)
+            await pilot.click("#btn-script-ok")
+            await pilot.pause(0.1)
+            await pilot.press("alt+c")
+            await pilot.pause(0.25)
+            assert cancel_event.is_set()
+            assert "cancelled" in str(q_pane.query_one(".query-status", Static).render()).lower()
+        finally:
+            q_pane._shared_driver.execute_script_file = orig_exec  # type: ignore[method-assign]
+            q_pane._shared_driver.cancel_query = orig_cancel  # type: ignore[method-assign]
+
+        # Read-only hides Run SQL Script... in sidebar action menu
+        ro_profile = ConnectionProfile(
+            name="demo-ro", dialect="sqlite", file_path=str(db_path), read_only=True
+        )
+        conn_target = SidebarTarget(
+            kind="connection",
+            connection_id=profile.id,
+            connected=True,
+        )
+        _, _, conn_actions = _build_sidebar_actions(conn_target, ro_profile)
+        filtered = _filter_readonly(conn_actions, ro_profile)
+        assert "run_sql_script" in {a.action_id for a in conn_actions}
+        assert "run_sql_script" not in {a.action_id for a in filtered}

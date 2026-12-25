@@ -1159,3 +1159,82 @@ def test_mysql_extended_objects_ddl_and_sessions() -> None:
         assert "read-only" in str(exc).lower()
 
     assert SchemaObject(schema="shop", name="mv_x", object_type="materialized_view").object_type == "materialized_view"
+
+
+def test_postgres_and_mysql_import_rows_and_execute_script() -> None:
+    from carinasql.db import DatabaseError
+
+    class _BatchCursor(_FakeCursor):
+        def __init__(self, *, fail_on: str | None = None) -> None:
+            super().__init__()
+            self.many_calls: list[tuple[str, list[tuple[Any, ...]]]] = []
+            self.fail_on = fail_on
+            self._drain_batches: list[list[tuple[Any, ...]]] = []
+
+        def executemany(self, sql: str, params: list[tuple[Any, ...]]) -> None:
+            if self.fail_on and self.fail_on in sql:
+                raise RuntimeError("constraint violation")
+            self.many_calls.append((sql, list(params)))
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            if self.fail_on and self.fail_on in sql:
+                raise RuntimeError("bad statement")
+            if sql.upper().startswith("SELECT"):
+                self.description = [("v",)]
+                self._drain_batches = [[(1,), (2,)], [(3,)]]
+                self.rowcount = -1
+            else:
+                self.description = None
+                self._drain_batches = []
+                self.rowcount = 1
+
+        def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+            if not self._drain_batches:
+                return []
+            return self._drain_batches.pop(0)
+
+    pg_cur = _BatchCursor()
+    pg_conn = _FakeConn(pg_cur)
+    pg_drv = PostgresDriver(ConnectionProfile(name="pg", dialect="postgresql", database="shop"))
+    pg_drv._conn = pg_conn
+
+    imp = pg_drv.import_rows("public", "items", ["id", "name"], [(1, (1, "a")), (2, (2, "b"))], batch_size=10)
+    assert imp.rows_inserted == 2 and imp.batches_executed == 1
+    assert pg_cur.many_calls[0][0] == 'INSERT INTO "public"."items" ("id", "name") VALUES (%s, %s)'
+    assert pg_conn.commits == 1
+
+    scr = pg_drv.execute_script(["SELECT 1", "INSERT INTO items VALUES (3, 'c')"])
+    assert scr.statements_executed == 2 and scr.rows_affected == 1
+    assert pg_conn.commits == 2
+
+    my_cur = _BatchCursor(fail_on="FAIL")
+    my_conn = _FakeConn(my_cur)
+    my_drv = MySQLDriver(ConnectionProfile(name="my", dialect="mysql", database="shop"))
+    my_drv._conn = my_conn
+
+    my_imp = my_drv.import_rows("shop", "items", ["id", "name"], [(1, (1, "x"))], batch_size=10)
+    assert my_imp.rows_inserted == 1
+    assert my_cur.many_calls[0][0] == "INSERT INTO `shop`.`items` (`id`, `name`) VALUES (%s, %s)"
+    assert my_conn.commits == 1
+
+    try:
+        my_drv.execute_script(["INSERT INTO items VALUES (2, 'y')", "FAIL"])
+        raise AssertionError("Expected DatabaseError")
+    except DatabaseError as exc:
+        assert "Statement #2" in str(exc)
+    assert my_conn.rollbacks == 1
+
+    ro_pg = PostgresDriver(
+        ConnectionProfile(name="pg-ro", dialect="postgresql", database="shop", read_only=True)
+    )
+    ro_pg._conn = pg_conn
+    for fn in (
+        lambda: ro_pg.import_rows("public", "items", ["id"], [(1, (1,))]),
+        lambda: ro_pg.execute_script(["INSERT INTO items VALUES (1)"]),
+    ):
+        try:
+            fn()
+            raise AssertionError("Expected read-only DatabaseError")
+        except DatabaseError as exc:
+            assert "read-only" in str(exc).lower()

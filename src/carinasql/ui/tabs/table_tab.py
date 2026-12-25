@@ -31,6 +31,7 @@ from carinasql.db import (
     DatabaseDriver,
     DatabaseError,
     ForeignKeyInfo,
+    ImportResult,
     IndexInfo,
     PageResult,
 )
@@ -53,6 +54,7 @@ from carinasql.ui.helpers import (
 from carinasql.ui.modals import (
     CellDetailModal,
     ConfirmSqlModal,
+    CsvImportModal,
     EditCellModal,
     ExportConfig,
     InsertRowModal,
@@ -164,6 +166,7 @@ class TableTabPane(TabPane):
         Binding("g", "follow_fk", "FK"),
         Binding("ctrl+s", "save_staged", "Save"),
         Binding("u", "revert_staged", "Revert", show=False),
+        Binding("I", "import_csv", "Import", show=False),
         Binding("x", "export_data", "Export", show=False),
         Binding("1", "switch_subtab(0)", "Data", show=False),
         Binding("2", "switch_subtab(1)", "Columns", show=False),
@@ -262,6 +265,7 @@ class TableTabPane(TabPane):
                     yield Button("Dup", classes="btn-duplicate")
                     yield Button("Edit", classes="btn-edit")
                     yield Button("Del", classes="btn-delete btn-danger")
+                    yield Button("Import", classes="btn-import")
                     yield Button("Export", classes="btn-export")
                 popup = OptionList(classes="sql-autocomplete filter-autocomplete")
                 popup.can_focus = False
@@ -556,6 +560,11 @@ class TableTabPane(TabPane):
             return
         self.toggle_delete_selected_row()
 
+    def action_import_csv(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_import_csv()
+
     def action_export_data(self) -> None:
         if self._in_text_input():
             return
@@ -607,8 +616,16 @@ class TableTabPane(TabPane):
             for _, css_cls in tags:
                 badge.add_class(css_cls)
         if self.driver.profile.read_only:
-            for selector in (".btn-insert", ".btn-duplicate", ".btn-edit", ".btn-delete"):
+            for selector in (
+                ".btn-insert",
+                ".btn-duplicate",
+                ".btn-edit",
+                ".btn-delete",
+                ".btn-import",
+            ):
                 self.query_one(selector, Button).disabled = True
+        elif self.object_type == "view":
+            self.query_one(".btn-import", Button).disabled = True
         await self.reload_all()
 
     async def reload_all(self) -> None:
@@ -664,7 +681,7 @@ class TableTabPane(TabPane):
         self.query_one(".page-info", Static).update(
             Text(
                 f"{self.page}/{total_pages} ({self.page_size}/pg) | "
-                f"{self.total_rows} rows | {result.elapsed_ms:.1f}ms{sort_suffix}"
+                f"{self.total_rows}r | {result.elapsed_ms:.1f}ms{sort_suffix}"
             )
         )
         return True
@@ -1145,6 +1162,43 @@ class TableTabPane(TabPane):
         if cell is not None:
             copy_cell_value(self, cell[1])
 
+    def _open_import_csv_now(self) -> None:
+        def _on_done(result: ImportResult | None) -> None:
+            if result is None:
+                return
+            self.notify(
+                f"Imported {result.rows_inserted} row(s) in {result.elapsed_ms:.1f} ms."
+            )
+            self.run_worker(self.load_page(), exclusive=False)
+
+        self.app.push_screen(
+            CsvImportModal(
+                driver=self.driver,
+                schema=self.schema,
+                table=self.table_name,
+                columns=self.columns_meta,
+            ),
+            _on_done,
+        )
+
+    def open_import_csv(self) -> None:
+        if self.driver.profile.read_only:
+            self.notify("Connection is read-only.", severity="warning")
+            return
+        if self.object_type == "view":
+            self.notify("Views are read-only.", severity="warning")
+            return
+        if not self.columns_meta:
+            self.notify("Column metadata not loaded yet.", severity="warning")
+            return
+        if self.has_staged_changes():
+            async def _open() -> None:
+                self._open_import_csv_now()
+
+            self._guard_staged(_open)
+            return
+        self._open_import_csv_now()
+
     def open_export(self) -> None:
         prompt_export(
             self,
@@ -1252,6 +1306,8 @@ class TableTabPane(TabPane):
             self.open_save_staged_changes()
         elif btn.has_class("btn-revert"):
             self.revert_staged_changes()
+        elif btn.has_class("btn-import"):
+            self.open_import_csv()
         elif btn.has_class("btn-export"):
             self.open_export()
 

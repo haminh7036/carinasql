@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Literal
 
 from carinasql.config import ConnectionProfile
-from carinasql.db import DatabaseError
+from carinasql.db import DatabaseError, ImportResult
 from carinasql.sql_utils import (
     build_create_database_statement,
     build_drop_database_statement,
@@ -18,14 +18,28 @@ from carinasql.sql_utils import (
     qualify_table,
     quote_ident,
 )
-from carinasql.ui.modals import ActionOption, ConfirmSqlModal, ObjectActionsModal, SqlNameModal
+from carinasql.ui.modals import (
+    ActionOption,
+    ConfirmSqlModal,
+    CsvImportModal,
+    ObjectActionsModal,
+    SqlNameModal,
+)
 from carinasql.ui.sidebar import NodeKey, SidebarTarget
 
 if TYPE_CHECKING:
     from carinasql.ui.app import CarinaApp, DbKey
 
 _MUTATING_ACTIONS = frozenset(
-    {"rename_table", "truncate_table", "drop_object", "create_database", "drop_database"}
+    {
+        "rename_table",
+        "truncate_table",
+        "drop_object",
+        "create_database",
+        "drop_database",
+        "import_csv",
+        "run_sql_script",
+    }
 )
 
 
@@ -80,6 +94,7 @@ def _build_sidebar_actions(
                     ActionOption("copy_name", "Copy Qualified Name"),
                     ActionOption("gen_select", "Generate SELECT"),
                     ActionOption("gen_insert", "Generate INSERT"),
+                    ActionOption("import_csv", "Import CSV..."),
                     ActionOption("rename_table", "Rename Table..."),
                     ActionOption("truncate_table", "Truncate Table..."),
                     ActionOption("drop_object", "Drop Table..."),
@@ -104,6 +119,7 @@ def _build_sidebar_actions(
             actions.append(ActionOption("open_database", "Open Database"))
         else:
             actions.append(ActionOption("new_query", "New SQL Tab"))
+            actions.append(ActionOption("run_sql_script", "Run SQL Script..."))
             actions.append(ActionOption("disconnect_database", "Disconnect Database"))
         actions.extend(
             [
@@ -121,6 +137,7 @@ def _build_sidebar_actions(
                 f"{profile.name} | database",
                 [
                     ActionOption("new_query", "New SQL Tab"),
+                    ActionOption("run_sql_script", "Run SQL Script..."),
                     ActionOption("copy_name", "Copy Qualified Name"),
                     ActionOption("create_database", "Create Database..."),
                     ActionOption("drop_database", "Drop Database..."),
@@ -132,13 +149,17 @@ def _build_sidebar_actions(
             f"{profile.name} | schema {scope}",
             [
                 ActionOption("new_query", "New SQL Tab"),
+                ActionOption("run_sql_script", "Run SQL Script..."),
                 ActionOption("copy_name", "Copy Qualified Name"),
             ],
         )
     title = f"Actions: {profile.name}"
     subtitle = f"{dialect} ({'connected' if target.connected else 'offline'})"
     if target.connected:
-        actions = [ActionOption("new_query", "New SQL Tab")]
+        actions = [
+            ActionOption("new_query", "New SQL Tab"),
+            ActionOption("run_sql_script", "Run SQL Script..."),
+        ]
         if dialect in ("postgresql", "mysql"):
             actions.append(ActionOption("active_sessions", "Active Sessions..."))
             actions.append(ActionOption("create_database", "Create Database..."))
@@ -264,6 +285,10 @@ def _dispatch_sidebar_action(app: CarinaApp, target: SidebarTarget, action_id: s
         app.run_worker(_generate_object_sql(app, target, mode="select"), exclusive=False)
     elif action_id == "gen_insert":
         app.run_worker(_generate_object_sql(app, target, mode="insert"), exclusive=False)
+    elif action_id == "import_csv":
+        app.run_worker(_open_csv_import(app, target), exclusive=False)
+    elif action_id == "run_sql_script":
+        app.run_worker(_open_run_sql_script(app, target), exclusive=False)
     elif action_id == "rename_table":
         _prompt_rename_table(app, target)
     elif action_id == "truncate_table":
@@ -329,6 +354,55 @@ async def _generate_object_sql(
         initial_sql=sql,
         database=target.database,
     )
+
+
+async def _open_csv_import(app: CarinaApp, target: SidebarTarget) -> None:
+    driver = app._get_driver(target.connection_id, target.database)
+    if driver is None:
+        app.notify("Database connection is not open.", severity="error")
+        return
+    try:
+        cols = await asyncio.to_thread(driver.get_columns, target.schema, target.name)
+    except DatabaseError as exc:
+        app.notify(f"Could not inspect '{target.name}': {exc}", severity="error")
+        return
+
+    def _on_done(result: ImportResult | None) -> None:
+        if result is None:
+            return
+        open_pane = app._find_open_table_pane(
+            target.connection_id, target.database, target.schema, target.name
+        )
+        if open_pane is not None:
+            app.run_worker(open_pane.load_page(), exclusive=False)
+        app.notify(
+            f"Imported {result.rows_inserted} row(s) into {target.name} "
+            f"in {result.elapsed_ms:.1f} ms."
+        )
+
+    app.push_screen(
+        CsvImportModal(
+            driver=driver,
+            schema=target.schema,
+            table=target.name,
+            columns=cols,
+        ),
+        _on_done,
+    )
+
+
+async def _open_run_sql_script(app: CarinaApp, target: SidebarTarget) -> None:
+    from carinasql.ui.tabs.query_tab import QueryTabPane
+
+    pane_id = await app.open_query_tab(target.connection_id, database=target.database)
+    if not pane_id:
+        return
+    try:
+        pane = app._workspace_tabs.get_pane(pane_id)
+    except Exception:
+        return
+    if isinstance(pane, QueryTabPane):
+        pane.action_run_sql_script()
 
 
 def _prompt_rename_table(app: CarinaApp, target: SidebarTarget) -> None:

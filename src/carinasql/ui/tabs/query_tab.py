@@ -25,6 +25,7 @@ from carinasql.db import (
     QueryCancelledError,
     QueryResult,
     ResultSet,
+    ScriptResult,
     TransactionState,
 )
 from carinasql.sql_complete import CompletionItem, SchemaCatalog, get_completions
@@ -55,6 +56,8 @@ from carinasql.ui.modals import (
     ExportConfig,
     FilePathModal,
     QueryHistoryModal,
+    RunScriptConfig,
+    RunScriptModal,
     TransactionPromptModal,
 )
 from carinasql.ui.splitter import PaneSplitter
@@ -196,6 +199,7 @@ class QueryTabPane(TabPane):
         Binding("alt+d", "switch_database", "DB", priority=True),
         Binding("ctrl+o", "open_sql_file", "Open SQL", show=False, priority=True),
         Binding("ctrl+s", "save_sql_file", "Save SQL", show=False, priority=True),
+        Binding("alt+x", "run_sql_script", "Script", show=False, priority=True),
         Binding("alt+up", "history_prev", "Prev query", show=False, priority=True),
         Binding("alt+down", "history_next", "Next query", show=False, priority=True),
         Binding("alt+h", "open_history", "History", priority=True),
@@ -252,6 +256,7 @@ class QueryTabPane(TabPane):
         self._result_sets: list[ResultSet] = []
         self._active_result_index: int = 0
         self._query_running: bool = False
+        self._active_exec_driver: DatabaseDriver | None = None
         self._history: list[str] = (
             history_store.list_for(connection_id) if history_store is not None else []
         )
@@ -281,10 +286,11 @@ class QueryTabPane(TabPane):
                 yield Button("Run", classes="btn-run btn-primary")
                 yield Button("Cancel", classes="btn-cancel btn-danger hidden")
                 yield Button("Explain", classes="btn-explain")
-                yield Button("Format", classes="btn-format")
+                yield Button("Fmt", classes="btn-format")
                 yield Button("Open", classes="btn-open-sql")
                 yield Button("Save", classes="btn-save-sql")
-                yield Button("History", classes="btn-history")
+                yield Button("Script", classes="btn-run-script")
+                yield Button("Hist", classes="btn-history")
                 yield Button("Clear", classes="btn-clear")
                 yield Button("Export", classes="btn-export")
                 if self.driver.supports_multi_database:
@@ -721,6 +727,9 @@ class QueryTabPane(TabPane):
             run_btn.remove_class("hidden")
         for selector in (".btn-explain", ".btn-clear", ".btn-autocommit"):
             self.query_one(selector, Button).disabled = running
+        self.query_one(".btn-run-script", Button).disabled = (
+            running or self.driver.profile.read_only
+        )
         if self.driver.supports_multi_database:
             self.query_one(".btn-query-db", Button).disabled = running
         self._sync_transaction_ui()
@@ -747,6 +756,7 @@ class QueryTabPane(TabPane):
     def on_mount(self) -> None:
         self.set_editor_percent(self._editor_percent, persist=False)
         self.refresh_connection_label()
+        self.query_one(".btn-run-script", Button).disabled = self.driver.profile.read_only
         self._sync_transaction_ui()
 
     def set_editor_percent(self, percent: int, *, persist: bool = True) -> None:
@@ -773,7 +783,8 @@ class QueryTabPane(TabPane):
 
     def on_unmount(self) -> None:
         if self._query_running:
-            threading.Thread(target=self.driver.cancel_query, daemon=True).start()
+            target_driver = self._active_exec_driver or self.driver
+            threading.Thread(target=target_driver.cancel_query, daemon=True).start()
         orphan = self.take_session_driver()
         if orphan is not None:
             threading.Thread(target=orphan.close, daemon=True).start()
@@ -822,7 +833,8 @@ class QueryTabPane(TabPane):
         if not self._query_running:
             return
         self.query_one(".query-status", Static).update("Cancelling...")
-        self.run_worker(asyncio.to_thread(self.driver.cancel_query), exclusive=False)
+        target_driver = self._active_exec_driver or self.driver
+        self.run_worker(asyncio.to_thread(target_driver.cancel_query), exclusive=False)
 
     async def _render_result_tabs(self) -> None:
         container = self.query_one(".result-tabs", Horizontal)
@@ -899,6 +911,7 @@ class QueryTabPane(TabPane):
             self._history_index = len(self._history)
             self._notify_state_changed()
 
+        self._active_exec_driver = self.driver
         self._set_running(True)
         status.update("Running... (Alt+C to cancel)")
         try:
@@ -938,6 +951,7 @@ class QueryTabPane(TabPane):
                 self._sync_transaction_ui()
             return
         finally:
+            self._active_exec_driver = None
             self._set_running(False)
 
         if not self.is_mounted:
@@ -1072,6 +1086,117 @@ class QueryTabPane(TabPane):
             _on_picked,
         )
 
+    def action_run_sql_script(self) -> None:
+        if self.driver.profile.read_only:
+            self.notify("Connection is read-only.", severity="warning")
+            return
+        if self._query_running:
+            self.notify("Query is already running. Press Alt+C to cancel.", severity="warning")
+            return
+        if self.has_open_transaction():
+            self.notify(
+                "Commit or roll back the open manual transaction before running a script.",
+                severity="warning",
+            )
+            return
+        default_path = self._file_path or (Path.cwd() / "script.sql")
+        subtitle = f"{self.driver.profile.name} ({self.driver.dialect})"
+
+        def _on_confirm(cfg: RunScriptConfig | None) -> None:
+            if cfg is not None:
+                self.run_worker(self.execute_sql_script_file(cfg), exclusive=False)
+
+        self.app.push_screen(
+            RunScriptModal(default_path, subtitle=subtitle),
+            _on_confirm,
+        )
+
+    def _on_script_progress(
+        self,
+        filename: str,
+        stmts: int,
+        pos_bytes: int,
+        total_bytes: int,
+    ) -> None:
+        if not (self.is_mounted and self._query_running):
+            return
+        pct = int(pos_bytes * 100 / total_bytes) if total_bytes > 0 else 100
+        self.query_one(".query-status", Static).update(
+            Text(f"Running {filename}: {stmts} stmts ({pct}%) — Alt+C to cancel")
+        )
+
+    async def execute_sql_script_file(self, config: RunScriptConfig) -> None:
+        if self.driver.profile.read_only:
+            self.notify("Connection is read-only.", severity="warning")
+            return
+        if self._query_running:
+            self.notify("Query is already running. Press Alt+C to cancel.", severity="warning")
+            return
+        if self.has_open_transaction():
+            self.notify(
+                "Commit or roll back the open manual transaction before running a script.",
+                severity="warning",
+            )
+            return
+
+        status = self.query_one(".query-status", Static)
+        error_box = self.query_one(".query-error", Static)
+        error_box.update("")
+        error_box.remove_class("visible")
+
+        exec_driver = self._shared_driver
+        self._active_exec_driver = exec_driver
+        self._set_running(True)
+        filename = config.path.name
+        status.update(Text(f"Running {filename}... (Alt+C to cancel)"))
+
+        try:
+            def _progress(stmts: int, _affected: int, pos_bytes: int, total_bytes: int) -> None:
+                self.app.call_from_thread(
+                    self._on_script_progress, filename, stmts, pos_bytes, total_bytes
+                )
+
+            result: ScriptResult = await asyncio.to_thread(
+                exec_driver.execute_script_file,
+                config.path,
+                transactional=config.transactional,
+                on_progress=_progress,
+            )
+        except QueryCancelledError:
+            if self.is_mounted:
+                error_box.update("")
+                error_box.remove_class("visible")
+                status.update(
+                    "Script cancelled (rolled back)"
+                    if config.transactional
+                    else "Script cancelled"
+                )
+            return
+        except (DatabaseError, OSError, UnicodeDecodeError) as exc:
+            if self.is_mounted:
+                error_box.update(Text(f"Error: {exc}"))
+                error_box.add_class("visible")
+                status.update(
+                    "Script failed (rolled back)" if config.transactional else "Script failed"
+                )
+            return
+        finally:
+            self._active_exec_driver = None
+            self._set_running(False)
+
+        if not self.is_mounted:
+            return
+        error_box.update("")
+        error_box.remove_class("visible")
+        status.update(
+            Text(
+                f"Script {filename}: {result.statements_executed} statements "
+                f"(affected {result.rows_affected} rows) in {result.elapsed_ms:.1f} ms"
+            )
+        )
+        if result.has_ddl and self._on_schema_changed is not None:
+            self._on_schema_changed()
+
     def action_export_data(self) -> None:
         if isinstance(self.app.focused, (TextArea, Input)):
             return
@@ -1175,6 +1300,8 @@ class QueryTabPane(TabPane):
             self.action_open_sql_file()
         elif btn.has_class("btn-save-sql"):
             self.action_save_sql_file()
+        elif btn.has_class("btn-run-script"):
+            self.action_run_sql_script()
         elif btn.has_class("btn-history"):
             self.action_open_history()
         elif btn.has_class("btn-clear"):
