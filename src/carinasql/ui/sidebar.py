@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -22,11 +22,13 @@ class SchemaSnapshot:
     profile: ConnectionProfile
     schemas: dict[str, list[TableObject]]
     connected: bool = True
+    databases: list[str] = field(default_factory=list)
+    active_database: str = ""
 
 
 @dataclass(slots=True)
 class _NodeData:
-    kind: Literal["connection", "schema", "group", "object"]
+    kind: Literal["connection", "database", "schema", "group", "object"]
     connection_id: str
     schema: str = ""
     name: str = ""
@@ -88,6 +90,14 @@ class Sidebar(Widget):
     class QuickJumpRequested(Message):
         """Posted when user presses '/' in the schema sidebar."""
 
+    class DatabaseSwitchRequested(Message):
+        """Posted when user selects an inactive database node."""
+
+        def __init__(self, connection_id: str, database: str) -> None:
+            self.connection_id = connection_id
+            self.database = database
+            super().__init__()
+
     class TableOpenRequested(Message):
         """Posted when user selects a table or view node."""
 
@@ -139,66 +149,99 @@ class Sidebar(Widget):
             )
             if not snap.connected:
                 continue
-            for schema_name, objects in snap.schemas.items():
-                schema_node = conn_node.add(
-                    schema_name,
-                    data=_NodeData(
-                        kind="schema",
-                        connection_id=snap.profile.id,
-                        schema=schema_name,
-                    ),
-                    expand=True,
-                )
-                tables = [o for o in objects if o.object_type == "table"]
-                views = [o for o in objects if o.object_type == "view"]
-                if tables:
-                    tbl_group = schema_node.add(
-                        f"Tables ({len(tables)})",
-                        data=_NodeData(
-                            kind="group",
-                            connection_id=snap.profile.id,
-                            schema=schema_name,
-                            name="tables",
-                        ),
-                        expand=True,
-                    )
-                    for tbl in tables:
-                        tbl_group.add_leaf(
-                            tbl.name,
+            if snap.databases:
+                for db_name in snap.databases:
+                    if db_name == snap.active_database:
+                        db_node = conn_node.add(
+                            Text(f"{db_name} (active)"),
                             data=_NodeData(
-                                kind="object",
+                                kind="database",
                                 connection_id=snap.profile.id,
-                                schema=tbl.schema,
-                                name=tbl.name,
-                                object_type="table",
+                                name=db_name,
+                                connected=True,
+                            ),
+                            expand=True,
+                        )
+                        self._add_schema_nodes(db_node, snap.profile.id, snap.schemas)
+                    else:
+                        conn_node.add_leaf(
+                            Text(db_name),
+                            data=_NodeData(
+                                kind="database",
+                                connection_id=snap.profile.id,
+                                name=db_name,
+                                connected=False,
                             ),
                         )
-                if views:
-                    view_group = schema_node.add(
-                        f"Views ({len(views)})",
-                        data=_NodeData(
-                            kind="group",
-                            connection_id=snap.profile.id,
-                            schema=schema_name,
-                            name="views",
-                        ),
-                        expand=True,
-                    )
-                    for view in views:
-                        view_group.add_leaf(
-                            view.name,
-                            data=_NodeData(
-                                kind="object",
-                                connection_id=snap.profile.id,
-                                schema=view.schema,
-                                name=view.name,
-                                object_type="view",
-                            ),
-                        )
+            else:
+                self._add_schema_nodes(conn_node, snap.profile.id, snap.schemas)
 
         connected_ids = [snap.profile.id for snap in snapshots if snap.connected]
         if self._active_connection_id not in connected_ids:
             self._active_connection_id = connected_ids[0] if connected_ids else None
+
+    def _add_schema_nodes(
+        self,
+        parent: Any,
+        connection_id: str,
+        schemas: dict[str, list[TableObject]],
+    ) -> None:
+        for schema_name, objects in schemas.items():
+            schema_node = parent.add(
+                schema_name,
+                data=_NodeData(
+                    kind="schema",
+                    connection_id=connection_id,
+                    schema=schema_name,
+                ),
+                expand=True,
+            )
+            tables = [o for o in objects if o.object_type == "table"]
+            views = [o for o in objects if o.object_type == "view"]
+            if tables:
+                tbl_group = schema_node.add(
+                    f"Tables ({len(tables)})",
+                    data=_NodeData(
+                        kind="group",
+                        connection_id=connection_id,
+                        schema=schema_name,
+                        name="tables",
+                    ),
+                    expand=True,
+                )
+                for tbl in tables:
+                    tbl_group.add_leaf(
+                        tbl.name,
+                        data=_NodeData(
+                            kind="object",
+                            connection_id=connection_id,
+                            schema=tbl.schema,
+                            name=tbl.name,
+                            object_type="table",
+                        ),
+                    )
+            if views:
+                view_group = schema_node.add(
+                    f"Views ({len(views)})",
+                    data=_NodeData(
+                        kind="group",
+                        connection_id=connection_id,
+                        schema=schema_name,
+                        name="views",
+                    ),
+                    expand=True,
+                )
+                for view in views:
+                    view_group.add_leaf(
+                        view.name,
+                        data=_NodeData(
+                            kind="object",
+                            connection_id=connection_id,
+                            schema=view.schema,
+                            name=view.name,
+                            object_type="view",
+                        ),
+                    )
 
     def action_edit_highlighted_connection(self) -> None:
         tree = self.query_one("#schema-tree", Tree)
@@ -246,6 +289,8 @@ class Sidebar(Widget):
         self._active_connection_id = data.connection_id
         if data.kind == "connection" and not data.connected:
             self.post_message(self.ConnectionConnectRequested(data.connection_id))
+        elif data.kind == "database" and not data.connected:
+            self.post_message(self.DatabaseSwitchRequested(data.connection_id, data.name))
         elif data.kind == "object":
             self.post_message(
                 self.TableOpenRequested(

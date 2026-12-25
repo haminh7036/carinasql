@@ -314,3 +314,54 @@ def get_completions(
             scored.append((6 + rank, CompletionItem(kw, "keyword")))
 
     return replace_start, _dedupe_and_limit(scored, limit)
+
+
+WHERE_KEYWORDS: tuple[str, ...] = (
+    "AND",
+    "BETWEEN",
+    "FALSE",
+    "IN",
+    "IS",
+    "LIKE",
+    "NOT",
+    "NULL",
+    "OR",
+    "TRUE",
+)
+
+
+def get_filter_completions(
+    text: str,
+    cursor_pos: int,
+    columns: list[str],
+    *,
+    explicit: bool = False,
+    limit: int = 10,
+) -> tuple[int, list[CompletionItem]]:
+    """Return (replace_start, ranked completion items) for a WHERE filter input."""
+    cursor_pos = max(0, min(cursor_pos, len(text)))
+    before = text[:cursor_pos]
+
+    # Skip autocomplete inside unclosed single-quoted string literals ('' keeps parity).
+    if before.count("'") % 2 == 1:
+        return cursor_pos, []
+
+    word_match = _WORD_PREFIX_RE.search(before)
+    prefix = word_match.group(1) if word_match else ""
+    replace_start = cursor_pos - len(prefix)
+    prefix_lower = prefix.lower()
+
+    if not explicit and len(prefix) < 1:
+        return replace_start, []
+
+    scored: list[tuple[int, CompletionItem]] = []
+    for col in columns:
+        rank = _match_rank(col, prefix_lower, allow_substring=explicit)
+        if rank is not None:
+            scored.append((rank, CompletionItem(col, "column")))
+    for kw in WHERE_KEYWORDS:
+        rank = _match_rank(kw, prefix_lower, allow_substring=explicit)
+        if rank is not None:
+            scored.append((2 + rank, CompletionItem(kw, "keyword")))
+
+    return replace_start, _dedupe_and_limit(scored, limit)

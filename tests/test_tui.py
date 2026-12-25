@@ -646,3 +646,140 @@ async def test_markup_brackets_safe_and_sidebar_keys_and_ddl_refresh(tmp_path: P
         await pilot.press("delete")
         await pilot.pause(0.2)
         assert isinstance(app.screen, ConfirmSqlModal)
+
+
+async def test_table_filter_autocomplete(tmp_path: Path) -> None:
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.3)
+        conn_id = next(iter(app.drivers.keys()))
+        await app.open_table_tab(conn_id, "main", "customers", "table")
+        await pilot.pause(0.3)
+
+        table_pane = app.query_one(TableTabPane)
+        inp = table_pane.query_one(".filter-input", Input)
+        popup = table_pane.query_one(".filter-autocomplete", OptionList)
+
+        await pilot.press("slash")
+        assert app.focused is inp
+
+        # Tab opens popup with columns; Tab/Shift+Tab cycle; Enter accepts without submitting
+        await pilot.press("tab")
+        await pilot.pause(0.1)
+        assert popup.display is True
+        assert popup.highlighted == 0
+        await pilot.press("tab")
+        await pilot.pause(0.1)
+        assert popup.highlighted == 1
+        await pilot.press("shift+tab")
+        await pilot.pause(0.1)
+        assert popup.highlighted == 0
+
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        assert popup.display is False
+        assert app.focused is inp
+        assert inp.value == "country"
+        assert table_pane.where_clause == ""
+
+        # Typing inside quotes suppresses popup; Enter applies filter and returns to grid
+        await pilot.press(*list(" = 'VN'"))
+        await pilot.pause(0.1)
+        assert popup.display is False
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert table_pane.where_clause == "country = 'VN'"
+        assert table_pane.total_rows == 5
+        assert app.focused is table_pane.query_one(".data-grid", DataTable)
+
+
+async def test_connection_modal_requires_sqlite_path(tmp_path: Path) -> None:
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.2)
+        await pilot.press("ctrl+n")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConnectionModal)
+
+        await pilot.click("#btn-conn-test")
+        await pilot.pause(0.1)
+        status_text = str(app.screen.query_one("#conn-status").render())
+        assert "SQLite file path is required" in status_text
+
+
+async def test_postgres_sidebar_database_switch(tmp_path: Path) -> None:
+    from carinasql.db.base import DatabaseDriver, TableObject
+    from carinasql.ui.sidebar import Sidebar
+
+    class _FakePgDriver(DatabaseDriver):
+        dialect = "postgresql"
+
+        def __init__(self, profile: ConnectionProfile) -> None:
+            super().__init__(profile)
+            self._db = profile.database or "postgres"
+
+        def connect(self) -> None:
+            self._conn = object()
+
+        def close(self) -> None:
+            self._conn = None
+
+        def _valid_column_names(self, cur, schema, table):
+            return {"id"}
+
+        def list_schemas(self):
+            return ["public"]
+
+        def list_objects(self, schema):
+            if self._db == "comic_dev":
+                return [TableObject(schema="public", name="comics", object_type="table")]
+            return []
+
+        def list_databases(self):
+            return ["comic_dev", "postgres"]
+
+        def current_database(self):
+            return self._db
+
+        def switch_database(self, database: str) -> None:
+            self._db = database
+            self.profile.database = database
+
+        def get_columns(self, schema, table):
+            return []
+
+        def get_indexes(self, schema, table):
+            return []
+
+        def get_foreign_keys(self, schema, table):
+            return []
+
+        def get_ddl(self, schema, table):
+            return ""
+
+    store = ConnectionStore(tmp_path / "connections.json", secrets=FakeSecretStore())
+    profile = ConnectionProfile(id="pg1", name="local-pg", dialect="postgresql", database="postgres")
+    app = CarinaApp(store=store)
+    driver = _FakePgDriver(profile)
+    driver.connect()
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        app.profiles[profile.id] = profile
+        app.drivers[profile.id] = driver
+        await app.refresh_sidebar()
+        await app.open_query_tab("pg1", initial_sql="SELECT 1")
+        await pilot.pause(0.2)
+
+        tree = app.query_one("#schema-tree", Tree)
+        conn_node = tree.root.children[0]
+        db_labels = [str(n.label) for n in conn_node.children]
+        assert "comic_dev" in db_labels
+        assert "postgres (active)" in db_labels
+
+        await app.switch_connection_database("pg1", "comic_dev")
+        await pilot.pause(0.2)
+        assert driver.current_database() == "comic_dev"
+        q_pane = app.query_one(QueryTabPane)
+        assert "comic_dev" in str(q_pane.query_one(".query-conn-label").render())
+        conn_node2 = tree.root.children[0]
+        assert "comic_dev (active)" in [str(n.label) for n in conn_node2.children]

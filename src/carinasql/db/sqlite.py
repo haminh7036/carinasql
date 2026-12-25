@@ -55,6 +55,11 @@ class SQLiteDriver(DatabaseDriver):
             except sqlite3.Error as exc:
                 raise DatabaseError(str(exc)) from exc
 
+    def connection_summary(self) -> str:
+        objs = self.list_objects("main")
+        target = self.profile.file_path or ":memory:"
+        return f"Connected: {target} ({len(objs)} objects)"
+
     def list_objects(self, schema: str) -> list[TableObject]:
         norm_schema = self._normalize_schema(schema)
         with self._lock:

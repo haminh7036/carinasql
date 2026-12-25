@@ -215,7 +215,7 @@ class QueryTabPane(TabPane):
                 yield Button("Clear", classes="btn-clear")
                 yield Button("Export", classes="btn-export")
                 yield Static(
-                    Text(f"[{self.driver.profile.name} / {self.driver.dialect}]"),
+                    self._connection_label_text(),
                     classes="query-conn-label",
                 )
                 yield Static("Ready", classes="query-status")
@@ -224,6 +224,14 @@ class QueryTabPane(TabPane):
             popup = OptionList(classes="sql-autocomplete")
             popup.can_focus = False
             yield popup
+
+    def _connection_label_text(self) -> Text:
+        active_db = self.driver.current_database()
+        suffix = active_db if (self.driver.dialect == "postgresql" and active_db) else self.driver.dialect
+        return Text(f"[{self.driver.profile.name} / {suffix}]")
+
+    def refresh_connection_label(self) -> None:
+        self.query_one(".query-conn-label", Static).update(self._connection_label_text())
 
     def current_sql(self) -> str:
         try:

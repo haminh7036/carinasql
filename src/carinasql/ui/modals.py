@@ -206,7 +206,9 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
             raise ValueError(f"Unsupported dialect: {dialect}")
         name = self.query_one("#conn-name", Input).value.strip()
         if dialect == "sqlite":
-            file_path = self.query_one("#conn-file", Input).value.strip() or ":memory:"
+            file_path = self.query_one("#conn-file", Input).value.strip()
+            if not file_path:
+                raise ValueError("SQLite file path is required (or enter :memory:).")
             if not name:
                 name = ":memory:" if file_path == ":memory:" else Path(file_path).name
             kwargs: dict[str, Any] = {
@@ -269,22 +271,22 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
         if event.button.id == "btn-conn-test":
             self._set_status("Testing connection...")
             try:
-                await asyncio.to_thread(_test_connection, profile)
+                summary = await asyncio.to_thread(_test_connection, profile)
             except DatabaseError as exc:
                 self._set_status(str(exc), "error")
                 return
-            self._set_status("Connection succeeded.", "ok")
+            self._set_status(summary, "ok")
             return
 
         if event.button.id == "btn-conn-save":
             self.dismiss(profile)
 
 
-def _test_connection(profile: ConnectionProfile) -> None:
+def _test_connection(profile: ConnectionProfile) -> str:
     driver = create_driver(profile)
     driver.connect()
     try:
-        driver.list_schemas()
+        return driver.connection_summary()
     finally:
         driver.close()
 

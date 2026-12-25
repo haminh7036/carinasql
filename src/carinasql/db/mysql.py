@@ -86,6 +86,22 @@ class MySQLDriver(DatabaseDriver):
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
 
+    def connection_summary(self) -> str:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT CURRENT_USER(), DATABASE()")
+                    row = cur.fetchone()
+                self._commit_after_select(conn)
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+        user = str(row[0]) if row else ""
+        db = str(row[1]) if row and row[1] else "server"
+        schemas = self.list_schemas()
+        return f"Connected: {db} as {user} ({len(schemas)} databases)"
+
     def list_objects(self, schema: str) -> list[TableObject]:
         with self._lock:
             conn = self._require_conn()

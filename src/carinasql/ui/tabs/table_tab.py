@@ -8,12 +8,14 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.events import Key
 from textual.widget import Widget
-from textual.widgets import Button, DataTable, Input, Static, TabbedContent, TabPane, TextArea
+from textual.widgets import Button, DataTable, Input, OptionList, Static, TabbedContent, TabPane, TextArea
+from textual.widgets.option_list import Option
 
 from carinasql.db import (
     ColumnInfo,
@@ -23,6 +25,7 @@ from carinasql.db import (
     IndexInfo,
     PageResult,
 )
+from carinasql.sql_complete import CompletionItem, get_filter_completions
 from carinasql.sql_utils import build_delete_statement, format_cell
 from carinasql.ui.helpers import (
     copy_cell_value,
@@ -33,6 +36,84 @@ from carinasql.ui.helpers import (
 from carinasql.ui.modals import CellDetailModal, ConfirmSqlModal, EditCellModal, InsertRowModal
 
 PAGE_SIZES = (50, 100, 250, 500)
+_FILTER_NAV_HIDE_KEYS = frozenset({"left", "right", "home", "end"})
+
+
+class FilterInput(Input):
+    """WHERE filter input with column and keyword autocomplete."""
+
+    def __init__(
+        self,
+        *,
+        pane: TableTabPane,
+        value: str = "",
+        placeholder: str = "",
+        classes: str = "filter-input",
+    ) -> None:
+        super().__init__(value=value, placeholder=placeholder, classes=classes)
+        self._pane = pane
+
+    def check_consume_key(self, key: str, character: str | None = None) -> bool:
+        if key in ("tab", "ctrl+space", "ctrl+@"):
+            return True
+        if self._pane.filter_completion_active() and key in (
+            "shift+tab",
+            "up",
+            "down",
+            "enter",
+            "escape",
+        ):
+            return True
+        return super().check_consume_key(key, character)
+
+    async def _on_key(self, event: events.Key) -> None:
+        key = event.key
+        if key in ("ctrl+space", "ctrl+@"):
+            event.stop()
+            event.prevent_default()
+            self._pane.trigger_filter_completion(explicit=True)
+            return
+
+        if key == "tab":
+            event.stop()
+            event.prevent_default()
+            if self._pane.filter_completion_active():
+                self._pane.move_filter_completion(1)
+            else:
+                self._pane.trigger_filter_completion(explicit=True)
+            return
+
+        if self._pane.filter_completion_active():
+            if key == "shift+tab" or key == "up":
+                event.stop()
+                event.prevent_default()
+                self._pane.move_filter_completion(-1)
+                return
+            if key == "down":
+                event.stop()
+                event.prevent_default()
+                self._pane.move_filter_completion(1)
+                return
+            if key == "enter":
+                event.stop()
+                event.prevent_default()
+                self._pane.accept_filter_completion()
+                return
+            if key == "escape":
+                event.stop()
+                event.prevent_default()
+                self._pane.hide_filter_completion()
+                return
+
+        await super()._on_key(event)
+
+        if event.is_printable or key in ("backspace", "delete"):
+            self._pane.trigger_filter_completion(explicit=False)
+        elif key in _FILTER_NAV_HIDE_KEYS:
+            self._pane.hide_filter_completion()
+
+    def on_blur(self, _: events.Blur) -> None:
+        self._pane.hide_filter_completion()
 
 
 class TableTabPane(TabPane):
@@ -103,15 +184,18 @@ class TableTabPane(TabPane):
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
         self.columns_meta: list[ColumnInfo] = []
+        self._filter_completions: list[CompletionItem] = []
+        self._filter_replace_start: int = 0
 
     def compose(self) -> ComposeResult:
         sql_lang = detect_sql_language()
         with TabbedContent(id=f"{self.pane_id}-subtabs", classes="table-subtabs"):
             with TabPane("Data", id=f"{self.pane_id}-tab-data"):
                 with Horizontal(classes="filter-bar"):
-                    yield Input(
+                    yield FilterInput(
+                        pane=self,
                         value=self.where_clause,
-                        placeholder="WHERE filter (Enter: apply, Esc: grid, Ctrl+L: clear)",
+                        placeholder="WHERE (Tab: complete, Enter: apply, Ctrl+L: clear)",
                         classes="filter-input",
                     )
                     yield Button("Apply (Enter)", classes="btn-apply btn-primary")
@@ -126,6 +210,9 @@ class TableTabPane(TabPane):
                     yield Button("Edit", classes="btn-edit")
                     yield Button("Del", classes="btn-delete btn-danger")
                     yield Button("Export", classes="btn-export")
+                popup = OptionList(classes="sql-autocomplete filter-autocomplete")
+                popup.can_focus = False
+                yield popup
             with TabPane("Columns", id=f"{self.pane_id}-tab-columns"):
                 yield DataTable(cursor_type="row", zebra_stripes=True, classes="meta-grid cols-grid")
             with TabPane("Indexes", id=f"{self.pane_id}-tab-indexes"):
@@ -170,6 +257,84 @@ class TableTabPane(TabPane):
 
     def _in_text_input(self) -> bool:
         return isinstance(self.app.focused, Input)
+
+    def filter_completion_active(self) -> bool:
+        try:
+            popup = self.query_one(".filter-autocomplete", OptionList)
+        except Exception:
+            return False
+        return bool(self._filter_completions) and popup.display
+
+    def hide_filter_completion(self) -> None:
+        self._filter_completions = []
+        try:
+            popup = self.query_one(".filter-autocomplete", OptionList)
+        except Exception:
+            return
+        popup.display = False
+
+    def move_filter_completion(self, delta: int) -> None:
+        if not self._filter_completions:
+            return
+        popup = self.query_one(".filter-autocomplete", OptionList)
+        current = popup.highlighted if popup.highlighted is not None else 0
+        popup.highlighted = (current + delta) % len(self._filter_completions)
+
+    def trigger_filter_completion(self, *, explicit: bool) -> None:
+        col_names = self.columns or [c.name for c in self.columns_meta]
+        inp = self.query_one(".filter-input", FilterInput)
+        replace_start, items = get_filter_completions(
+            inp.value,
+            inp.cursor_position,
+            col_names,
+            explicit=explicit,
+        )
+        if not items:
+            self.hide_filter_completion()
+            return
+
+        self._filter_replace_start = replace_start
+        self._filter_completions = items
+        popup = self.query_one(".filter-autocomplete", OptionList)
+        popup.clear_options()
+        for idx, item in enumerate(items):
+            popup.add_option(Option(Text(f"{item.label} [{item.kind}]"), id=str(idx)))
+        popup.highlighted = 0
+
+        container = self.query_one(f"#{self.pane_id}-tab-data", TabPane).content_region
+        popup_width = 42
+        abs_x = max(
+            0,
+            min(
+                inp.content_region.x + min(inp.cursor_position, inp.content_region.width),
+                max(0, self.app.size.width - popup_width),
+            ),
+        )
+        abs_y = inp.region.y + inp.region.height
+        popup.styles.offset = (abs_x - container.x, max(0, abs_y - container.y))
+        popup.display = True
+
+    def accept_filter_completion(self) -> None:
+        if not self._filter_completions:
+            return
+        popup = self.query_one(".filter-autocomplete", OptionList)
+        idx = popup.highlighted if popup.highlighted is not None else 0
+        if not (0 <= idx < len(self._filter_completions)):
+            self.hide_filter_completion()
+            return
+        item = self._filter_completions[idx]
+        inp = self.query_one(".filter-input", FilterInput)
+        cursor_pos = inp.cursor_position
+        prefix = inp.value[: self._filter_replace_start]
+        suffix = inp.value[cursor_pos:]
+        inp.value = prefix + item.label + suffix
+        inp.cursor_position = len(prefix) + len(item.label)
+        self.hide_filter_completion()
+        inp.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.has_class("filter-autocomplete"):
+            self.accept_filter_completion()
 
     def action_focus_filter(self) -> None:
         if self._in_text_input():
@@ -586,6 +751,7 @@ class TableTabPane(TabPane):
         self._notify_state_changed()
 
     async def apply_filter(self, where_clause: str) -> bool:
+        self.hide_filter_completion()
         self.where_clause = where_clause.strip()
         self.query_one(".filter-input", Input).value = self.where_clause
         self.page = 1

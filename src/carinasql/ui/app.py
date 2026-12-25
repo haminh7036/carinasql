@@ -358,8 +358,18 @@ class CarinaApp(App[None]):
                 for schema_name in schema_names:
                     objs = await asyncio.to_thread(driver.list_objects, schema_name)
                     schema_map[schema_name] = objs
+                databases = await asyncio.to_thread(driver.list_databases)
+                active_db = driver.current_database()
                 active_objects[conn_id] = schema_map
-                snapshots.append(SchemaSnapshot(profile=profile, schemas=schema_map, connected=True))
+                snapshots.append(
+                    SchemaSnapshot(
+                        profile=profile,
+                        schemas=schema_map,
+                        connected=True,
+                        databases=databases,
+                        active_database=active_db,
+                    )
+                )
 
                 prev = self.catalogs.get(conn_id)
                 self.catalogs[conn_id] = SchemaCatalog(
@@ -735,6 +745,46 @@ class CarinaApp(App[None]):
         self, event: Sidebar.ConnectionEditRequested
     ) -> None:
         self.action_edit_connection(event.connection_id)
+
+    async def switch_connection_database(self, connection_id: str, database: str) -> None:
+        driver = self.drivers.get(connection_id)
+        if driver is None:
+            return
+        try:
+            await asyncio.to_thread(driver.switch_database, database)
+        except DatabaseError as exc:
+            self.notify(f"Switch database failed: {exc}", severity="error")
+            return
+
+        self.catalogs.pop(connection_id, None)
+        self.schema_objects.pop(connection_id, None)
+        tabs = self._workspace_tabs
+        to_close: list[str] = []
+        for pane_id in list(self._tab_order):
+            if pane_id == "welcome-tab":
+                continue
+            try:
+                pane = tabs.get_pane(pane_id)
+            except Exception:
+                continue
+            if isinstance(pane, TableTabPane) and pane.connection_id == connection_id:
+                to_close.append(pane_id)
+            elif isinstance(pane, QueryTabPane) and pane.connection_id == connection_id:
+                pane.refresh_connection_label()
+        for pane_id in to_close:
+            self._tab_order.remove(pane_id)
+            await tabs.remove_pane(pane_id)
+        if self._tab_order and tabs.active not in self._tab_order:
+            tabs.active = self._tab_order[-1]
+
+        await self.refresh_sidebar()
+        self.save_workspace()
+        self.notify(f"Switched {driver.profile.name} to database: {database}")
+
+    async def on_sidebar_database_switch_requested(
+        self, event: Sidebar.DatabaseSwitchRequested
+    ) -> None:
+        await self.switch_connection_database(event.connection_id, event.database)
 
     async def on_sidebar_connection_disconnect_requested(
         self, event: Sidebar.ConnectionDisconnectRequested

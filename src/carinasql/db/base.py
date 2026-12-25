@@ -176,6 +176,22 @@ class DatabaseDriver(ABC):
             result[obj.name] = [c.name for c in self.get_columns(schema, obj.name)]
         return result
 
+    def list_databases(self) -> list[str]:
+        """Return selectable databases on the server when supported."""
+        return []
+
+    def current_database(self) -> str:
+        """Return the active database name for this connection."""
+        return self.profile.database
+
+    def switch_database(self, database: str) -> None:
+        """Switch the active database on this connection."""
+        raise DatabaseError(f"Switching database is not supported for {self.dialect}.")
+
+    def connection_summary(self) -> str:
+        """Return a short human-readable summary of the open connection."""
+        return "Connection succeeded."
+
     def fetch_page(
         self,
         schema: str,

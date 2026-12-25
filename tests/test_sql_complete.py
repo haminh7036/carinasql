@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from carinasql.sql_complete import SchemaCatalog, extract_aliases, get_completions
+from carinasql.sql_complete import (
+    SchemaCatalog,
+    extract_aliases,
+    get_completions,
+    get_filter_completions,
+)
 
 
 def _catalog() -> SchemaCatalog:
@@ -72,3 +77,33 @@ def test_auto_vs_explicit_thresholds() -> None:
     assert get_completions("SELECT * FROM ", 0, len("SELECT * FROM "), catalog, explicit=True)[1]
     # Exact column name does not auto-open unrelated substring matches
     assert get_completions("SELECT id FROM orders", 0, len("SELECT id"), catalog, explicit=False)[1] == []
+
+
+def test_filter_completions() -> None:
+    cols = ["id", "name", "email", "country", "created_at"]
+
+    # Empty input: auto does nothing, explicit returns columns + WHERE keywords
+    assert get_filter_completions("", 0, cols, explicit=False)[1] == []
+    start, items = get_filter_completions("", 0, cols, explicit=True)
+    assert start == 0
+    labels = [item.label for item in items]
+    assert "country" in labels
+    assert "email" in labels
+
+    # Column prefix
+    start2, items2 = get_filter_completions("co", 2, cols, explicit=False)
+    assert start2 == 0
+    assert [item.label for item in items2] == ["country"]
+
+    # WHERE keyword prefix
+    _, items3 = get_filter_completions("status = 'paid' A", 17, cols, explicit=False)
+    assert [item.label for item in items3] == ["AND"]
+
+    # Exact column match does not auto-popup
+    assert get_filter_completions("id", 2, cols, explicit=False)[1] == []
+
+    # Inside single-quoted string literal suppresses autocomplete
+    assert get_filter_completions("country = 'V", 12, cols, explicit=False)[1] == []
+    assert get_filter_completions("country = 'V", 12, cols, explicit=True)[1] == []
+    # After closing quote (or escaped '' quote), autocomplete works again
+    assert get_filter_completions("name = 'O''Brien' A", 19, cols, explicit=False)[1]

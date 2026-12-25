@@ -29,13 +29,17 @@ def _import_psycopg() -> Any:
 class PostgresDriver(DatabaseDriver):
     dialect = "postgresql"
 
+    def __init__(self, profile: Any) -> None:
+        super().__init__(profile)
+        self._current_database = profile.database or "postgres"
+
     def connect(self) -> None:
         psycopg = _import_psycopg()
         with self._lock:
             kwargs: dict[str, Any] = {
                 "host": self.profile.host or "127.0.0.1",
                 "port": self.profile.port or 5432,
-                "dbname": self.profile.database or "postgres",
+                "dbname": self._current_database,
                 "user": self.profile.username or None,
                 "password": self.profile.password or None,
             }
@@ -45,6 +49,59 @@ class PostgresDriver(DatabaseDriver):
                 self._conn = psycopg.connect(**kwargs)
             except Exception as exc:
                 raise DatabaseError(f"PostgreSQL connection failed: {exc}") from exc
+
+    def current_database(self) -> str:
+        return self._current_database
+
+    def list_databases(self) -> list[str]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT datname FROM pg_database "
+                        "WHERE datistemplate = false AND datallowconn = true "
+                        "ORDER BY datname"
+                    )
+                    rows = [str(r[0]) for r in cur.fetchall()]
+                self._commit_after_select(conn)
+                return rows
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def switch_database(self, database: str) -> None:
+        if database == self._current_database and self.is_connected():
+            return
+        prev_db = self._current_database
+        self._current_database = database
+        self.close()
+        try:
+            self.connect()
+        except DatabaseError:
+            self._current_database = prev_db
+            try:
+                self.connect()
+            except DatabaseError:
+                pass
+            raise
+        self.profile.database = database
+
+    def connection_summary(self) -> str:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT current_user, current_database()")
+                    row = cur.fetchone()
+                self._commit_after_select(conn)
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+        user = str(row[0]) if row else ""
+        db = str(row[1]) if row else self._current_database
+        dbs = self.list_databases()
+        return f"Connected: {db} as {user} ({len(dbs)} databases)"
 
     def _conn_is_open(self) -> bool:
         return self._conn is not None and not getattr(self._conn, "closed", False)

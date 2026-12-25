@@ -154,3 +154,47 @@ def test_postgres_sslmode_read_commits_and_bulk_columns(monkeypatch: Any) -> Non
 
     drv.list_schemas()
     assert fake_conn.commits == 2
+
+
+def test_postgres_list_databases_switch_and_summary(monkeypatch: Any) -> None:
+    cur = _FakeCursor(rows=[("comic_dev",), ("postgres",)])
+    calls: list[dict[str, Any]] = []
+
+    fake_psycopg = types.ModuleType("psycopg")
+
+    def _connect(**kwargs: Any) -> _FakeConn:
+        calls.append(kwargs)
+        if kwargs.get("dbname") == "missing_db":
+            raise RuntimeError("database does not exist")
+        return _FakeConn(cur)
+
+    fake_psycopg.connect = _connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    drv = PostgresDriver(
+        ConnectionProfile(name="pg", dialect="postgresql", host="127.0.0.1", username="minh")
+    )
+    drv.connect()
+    assert drv.current_database() == "postgres"
+    assert drv.list_databases() == ["comic_dev", "postgres"]
+
+    # Successful switch updates current_database and profile.database
+    drv.switch_database("comic_dev")
+    assert drv.current_database() == "comic_dev"
+    assert drv.profile.database == "comic_dev"
+    assert calls[-1]["dbname"] == "comic_dev"
+
+    # Failed switch restores previous database
+    try:
+        drv.switch_database("missing_db")
+    except Exception:
+        pass
+    assert drv.current_database() == "comic_dev"
+    assert drv.profile.database == "comic_dev"
+    assert calls[-1]["dbname"] == "comic_dev"
+
+    # connection_summary formats user, db, and count
+    cur._rows = [("minh", "comic_dev")]
+    summary = drv.connection_summary()
+    assert "comic_dev" in summary
+    assert "minh" in summary
