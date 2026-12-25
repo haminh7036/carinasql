@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from carinasql.config import ConnectionProfile
 from carinasql.db.base import (
+    DEFAULT_QUERY_ROW_LIMIT,
     ColumnInfo,
     DatabaseDriver,
     DatabaseError,
@@ -33,6 +34,7 @@ def create_driver(profile: ConnectionProfile) -> DatabaseDriver:
 
 
 __all__ = [
+    "DEFAULT_QUERY_ROW_LIMIT",
     "ColumnInfo",
     "DatabaseDriver",
     "DatabaseError",

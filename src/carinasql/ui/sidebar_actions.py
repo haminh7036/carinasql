@@ -24,6 +24,16 @@ from carinasql.ui.sidebar import NodeKey, SidebarTarget
 if TYPE_CHECKING:
     from carinasql.ui.app import CarinaApp, DbKey
 
+_MUTATING_ACTIONS = frozenset(
+    {"rename_table", "truncate_table", "drop_object", "create_database", "drop_database"}
+)
+
+
+def _filter_readonly(actions: list[ActionOption], profile: ConnectionProfile) -> list[ActionOption]:
+    if not profile.read_only:
+        return actions
+    return [a for a in actions if a.action_id not in _MUTATING_ACTIONS]
+
 
 def _build_sidebar_actions(
     target: SidebarTarget,
@@ -135,6 +145,7 @@ def open_sidebar_actions(app: CarinaApp, target: SidebarTarget) -> None:
     if profile is None:
         return
     title, subtitle, actions = _build_sidebar_actions(target, profile)
+    actions = _filter_readonly(actions, profile)
     if not actions:
         return
 
@@ -146,6 +157,10 @@ def open_sidebar_actions(app: CarinaApp, target: SidebarTarget) -> None:
 
 
 def _dispatch_sidebar_action(app: CarinaApp, target: SidebarTarget, action_id: str) -> None:
+    profile = app.profiles.get(target.connection_id)
+    if action_id in _MUTATING_ACTIONS and profile is not None and profile.read_only:
+        app.notify(f"Connection '{profile.name}' is read-only.", severity="warning")
+        return
     if action_id == "open_data":
         app.run_worker(
             app.open_table_tab(

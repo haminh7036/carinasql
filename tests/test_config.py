@@ -234,3 +234,54 @@ def test_store_ssh_passphrase_keyring_and_no_json_leak(tmp_path: Path) -> None:
     store.remove(profile.id)
     assert profile.id not in secrets.data
     assert f"{profile.id}:ssh" not in secrets.data
+
+
+def test_store_read_only_and_environment_roundtrip_and_fallback(tmp_path: Path) -> None:
+    cfg = tmp_path / "connections.json"
+    store = ConnectionStore(cfg, secrets=FakeSecretStore())
+
+    prod_ro = ConnectionProfile(
+        name="prod-ro",
+        dialect="postgresql",
+        host="db.prod",
+        database="app",
+        read_only=True,
+        environment="production",
+    )
+    bad_env = ConnectionProfile(
+        name="bad-env",
+        dialect="sqlite",
+        file_path=":memory:",
+        environment="invalid-env",  # type: ignore[arg-type]
+    )
+    assert bad_env.environment == ""
+    store.upsert(prod_ro)
+    store.upsert(bad_env)
+
+    loaded = {p.name: p for p in store.load()}
+    assert loaded["prod-ro"].read_only is True
+    assert loaded["prod-ro"].environment == "production"
+    assert loaded["bad-env"].read_only is False
+    assert loaded["bad-env"].environment == ""
+
+    # Legacy JSON without read_only/environment defaults cleanly; unknown env falls back to ""
+    cfg.write_text(
+        json.dumps(
+            [
+                {"id": "leg", "name": "legacy", "dialect": "sqlite", "file_path": ":memory:"},
+                {
+                    "id": "unk",
+                    "name": "unknown",
+                    "dialect": "mysql",
+                    "environment": "qa",
+                    "read_only": True,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    by_id = {p.id: p for p in store.load()}
+    assert by_id["leg"].read_only is False
+    assert by_id["leg"].environment == ""
+    assert by_id["unk"].read_only is True
+    assert by_id["unk"].environment == ""

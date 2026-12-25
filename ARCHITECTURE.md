@@ -27,7 +27,9 @@ flowchart LR
 ## 2. Threading, Locking, and Query Cancellation
 
 - Blocking DB operations run off the Textual event loop via `asyncio.to_thread`.
-- Driver operations in `src/carinasql/db/base.py::DatabaseDriver` (`fetch_page`, `execute_query`, `execute_ddl`, `insert_row`, `apply_staged_changes`, `export_rows`) acquire `self._lock` and call `_rollback_quietly` on error so connections do not remain in an aborted transaction state.
+- Driver operations in `src/carinasql/db/base.py::DatabaseDriver` (`fetch_page`, `execute_query`, `execute_ddl`, `insert_row`, `apply_staged_changes`, `export_rows`, `export_query`) acquire `self._lock` and call `_rollback_quietly` on error so connections do not remain in an aborted transaction state.
+- **Read-only invariant:** when `profile.read_only` is true, drivers enforce read-only at session connect time (`SQLite` `PRAGMA query_only = ON`, `PostgreSQL` `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, `MySQL` `SET SESSION TRANSACTION READ ONLY`), and `src/carinasql/db/base.py::DatabaseDriver._require_writable` rejects `insert_row`, `apply_staged_changes`, and `execute_ddl`.
+- **Query row limit:** `src/carinasql/db/base.py::DatabaseDriver.execute_query` defaults to `src/carinasql/db/base.py::DEFAULT_QUERY_ROW_LIMIT` using `fetchmany(limit + 1)` to detect truncation without loading unbounded rows; full exports of truncated results stream through `src/carinasql/db/base.py::DatabaseDriver.export_query`.
 - **SQLite transaction invariant:** `src/carinasql/db/sqlite.py::SQLiteDriver._commit_after_select` commits whenever `conn.in_transaction` is true after row-returning statements (for example, comment-prefixed DML or `WITH ... RETURNING`).
 - **Out-of-lock cancellation invariant:** `cancel_query()` never acquires `self._lock`, so it can interrupt an active statement blocked on that lock:
   - `src/carinasql/db/sqlite.py::SQLiteDriver.cancel_query` calls `conn.interrupt()`.

@@ -19,6 +19,7 @@ from textual.widgets import Button, DataTable, Input, OptionList, Static, TabPan
 from textual.widgets.option_list import Option
 
 from carinasql.db import (
+    DEFAULT_QUERY_ROW_LIMIT,
     DatabaseDriver,
     DatabaseError,
     QueryCancelledError,
@@ -44,6 +45,7 @@ from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
     export_rows,
+    format_env_tags,
     prompt_export,
     selected_grid_cell,
 )
@@ -54,6 +56,8 @@ _NAV_HIDE_KEYS = frozenset(
     {"left", "right", "home", "end", "up", "down", "pageup", "pagedown", "enter"}
 )
 _DDL_START_RE = re.compile(r"^(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
+QUERY_ROW_LIMITS: tuple[int, ...] = (1000, 5000, 10000, 0)
+_ENV_CLASSES = ("env-dev", "env-stg", "env-prod", "env-ro")
 
 
 def _contains_ddl(sql: str, dialect: str) -> bool:
@@ -177,6 +181,7 @@ class QueryTabPane(TabPane):
         Binding("alt+e", "explain_query", "Explain", show=False, priority=True),
         Binding("alt+f", "format_sql", "Format", show=False, priority=True),
         Binding("alt+c", "cancel_query", "Cancel", show=False, priority=True),
+        Binding("alt+l", "cycle_row_limit", "Row Limit", show=False, priority=True),
         Binding("alt+d", "switch_database", "DB", priority=True),
         Binding("ctrl+o", "open_sql_file", "Open SQL", show=False, priority=True),
         Binding("ctrl+s", "save_sql_file", "Save SQL", show=False, priority=True),
@@ -239,6 +244,7 @@ class QueryTabPane(TabPane):
         self._completions: list[CompletionItem] = []
         self._replace_start_col: int = 0
         self._file_path: Path | None = None
+        self._row_limit: int = DEFAULT_QUERY_ROW_LIMIT
 
     def compose(self) -> ComposeResult:
         sql_lang = detect_sql_language()
@@ -280,26 +286,62 @@ class QueryTabPane(TabPane):
             with Horizontal(classes="result-bar"):
                 yield Horizontal(classes="result-tabs hidden")
                 yield Static("Ready", classes="query-status")
+                yield Button(self._row_limit_label(), classes="btn-row-limit")
             yield DataTable(cursor_type="cell", zebra_stripes=True, classes="query-grid")
             popup = OptionList(classes="sql-autocomplete")
             popup.can_focus = False
             yield popup
 
+    def _row_limit_label(self) -> str:
+        if self._row_limit <= 0:
+            return "Lim:All"
+        if self._row_limit % 1000 == 0:
+            return f"Lim:{self._row_limit // 1000}k"
+        return f"Lim:{self._row_limit}"
+
+    def action_cycle_row_limit(self) -> None:
+        try:
+            idx = QUERY_ROW_LIMITS.index(self._row_limit)
+        except ValueError:
+            idx = -1
+        self._row_limit = QUERY_ROW_LIMITS[(idx + 1) % len(QUERY_ROW_LIMITS)]
+        if self.is_mounted:
+            self.query_one(".btn-row-limit", Button).label = self._row_limit_label()
+        label = "Unlimited" if self._row_limit <= 0 else f"{self._row_limit} rows"
+        self.notify(f"Query row limit: {label}")
+
     def _connection_label_text(self) -> Text:
         active_db = self.database or self.driver.current_database()
+        tags = " ".join(label for label, _ in format_env_tags(self.driver.profile))
         if self.driver.supports_multi_database and active_db:
             raw = f"{self.driver.profile.name}/{active_db}"
             if len(raw) > 20:
                 raw = raw[:17] + "..."
-            return Text(raw)
-        return Text(f"[{self.driver.profile.name}/{self.driver.dialect}]")
+        elif tags:
+            raw = self.driver.profile.name
+        else:
+            raw = f"[{self.driver.profile.name}/{self.driver.dialect}]"
+        return Text(f"{tags} {raw}" if tags else raw)
 
     def refresh_connection_label(self) -> None:
         label = self._connection_label_text()
+        target: Widget
         if self.driver.supports_multi_database:
-            self.query_one(".btn-query-db", Button).label = label
+            btn = self.query_one(".btn-query-db", Button)
+            btn.label = label
+            target = btn
         else:
-            self.query_one(".query-conn-label", Static).update(label)
+            static = self.query_one(".query-conn-label", Static)
+            static.update(label)
+            target = static
+        toolbar = self.query_one(".query-toolbar", Horizontal)
+        for cls in _ENV_CLASSES:
+            target.remove_class(cls)
+        toolbar.remove_class("env-prod")
+        for _, css_cls in format_env_tags(self.driver.profile):
+            target.add_class(css_cls)
+            if css_cls == "env-prod":
+                toolbar.add_class("env-prod")
 
     def rebind_driver(
         self,
@@ -475,6 +517,7 @@ class QueryTabPane(TabPane):
 
     def on_mount(self) -> None:
         self.set_editor_percent(self._editor_percent, persist=False)
+        self.refresh_connection_label()
 
     def set_editor_percent(self, percent: int, *, persist: bool = True) -> None:
         clamped = max(MIN_QUERY_EDITOR_PERCENT, min(MAX_QUERY_EDITOR_PERCENT, percent))
@@ -558,7 +601,9 @@ class QueryTabPane(TabPane):
         compact = len(self._result_sets) > 4
         buttons: list[Button] = []
         for idx, rs in enumerate(self._result_sets):
-            label = f"#{idx + 1} ({rs.row_count})" if compact else f"Result {idx + 1} ({rs.row_count})"
+            suffix = "+" if rs.truncated else ""
+            count_text = f"{rs.row_count}{suffix}"
+            label = f"#{idx + 1} ({count_text})" if compact else f"Result {idx + 1} ({count_text})"
             classes = "btn-result-set btn-result-active" if idx == self._active_result_index else "btn-result-set"
             buttons.append(Button(label, name=str(idx), classes=classes))
         await container.mount(*buttons)
@@ -624,7 +669,9 @@ class QueryTabPane(TabPane):
         self._set_running(True)
         status.update("Running... (Alt+C to cancel)")
         try:
-            result: QueryResult = await asyncio.to_thread(self.driver.execute_query, sql)
+            result: QueryResult = await asyncio.to_thread(
+                lambda: self.driver.execute_query(sql, row_limit=self._row_limit)
+            )
         except QueryCancelledError:
             if self.is_mounted:
                 error_box.update("")
@@ -772,25 +819,65 @@ class QueryTabPane(TabPane):
         self.open_export()
 
     def open_export(self) -> None:
-        subtitle = ""
+        active_rs = (
+            self._result_sets[self._active_result_index]
+            if 0 <= self._active_result_index < len(self._result_sets)
+            else None
+        )
+        can_stream_full = bool(
+            active_rs is not None and active_rs.truncated and active_rs.statement_sql
+        )
+        subtitle_parts: list[str] = []
         if len(self._result_sets) > 1:
-            subtitle = (
+            subtitle_parts.append(
                 f"Active result set: Result {self._active_result_index + 1} "
                 f"({len(self.raw_rows)} rows)"
+            )
+        if can_stream_full:
+            subtitle_parts.append(
+                f"Result truncated at {len(self.raw_rows)} rows; full export re-runs the query."
             )
         prompt_export(
             self,
             columns=self.columns,
             default_stem="query_result",
             default_table="query_result",
-            allow_full_table=False,
+            allow_full_table=can_stream_full,
             page_row_count=len(self.raw_rows),
             total_row_count=len(self.raw_rows),
-            subtitle=subtitle,
+            subtitle=" | ".join(subtitle_parts),
+            all_scope_label="Stream full query result (no row limit)",
+            page_scope_label=f"Loaded rows only ({len(self.raw_rows)} rows)",
             on_confirm=lambda cfg: self.run_worker(self._run_export(cfg), exclusive=False),
         )
 
     async def _run_export(self, cfg: ExportConfig) -> None:
+        active_rs = (
+            self._result_sets[self._active_result_index]
+            if 0 <= self._active_result_index < len(self._result_sets)
+            else None
+        )
+        if cfg.scope == "all" and active_rs is not None and active_rs.statement_sql:
+            def _writer(cols: list[str], rows_iter: Any) -> int:
+                return export_rows(
+                    cfg.path,
+                    cols,
+                    rows_iter,
+                    fmt=cfg.fmt,
+                    dialect=self.driver.dialect,
+                    table=cfg.table_name,
+                )
+
+            try:
+                count = await asyncio.to_thread(
+                    self.driver.export_query, active_rs.statement_sql, _writer
+                )
+            except (OSError, ValueError, DatabaseError) as exc:
+                self.notify(f"Export failed: {exc}", severity="error")
+                return
+            self.notify(f"Exported {count} rows ({cfg.fmt.upper()}) to {cfg.path}")
+            return
+
         cols = list(self.columns)
         rows = list(self.raw_rows)
         try:
@@ -842,5 +929,7 @@ class QueryTabPane(TabPane):
             self._notify_state_changed()
         elif btn.has_class("btn-export"):
             self.open_export()
+        elif btn.has_class("btn-row-limit"):
+            self.action_cycle_row_limit()
         elif btn.has_class("btn-query-db"):
             self.action_switch_database()

@@ -35,6 +35,7 @@
 | `F8` / `Alt+E` | Run dialect-aware `EXPLAIN` on statement at cursor |
 | `Alt+F` | Format selection or full SQL editor via `sqlglot` |
 | `Alt+C` | Cancel running query in active query tab |
+| `Alt+L` | Cycle query row fetch limit (`1000` / `5000` / `10000` / unlimited) |
 | `Alt+D` | Switch database in active PostgreSQL query tab |
 | `Ctrl+O` / `Ctrl+S` | Open / save `.sql` file in active query tab |
 | `[` / `]` (query grid) | Switch previous / next result set |

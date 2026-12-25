@@ -52,8 +52,21 @@ class PostgresDriver(DatabaseDriver):
             if self.profile.ssl_mode:
                 kwargs["sslmode"] = self.profile.ssl_mode
             try:
-                self._conn = psycopg.connect(**kwargs)
+                conn = psycopg.connect(**kwargs)
+                if self.profile.read_only:
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                        conn.commit()
+                    except Exception:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        raise
+                self._conn = conn
             except Exception as exc:
+                self._conn = None
                 self._close_owned_tunnel()
                 raise DatabaseError(f"PostgreSQL connection failed: {exc}") from exc
 

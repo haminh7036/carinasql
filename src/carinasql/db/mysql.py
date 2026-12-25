@@ -77,9 +77,21 @@ class MySQLDriver(DatabaseDriver):
             kwargs = self._connect_kwargs()
             try:
                 conn = pymysql.connect(**kwargs)
+                if self.profile.read_only:
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute("SET SESSION TRANSACTION READ ONLY")
+                        conn.commit()
+                    except Exception:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        raise
                 self._conn = conn
                 self._thread_id = int(conn.thread_id()) if hasattr(conn, "thread_id") else None
             except Exception as exc:
+                self._conn = None
                 self._close_owned_tunnel()
                 raise DatabaseError(f"MySQL connection failed: {exc}") from exc
 

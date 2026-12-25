@@ -28,6 +28,8 @@ class SQLiteDriver(DatabaseDriver):
             try:
                 conn = sqlite3.connect(target, check_same_thread=False)
                 conn.execute("PRAGMA foreign_keys = ON")
+                if self.profile.read_only:
+                    conn.execute("PRAGMA query_only = ON")
                 self._conn = conn
             except sqlite3.Error as exc:
                 raise DatabaseError(f"SQLite connection failed: {exc}") from exc

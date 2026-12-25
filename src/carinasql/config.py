@@ -15,6 +15,8 @@ from keyring.errors import KeyringError, PasswordDeleteError
 from platformdirs import user_config_dir
 
 Dialect = Literal["sqlite", "postgresql", "mysql"]
+Environment = Literal["", "development", "staging", "production"]
+VALID_ENVIRONMENTS: tuple[str, ...] = ("", "development", "staging", "production")
 KEYRING_SERVICE = "carinasql"
 
 DEFAULT_PORTS: dict[str, int] = {
@@ -86,12 +88,16 @@ class ConnectionProfile:
     ssh_key_path: str = ""
     ssh_passphrase: str = ""
     save_ssh_passphrase: bool = False
+    read_only: bool = False
+    environment: Environment = ""
 
     def __post_init__(self) -> None:
         if not self.port and self.dialect in DEFAULT_PORTS:
             self.port = DEFAULT_PORTS[self.dialect]
         if self.ssh_port <= 0:
             self.ssh_port = DEFAULT_SSH_PORT
+        if self.environment not in VALID_ENVIRONMENTS:
+            self.environment = ""
 
     @property
     def uses_ssh_tunnel(self) -> bool:
@@ -140,6 +146,10 @@ class ConnectionProfile:
             ssh_key_path=str(data.get("ssh_key_path") or ""),
             ssh_passphrase="",
             save_ssh_passphrase=bool(data.get("save_ssh_passphrase", False)),
+            read_only=bool(data.get("read_only", False)),
+            environment=str(data.get("environment") or "").lower()  # type: ignore[arg-type]
+            if str(data.get("environment") or "").lower() in VALID_ENVIRONMENTS
+            else "",
         )
 
 

@@ -18,9 +18,26 @@ if TYPE_CHECKING:
     from textual.widget import Widget
     from textual.widgets import DataTable
 
+    from carinasql.config import ConnectionProfile
     from carinasql.ui.modals import ExportConfig
 
 ExportFormat = Literal["csv", "json", "sql"]
+_ENV_SHORT_LABELS: dict[str, tuple[str, str]] = {
+    "development": ("[DEV]", "env-dev"),
+    "staging": ("[STG]", "env-stg"),
+    "production": ("[PROD]", "env-prod"),
+}
+
+
+def format_env_tags(profile: ConnectionProfile) -> list[tuple[str, str]]:
+    """Return (label, css_class) badge pairs for a connection profile."""
+    tags: list[tuple[str, str]] = []
+    env_entry = _ENV_SHORT_LABELS.get(profile.environment)
+    if env_entry is not None:
+        tags.append(env_entry)
+    if profile.read_only:
+        tags.append(("[RO]", "env-ro"))
+    return tags
 
 
 def detect_sql_language() -> str | None:
@@ -169,6 +186,8 @@ def prompt_export(
     total_row_count: int,
     on_confirm: Callable[[ExportConfig], None],
     subtitle: str = "",
+    all_scope_label: str = "",
+    page_scope_label: str = "",
 ) -> None:
     """Open ExportModal and invoke on_confirm with the selected ExportConfig."""
     from carinasql.ui.modals import ExportModal
@@ -189,6 +208,8 @@ def prompt_export(
             page_row_count=page_row_count,
             total_row_count=total_row_count,
             subtitle=subtitle,
+            all_scope_label=all_scope_label,
+            page_scope_label=page_scope_label,
         ),
         _on_done,
     )

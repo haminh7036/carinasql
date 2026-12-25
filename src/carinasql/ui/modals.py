@@ -16,7 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
 
-from carinasql.config import DEFAULT_PORTS, DEFAULT_SSH_PORT, ConnectionProfile
+from carinasql.config import DEFAULT_PORTS, DEFAULT_SSH_PORT, VALID_ENVIRONMENTS, ConnectionProfile
 from carinasql.db import ColumnInfo, DatabaseError, create_driver
 from carinasql.sql_utils import build_insert_statement, build_row_update_statement
 from carinasql.ui.helpers import ExportFormat, format_full_cell, raw_cell_text
@@ -93,6 +93,33 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
                         value=existing.name if existing else "",
                         placeholder="e.g. local-app",
                         id="conn-name",
+                    )
+
+            with Horizontal(classes="modal-field-row"):
+                with Vertical(classes="modal-col"):
+                    yield Label("Environment", classes="modal-label")
+                    env_val = (
+                        existing.environment
+                        if existing and existing.environment in VALID_ENVIRONMENTS
+                        else ""
+                    )
+                    yield Select[str](
+                        [
+                            ("None", ""),
+                            ("Development", "development"),
+                            ("Staging", "staging"),
+                            ("Production", "production"),
+                        ],
+                        value=env_val,
+                        allow_blank=False,
+                        id="conn-environment",
+                    )
+                with Vertical(classes="modal-col-last"):
+                    yield Label("Access", classes="modal-label")
+                    yield Checkbox(
+                        "Read-only mode",
+                        value=existing.read_only if existing else False,
+                        id="conn-read-only",
                     )
 
             with Vertical(id="sqlite-fields"):
@@ -293,6 +320,9 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
         if dialect not in ("sqlite", "postgresql", "mysql"):
             raise ValueError(f"Unsupported dialect: {dialect}")
         name = self.query_one("#conn-name", Input).value.strip()
+        raw_env = str(self.query_one("#conn-environment", Select).value)
+        environment = raw_env if raw_env in VALID_ENVIRONMENTS else ""
+        read_only = self.query_one("#conn-read-only", Checkbox).value
         if dialect == "sqlite":
             file_path = self.query_one("#conn-file", Input).value.strip()
             if not file_path:
@@ -303,6 +333,8 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
                 "name": name,
                 "dialect": dialect,
                 "file_path": file_path,
+                "environment": environment,
+                "read_only": read_only,
             }
         else:
             host = self.query_one("#conn-host", Input).value.strip() or "127.0.0.1"
@@ -355,6 +387,8 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
                 "ssh_key_path": ssh_key_path,
                 "ssh_passphrase": ssh_passphrase,
                 "save_ssh_passphrase": save_ssh_passphrase,
+                "environment": environment,
+                "read_only": read_only,
             }
         if self._existing:
             kwargs["id"] = self._existing.id
@@ -1091,6 +1125,8 @@ class ExportModal(BaseModal[ExportConfig | None]):
         page_row_count: int = 0,
         total_row_count: int = 0,
         subtitle: str = "",
+        all_scope_label: str = "",
+        page_scope_label: str = "",
     ) -> None:
         super().__init__("Export Data")
         self._default_stem = default_stem
@@ -1099,6 +1135,8 @@ class ExportModal(BaseModal[ExportConfig | None]):
         self._page_row_count = page_row_count
         self._total_row_count = total_row_count
         self._subtitle = subtitle
+        self._all_scope_label = all_scope_label
+        self._page_scope_label = page_scope_label
 
     def compose_body(self) -> ComposeResult:
         if self._subtitle:
@@ -1115,11 +1153,19 @@ class ExportModal(BaseModal[ExportConfig | None]):
             id="export-format",
         )
         if self._allow_full_table:
+            all_label = (
+                self._all_scope_label
+                or f"All matching rows ({self._total_row_count} rows)"
+            )
+            page_label = (
+                self._page_scope_label
+                or f"Current page only ({self._page_row_count} rows)"
+            )
             yield Label("Scope", classes="modal-label")
             yield Select[str](
                 [
-                    (f"All matching rows ({self._total_row_count} rows)", "all"),
-                    (f"Current page only ({self._page_row_count} rows)", "page"),
+                    (all_label, "all"),
+                    (page_label, "page"),
                 ],
                 value="all",
                 allow_blank=False,

@@ -7,6 +7,7 @@
 - Supported databases: SQLite (stdlib `sqlite3`), PostgreSQL (optional `psycopg`), MySQL/MariaDB (optional `pymysql`).
 - Concurrent multi-database browsing on PostgreSQL servers, with per-tab database switching (`Alt+D`) in SQL tabs.
 - SSL mode and optional SSH tunnel (`asyncssh[bcrypt]`) configuration for PostgreSQL and MySQL connections, with passwords and SSH passphrases stored only in the OS keyring (`keyring`).
+- Connection-level read-only mode (enforced at DB session level and in UI write/DDL actions) and optional environment tags (`development`, `staging`, `production`) displayed in the sidebar and workspace tabs.
 
 ## Workspace & Table Browsing
 
@@ -23,10 +24,10 @@
 
 ## SQL Editor & Autocomplete
 
-- Multi-statement SQL execution (`;`-separated) with multiple result sets (`[` / `]` switcher), run-statement-at-cursor (`F9` / `Alt+Enter`), query cancellation (`Alt+C`: SQLite `interrupt()`, psycopg `cancel_safe()`/`cancel()`, MySQL `KILL QUERY`), dialect-aware `EXPLAIN` (`F8` / `Alt+E`), `sqlglot` SQL formatting (`Alt+F`), and open/save `.sql` scripts.
+- Multi-statement SQL execution (`;`-separated) with multiple result sets (`[` / `]` switcher), configurable row fetch limit (`Alt+L`: `1000` / `5000` / `10000` / unlimited), run-statement-at-cursor (`F9` / `Alt+Enter`), query cancellation (`Alt+C`: SQLite `interrupt()`, psycopg `cancel_safe()`/`cancel()`, MySQL `KILL QUERY`), dialect-aware `EXPLAIN` (`F8` / `Alt+E`), `sqlglot` SQL formatting (`Alt+F`), and open/save `.sql` scripts.
 - SQL syntax highlighting via `tree-sitter` and `tree-sitter-sql`, plus `sqlglot`-backed schema-aware autocomplete (multi-line clauses, comment/string suppression, CTEs, derived subqueries, and FK `JOIN ... ON` predicates).
 
 ## Export & Persistence
 
-- Export table tabs (full matching dataset or active page) and query result sets in CSV, JSON, and SQL `INSERT INTO` formats.
+- Export table tabs (full matching dataset or active page) and query result sets (including streaming full export when truncated) in CSV, JSON, and SQL `INSERT INTO` formats.
 - Connection profile storage in the platform config directory (`connections.json`, mode `0600`), workspace session restoration including pane sizes (`workspace.json`), and per-connection SQL history (`history.json`).

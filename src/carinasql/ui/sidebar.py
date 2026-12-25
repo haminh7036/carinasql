@@ -15,6 +15,7 @@ from textual.widgets import Button, Tree
 
 from carinasql.config import ConnectionProfile
 from carinasql.db import TableObject
+from carinasql.ui.helpers import format_env_tags
 
 NodeKey = tuple[str, str, str, str, str]
 
@@ -56,6 +57,13 @@ def _node_key(data: _NodeData) -> NodeKey:
 
 class Sidebar(Widget):
     """Left sidebar with connection actions and schema/table tree."""
+
+    COMPONENT_CLASSES = {
+        "sidebar--env-dev",
+        "sidebar--env-stg",
+        "sidebar--env-prod",
+        "sidebar--readonly",
+    }
 
     BINDINGS = [
         Binding("a", "open_actions", "Actions"),
@@ -230,11 +238,24 @@ class Sidebar(Widget):
 
         tree.clear()
         for snap in snapshots:
+            tags = format_env_tags(snap.profile)
             short_dialect = "pg" if snap.profile.dialect == "postgresql" else snap.profile.dialect
-            if snap.connected:
-                conn_label = Text(f"{snap.profile.name} [{short_dialect}]")
+            if tags:
+                base_label = snap.profile.name
             else:
-                conn_label = Text(f"{snap.profile.name} [{short_dialect}] (offline)")
+                base_label = f"{snap.profile.name} [{short_dialect}]"
+            conn_label = Text(base_label if snap.connected else f"{base_label} (offline)")
+            style_map = {
+                "env-dev": "sidebar--env-dev",
+                "env-stg": "sidebar--env-stg",
+                "env-prod": "sidebar--env-prod",
+                "env-ro": "sidebar--readonly",
+            }
+            for tag_text, css_cls in tags:
+                comp = style_map.get(css_cls)
+                tag_style = self.get_component_rich_style(comp, partial=True) if comp else ""
+                conn_label.append(" ")
+                conn_label.append(tag_text, style=tag_style)
             conn_data = _NodeData(
                 kind="connection",
                 connection_id=snap.profile.id,

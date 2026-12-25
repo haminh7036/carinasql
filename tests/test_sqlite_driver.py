@@ -239,7 +239,7 @@ def test_sqlite_multi_result_sets_explain_export_and_cancel(tmp_path: Path) -> N
         assert len(multi.result_sets[1].rows) == 3
         assert multi.columns == ["id", "name"]
         assert multi.row_count == 2
-        assert "3 statements, 2 result sets" in multi.message
+        assert "3 stmts, 2 sets" in multi.message
 
         # EXPLAIN QUERY PLAN returns tabular plan rows
         explain_sql = build_explain_statement("SELECT * FROM orders WHERE customer_id = 1;", "sqlite")
@@ -300,3 +300,82 @@ def test_sqlite_multi_result_sets_explain_export_and_cancel(tmp_path: Path) -> N
         assert driver.execute_query("SELECT 42").rows == [(42,)]
     finally:
         driver.close()
+
+
+def test_sqlite_read_only_mode_and_query_row_limit_export(tmp_path: Path) -> None:
+    db_path = tmp_path / "ro_limit.db"
+    rw_driver = create_driver(ConnectionProfile(name="rw", dialect="sqlite", file_path=str(db_path)))
+    rw_driver.connect()
+    try:
+        rw_driver.execute_ddl("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        for idx in range(1, 26):
+            rw_driver.insert_row("main", "items", {"id": idx, "label": f"item-{idx}"})
+    finally:
+        rw_driver.close()
+
+    ro_driver = create_driver(
+        ConnectionProfile(
+            name="ro",
+            dialect="sqlite",
+            file_path=str(db_path),
+            read_only=True,
+            environment="production",
+        )
+    )
+    ro_driver.connect()
+    try:
+        # Driver-level guard blocks mutating helpers
+        with pytest.raises(DatabaseError, match="read-only"):
+            ro_driver.insert_row("main", "items", {"id": 99, "label": "nope"})
+        with pytest.raises(DatabaseError, match="read-only"):
+            ro_driver.apply_staged_changes("main", "items", [({"label": "x"}, {"id": 1})], [])
+        with pytest.raises(DatabaseError, match="read-only"):
+            ro_driver.execute_ddl("DROP TABLE items")
+
+        # SQLite PRAGMA query_only = ON blocks raw write SQL
+        with pytest.raises(DatabaseError, match="readonly"):
+            ro_driver.execute_query("INSERT INTO items (id, label) VALUES (100, 'nope')")
+        with pytest.raises(DatabaseError, match="readonly"):
+            ro_driver.execute_query("CREATE TABLE extra (id INTEGER)")
+
+        # Truncation detection via fetchmany(limit + 1)
+        limited = ro_driver.execute_query("SELECT id, label FROM items ORDER BY id", row_limit=5)
+        assert limited.is_tabular
+        assert limited.truncated is True
+        assert limited.row_count == 5
+        assert len(limited.rows) == 5
+        assert "5+ rows (limit 5)" in limited.message
+        assert limited.result_sets[0].truncated is True
+        assert "SELECT id, label FROM items ORDER BY id" in limited.result_sets[0].statement_sql
+
+        # Exact limit or larger limit is not truncated
+        exact = ro_driver.execute_query("SELECT id FROM items ORDER BY id", row_limit=25)
+        assert exact.truncated is False
+        assert exact.row_count == 25
+
+        # Unlimited mode (0 or None) returns every row
+        all_rows = ro_driver.execute_query("SELECT id FROM items ORDER BY id", row_limit=0)
+        assert all_rows.truncated is False
+        assert all_rows.row_count == 25
+
+        # export_query streams all 25 rows beyond row_limit
+        streamed: list[tuple[object, ...]] = []
+
+        def _writer(cols: list[str], row_iter: object) -> int:
+            assert cols == ["id", "label"]
+            for row in row_iter:  # type: ignore[attr-defined]
+                streamed.append(row)
+            return len(streamed)
+
+        exported_count = ro_driver.export_query(
+            limited.result_sets[0].statement_sql, _writer, batch_size=4
+        )
+        assert exported_count == 25
+        assert streamed[0] == (1, "item-1")
+        assert streamed[-1] == (25, "item-25")
+
+        # Non-tabular statement passed to export_query raises DatabaseError
+        with pytest.raises(DatabaseError, match="tabular"):
+            ro_driver.export_query("PRAGMA foreign_keys = ON", _writer)
+    finally:
+        ro_driver.close()

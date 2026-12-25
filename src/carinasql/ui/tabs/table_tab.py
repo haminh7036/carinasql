@@ -46,6 +46,7 @@ from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
     export_rows,
+    format_env_tags,
     prompt_export,
     selected_grid_cell,
 )
@@ -238,6 +239,7 @@ class TableTabPane(TabPane):
         ):
             with TabPane("Data", id=f"{self.pane_id}-tab-data"):
                 with Horizontal(classes="filter-bar"):
+                    yield Static("", classes="conn-env-badge hidden")
                     yield FilterInput(
                         pane=self,
                         value=self.where_clause,
@@ -597,6 +599,16 @@ class TableTabPane(TabPane):
             self.query_one(".data-grid", DataTable).focus()
 
     async def on_mount(self) -> None:
+        tags = format_env_tags(self.driver.profile)
+        badge = self.query_one(".conn-env-badge", Static)
+        if tags:
+            badge.update(Text(" ".join(label for label, _ in tags)))
+            badge.remove_class("hidden")
+            for _, css_cls in tags:
+                badge.add_class(css_cls)
+        if self.driver.profile.read_only:
+            for selector in (".btn-insert", ".btn-duplicate", ".btn-edit", ".btn-delete"):
+                self.query_one(selector, Button).disabled = True
         await self.reload_all()
 
     async def reload_all(self) -> None:
@@ -725,6 +737,9 @@ class TableTabPane(TabPane):
         return pk_vals
 
     def _ensure_editable(self) -> bool:
+        if self.driver.profile.read_only:
+            self.notify("Connection is read-only.", severity="warning")
+            return False
         if self.object_type == "view":
             self.notify("Views are read-only.", severity="warning")
             return False
@@ -948,6 +963,9 @@ class TableTabPane(TabPane):
         return updates_batch, deletes_batch, "\n".join(previews)
 
     def open_save_staged_changes(self) -> None:
+        if self.driver.profile.read_only:
+            self.notify("Connection is read-only.", severity="warning")
+            return
         if not self.has_staged_changes():
             self.notify("No staged changes to save.")
             return
@@ -1020,6 +1038,9 @@ class TableTabPane(TabPane):
         )
 
     def open_insert_row(self) -> None:
+        if self.driver.profile.read_only:
+            self.notify("Connection is read-only.", severity="warning")
+            return
         if self.object_type == "view":
             self.notify("Views are read-only.", severity="warning")
             return
@@ -1052,6 +1073,9 @@ class TableTabPane(TabPane):
         )
 
     def open_duplicate_selected_row(self) -> None:
+        if self.driver.profile.read_only:
+            self.notify("Connection is read-only.", severity="warning")
+            return
         if self.object_type == "view":
             self.notify("Views are read-only.", severity="warning")
             return

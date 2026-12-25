@@ -279,6 +279,65 @@ DataTable > .datatable--header-hover {
     color: $border;
 }
 
+Sidebar > .sidebar--env-dev {
+    color: $success;
+    text-style: bold;
+}
+
+Sidebar > .sidebar--env-stg {
+    color: $warning;
+    text-style: bold;
+}
+
+Sidebar > .sidebar--env-prod {
+    color: $danger;
+    text-style: bold;
+}
+
+Sidebar > .sidebar--readonly {
+    color: $warning;
+}
+
+.conn-env-badge {
+    width: auto;
+    height: 1;
+    margin-right: 1;
+    padding: 0 1;
+    background: $surface-elevated;
+    color: $text;
+    text-style: bold;
+}
+
+.env-dev {
+    color: $success;
+}
+
+.env-stg {
+    color: $warning;
+}
+
+.env-prod {
+    color: $danger;
+}
+
+.env-ro {
+    color: $warning;
+}
+
+.conn-env-badge.env-prod {
+    background: $danger-bg;
+    color: $danger;
+}
+
+.conn-env-badge.env-stg {
+    background: $warning-bg;
+    color: $warning;
+}
+
+.query-toolbar.env-prod {
+    border-top: solid $danger;
+}
+
 /* Workspace Tabs */
 #workspace-tabs {
     width: 1fr;
@@ -509,6 +568,20 @@ TableTabPane > .table--cell-deleted {
     color: $text-muted;
     text-align: right;
     padding: 0 1;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
+}
+
+.btn-row-limit,
+.btn-row-limit.-style-default,
+.btn-row-limit.-style-flat {
+    width: auto;
+    height: 1;
+    min-width: 0;
+    padding: 0 1;
+    margin-left: 1;
+    background: $surface-elevated;
+    color: $text-muted;
 }
 
 .result-bar {

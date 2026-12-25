@@ -11,6 +11,8 @@ from textual.widgets import (
     DataTable,
     Input,
     OptionList,
+    Select,
+    Static,
     TabbedContent,
     TextArea,
     Tree,
@@ -1799,12 +1801,12 @@ async def test_query_tab_cancel_active_query(tmp_path: Path) -> None:
         started = threading.Event()
         cancelled = threading.Event()
 
-        def _slow_exec(sql: str):
+        def _slow_exec(sql: str, **kwargs: object):
             if "SLOW_SENTINEL" in sql:
                 started.set()
                 if cancelled.wait(timeout=5.0):
                     raise QueryCancelledError("Query cancelled.")
-            return real_exec(sql)
+            return real_exec(sql, **kwargs)  # type: ignore[arg-type]
 
         def _fast_cancel() -> bool:
             cancelled.set()
@@ -2234,3 +2236,121 @@ async def test_issue7_regressions_ssh_adopt_altd_fk_escape_and_keyring_warning(
         with patch("carinasql.ui.app.create_driver", return_value=fake_drv):
             assert await app_warn.connect_profile(ssh_only_profile, persist=True, refresh=False)
         assert any("OS keyring unavailable" in n for n in notices)
+
+
+async def test_read_only_mode_env_tags_and_query_row_limit_export(tmp_path: Path) -> None:
+    db_path = ensure_demo_db(tmp_path / "issue9.db")
+    cfg_path = tmp_path / "connections.json"
+    store = ConnectionStore(cfg_path, secrets=FakeSecretStore())
+    ws = WorkspaceStore(tmp_path / "workspace.json")
+
+    app = CarinaApp(store=store, workspace_store=ws)
+    notices: list[str] = []
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        app.notify = lambda msg, **_: notices.append(str(msg))  # type: ignore[method-assign]
+
+        # 1. Create a production + read-only SQLite connection through ConnectionModal
+        await pilot.press("ctrl+n")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConnectionModal)
+        app.screen.query_one("#conn-name", Input).value = "prod-db"
+        app.screen.query_one("#conn-file", Input).value = str(db_path)
+        app.screen.query_one("#conn-environment", Select).value = "production"
+        app.screen.query_one("#conn-read-only", Checkbox).value = True
+        await pilot.click("#btn-conn-save")
+        await pilot.pause(0.4)
+
+        saved = store.load()
+        assert len(saved) == 1
+        assert saved[0].read_only is True
+        assert saved[0].environment == "production"
+        conn_id = saved[0].id
+
+        # 2. Sidebar connection label shows [PROD] and [RO]
+        tree = app.query_one("#schema-tree", Tree)
+        conn_node = _find_tree_node(tree, kind="connection")
+        assert conn_node is not None
+        assert conn_node.data.connection_id == conn_id
+        conn_text = str(conn_node.label)
+        assert "[PROD]" in conn_text
+        assert "[RO]" in conn_text
+
+        # 3. Table tab disables mutating buttons, displays badge, and blocks edits/inserts
+        await app.open_table_tab(conn_id, "main", "customers", "table")
+        await pilot.pause(0.3)
+        workspace = app.query_one("#workspace-tabs", TabbedContent)
+        t_pane = workspace.query_one(TableTabPane)
+        badge = t_pane.query_one(".conn-env-badge", Static)
+        assert not badge.has_class("hidden")
+        assert "[PROD]" in str(badge.render())
+        assert "[RO]" in str(badge.render())
+        for selector in (".btn-insert", ".btn-duplicate", ".btn-edit", ".btn-delete"):
+            assert t_pane.query_one(selector, Button).disabled is True
+        t_pane.open_edit_selected_cell()
+        t_pane.open_insert_row()
+        t_pane.open_duplicate_selected_row()
+        assert not isinstance(app.screen, (EditCellModal, InsertRowModal))
+        assert any("read-only" in n.lower() for n in notices)
+
+        # 4. Sidebar object action menu hides mutating DDL actions when read-only
+        tbl_node = _find_tree_node(tree, kind="object", name="customers")
+        assert tbl_node is not None
+        tree.focus()
+        tree.move_cursor(tbl_node, animate=False)
+        await pilot.pause(0.1)
+        await pilot.press("a")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ObjectActionsModal)
+        opt_list = app.screen.query_one("#actions-list", OptionList)
+        labels = [str(opt_list.get_option_at_index(i).prompt) for i in range(opt_list.option_count)]
+        assert "Open Data" in labels
+        assert "Rename Table..." not in labels
+        assert "Truncate Table..." not in labels
+        assert "Drop Table..." not in labels
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        # 5. Query tab shows env/ro tag, cycles row limit with Alt+L, truncates, and streams export
+        await app.open_query_tab(conn_id, database="")
+        await pilot.pause(0.25)
+        q_pane = workspace.query_one(QueryTabPane)
+        conn_label = str(q_pane.query_one(".query-conn-label", Static).render())
+        assert "[PROD]" in conn_label
+        assert "[RO]" in conn_label
+        assert q_pane.query_one(".query-toolbar").has_class("env-prod")
+        assert str(q_pane.query_one(".btn-row-limit", Button).label) == "Lim:1k"
+
+        await pilot.press("alt+l")
+        await pilot.pause(0.05)
+        assert str(q_pane.query_one(".btn-row-limit", Button).label) == "Lim:5k"
+        await pilot.press("alt+l")
+        await pilot.press("alt+l")
+        await pilot.pause(0.05)
+        assert str(q_pane.query_one(".btn-row-limit", Button).label) == "Lim:All"
+
+        # Use a small row limit directly to verify truncation UI and full streaming export
+        q_pane._row_limit = 5
+        q_pane.query_one(".btn-row-limit", Button).label = "Lim:5"
+        editor = q_pane.query_one(".query-editor", TextArea)
+        editor.load_text("SELECT id, name FROM customers ORDER BY id")
+        await pilot.press("f5")
+        await pilot.pause(0.3)
+
+        assert len(q_pane.raw_rows) == 5
+        status_text = str(q_pane.query_one(".query-status", Static).render())
+        assert "5+ rows (limit 5)" in status_text
+
+        export_path = tmp_path / "full_query.csv"
+        q_pane.open_export()
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, ExportModal)
+        scope_select = app.screen.query_one("#export-scope", Select)
+        assert scope_select.value == "all"
+        app.screen.query_one("#export-path-input", Input).value = str(export_path)
+        await pilot.click("#btn-export-ok")
+        await pilot.pause(0.3)
+
+        lines = export_path.read_text(encoding="utf-8").splitlines()
+        # 1 header + all 10 seeded customers (beyond row_limit=5)
+        assert len(lines) == 11

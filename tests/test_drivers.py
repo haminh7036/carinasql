@@ -25,6 +25,11 @@ class _FakeCursor:
     def fetchall(self) -> list[tuple[Any, ...]]:
         return list(self._rows)
 
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        if size is None:
+            return list(self._rows)
+        return list(self._rows[:size])
+
     def fetchone(self) -> tuple[Any, ...] | None:
         return self._rows[0] if self._rows else None
 
@@ -691,3 +696,108 @@ def test_postgres_and_mysql_ssh_tunnel_sharing_adopt_and_error_cleanup(monkeypat
     assert my_calls[1]["port"] == my_tunnel.port
     my_drv.close()
     assert my_tunnel.closed == 1
+
+
+def test_postgres_and_mysql_read_only_session_setup_and_guards(monkeypatch: Any) -> None:
+    from carinasql.db.base import DatabaseError
+
+    # PostgreSQL: connect() and sibling open_database() both set read-only session
+    pg_cursors: list[_FakeCursor] = []
+    pg_conns: list[_FakeConn] = []
+
+    def _pg_connect(**kwargs: Any) -> _FakeConn:
+        cur = _FakeCursor()
+        conn = _FakeConn(cur)
+        pg_cursors.append(cur)
+        pg_conns.append(conn)
+        return conn
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = _pg_connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    pg_drv = PostgresDriver(
+        ConnectionProfile(
+            name="pg-ro",
+            dialect="postgresql",
+            database="main_db",
+            username="reader",
+            read_only=True,
+            environment="production",
+        )
+    )
+    pg_drv.connect()
+    assert pg_cursors[0].executed == [
+        ("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", None)
+    ]
+    assert pg_conns[0].commits == 1
+
+    sibling = pg_drv.open_database("analytics")
+    assert sibling.profile.read_only is True
+    assert pg_cursors[1].executed == [
+        ("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", None)
+    ]
+    assert pg_conns[1].commits == 1
+
+    for d in (pg_drv, sibling):
+        try:
+            d.execute_ddl("CREATE TABLE x (id INT)")
+            raise AssertionError("Expected read-only DatabaseError")
+        except DatabaseError as exc:
+            assert "read-only" in str(exc)
+
+    # PostgreSQL read-only failure closes connection
+    class _FailROCursor(_FakeCursor):
+        def execute(self, sql: str, params: Any = None) -> None:
+            raise RuntimeError("boom")
+
+    fail_conn = _FakeConn(_FailROCursor())
+    fake_psycopg.connect = lambda **_: fail_conn  # type: ignore[attr-defined]
+    pg_fail = PostgresDriver(
+        ConnectionProfile(name="pg-fail", dialect="postgresql", database="x", read_only=True)
+    )
+    try:
+        pg_fail.connect()
+        raise AssertionError("Expected DatabaseError")
+    except DatabaseError:
+        pass
+    assert fail_conn.closed is True
+    assert pg_fail.is_connected() is False
+
+    # MySQL: connect() sets read-only session and closes on failure
+    my_cur = _FakeCursor()
+    my_conn = _FakeConn(my_cur)
+    fake_pymysql = types.ModuleType("pymysql")
+    fake_pymysql.connect = lambda **_: my_conn  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymysql", fake_pymysql)
+
+    my_drv = MySQLDriver(
+        ConnectionProfile(
+            name="my-ro",
+            dialect="mysql",
+            database="shop",
+            username="reader",
+            read_only=True,
+        )
+    )
+    my_drv.connect()
+    assert my_cur.executed == [("SET SESSION TRANSACTION READ ONLY", None)]
+    assert my_conn.commits == 1
+    try:
+        my_drv.insert_row("shop", "orders", {"id": 1})
+        raise AssertionError("Expected read-only DatabaseError")
+    except DatabaseError as exc:
+        assert "read-only" in str(exc)
+
+    my_fail_conn = _FakeConn(_FailROCursor())
+    fake_pymysql.connect = lambda **_: my_fail_conn  # type: ignore[attr-defined]
+    my_fail = MySQLDriver(
+        ConnectionProfile(name="my-fail", dialect="mysql", database="shop", read_only=True)
+    )
+    try:
+        my_fail.connect()
+        raise AssertionError("Expected DatabaseError")
+    except DatabaseError:
+        pass
+    assert my_fail_conn.closed is True
+    assert my_fail.is_connected() is False

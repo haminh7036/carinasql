@@ -21,6 +21,8 @@ from carinasql.sql_utils import (
     split_sql_statements,
 )
 
+DEFAULT_QUERY_ROW_LIMIT = 1000
+
 
 class DatabaseError(Exception):
     """Normalized database error raised by drivers."""
@@ -84,6 +86,8 @@ class ResultSet:
     row_count: int
     statement_index: int
     label: str = ""
+    truncated: bool = False
+    statement_sql: str = ""
 
 
 @dataclass(slots=True)
@@ -95,6 +99,7 @@ class QueryResult:
     message: str
     is_tabular: bool
     result_sets: list[ResultSet] = field(default_factory=list)
+    truncated: bool = False
 
 
 class DatabaseDriver(ABC):
@@ -178,6 +183,10 @@ class DatabaseDriver(ABC):
         if not self._conn_is_open():
             raise DatabaseError("Database is not connected.")
         return self._conn
+
+    def _require_writable(self) -> None:
+        if self.profile.read_only:
+            raise DatabaseError("Connection is read-only.")
 
     def _rollback_quietly(self) -> None:
         if self._conn is not None:
@@ -347,6 +356,7 @@ class DatabaseDriver(ABC):
         values: dict[str, Any],
     ) -> int:
         """Insert a single row into a table."""
+        self._require_writable()
         sql, params, _ = build_insert_statement(
             self.dialect, self._normalize_schema(schema), table, values
         )
@@ -354,6 +364,7 @@ class DatabaseDriver(ABC):
 
     def execute_ddl(self, sql: str, *, autocommit: bool = False) -> None:
         """Execute a single DDL statement under the driver lock."""
+        self._require_writable()
         with self._lock:
             conn = self._require_conn()
             if autocommit:
@@ -384,6 +395,7 @@ class DatabaseDriver(ABC):
         deletes: list[dict[str, Any]],
     ) -> int:
         """Apply staged UPDATE and DELETE statements atomically in one transaction."""
+        self._require_writable()
         norm_schema = self._normalize_schema(schema)
         statements: list[tuple[str, list[Any]]] = []
         for col_updates, pk_values in updates:
@@ -479,11 +491,53 @@ class DatabaseDriver(ABC):
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
 
-    def execute_query(self, sql: str) -> QueryResult:
+    def export_query(
+        self,
+        sql: str,
+        writer: Callable[[list[str], Iterator[tuple[Any, ...]]], int],
+        *,
+        batch_size: int = 1000,
+    ) -> int:
+        """Stream all rows returned by a single SQL query into writer."""
+        batch_size = max(1, batch_size)
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    cur.execute(sql)
+                    if cur.description is None:
+                        raise DatabaseError("Query did not return tabular rows.")
+                    columns = [self._desc_name(d) for d in cur.description]
+
+                    def _iter_rows() -> Iterator[tuple[Any, ...]]:
+                        while True:
+                            batch = cur.fetchmany(batch_size)
+                            if not batch:
+                                break
+                            for row in batch:
+                                yield tuple(row)
+
+                    count = writer(columns, _iter_rows())
+                self._commit_after_select(conn)
+                return count
+            except (OSError, DatabaseError):
+                self._rollback_quietly()
+                raise
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def execute_query(
+        self,
+        sql: str,
+        *,
+        row_limit: int | None = DEFAULT_QUERY_ROW_LIMIT,
+    ) -> QueryResult:
         """Execute one or more semicolon-separated SQL statements."""
         statements = [stmt for _, _, stmt in split_sql_statements(sql, dialect=self.dialect)]
         if not statements:
             return QueryResult([], [], 0, 0.0, "Empty query.", False)
+        effective_limit = row_limit if (row_limit is not None and row_limit > 0) else None
         with self._lock:
             conn = self._require_conn()
             self._cancel_requested.clear()
@@ -502,7 +556,13 @@ class DatabaseDriver(ABC):
                             while True:
                                 if cur.description is not None:
                                     cols = [self._desc_name(d) for d in cur.description]
-                                    rows = [tuple(r) for r in cur.fetchall()]
+                                    if effective_limit is not None:
+                                        fetched = cur.fetchmany(effective_limit + 1)
+                                        rs_truncated = len(fetched) > effective_limit
+                                        rows = [tuple(r) for r in fetched[:effective_limit]]
+                                    else:
+                                        rs_truncated = False
+                                        rows = [tuple(r) for r in cur.fetchall()]
                                     result_sets.append(
                                         ResultSet(
                                             columns=cols,
@@ -510,6 +570,8 @@ class DatabaseDriver(ABC):
                                             row_count=len(rows),
                                             statement_index=idx,
                                             label=f"Result {len(result_sets) + 1}",
+                                            truncated=rs_truncated,
+                                            statement_sql=statement,
                                         )
                                     )
                                 else:
@@ -537,13 +599,26 @@ class DatabaseDriver(ABC):
                     self._commit_after_select(conn)
 
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
+                any_truncated = any(rs.truncated for rs in result_sets)
                 if len(statements) == 1:
                     if not result_sets:
                         message = f"Affected {total_affected} rows in {elapsed_ms:.1f} ms"
                     elif len(result_sets) == 1:
-                        message = f"{result_sets[0].row_count} rows in {elapsed_ms:.1f} ms"
+                        first = result_sets[0]
+                        if first.truncated and effective_limit is not None:
+                            message = (
+                                f"{first.row_count}+ rows (limit {effective_limit}) "
+                                f"in {elapsed_ms:.1f} ms"
+                            )
+                        else:
+                            message = f"{first.row_count} rows in {elapsed_ms:.1f} ms"
                     else:
-                        message = f"{len(result_sets)} result sets in {elapsed_ms:.1f} ms"
+                        suffix = (
+                            f" (lim {effective_limit})"
+                            if any_truncated and effective_limit is not None
+                            else ""
+                        )
+                        message = f"{len(result_sets)} result sets{suffix} in {elapsed_ms:.1f} ms"
                 else:
                     if not result_sets:
                         message = (
@@ -551,14 +626,24 @@ class DatabaseDriver(ABC):
                             f"in {elapsed_ms:.1f} ms"
                         )
                     elif len(result_sets) == 1:
+                        first = result_sets[0]
+                        count_label = (
+                            f"{first.row_count}+ rows (limit {effective_limit})"
+                            if first.truncated and effective_limit is not None
+                            else f"{first.row_count} rows"
+                        )
                         message = (
-                            f"{len(statements)} statements ({result_sets[0].row_count} rows) "
-                            f"in {elapsed_ms:.1f} ms"
+                            f"{len(statements)} statements ({count_label}) in {elapsed_ms:.1f} ms"
                         )
                     else:
+                        suffix = (
+                            f" (lim {effective_limit})"
+                            if any_truncated and effective_limit is not None
+                            else ""
+                        )
                         message = (
-                            f"{len(statements)} statements, {len(result_sets)} result sets "
-                            f"in {elapsed_ms:.1f} ms"
+                            f"{len(statements)} stmts, {len(result_sets)} sets"
+                            f"{suffix} in {elapsed_ms:.1f} ms"
                         )
 
                 if result_sets:
@@ -571,6 +656,7 @@ class DatabaseDriver(ABC):
                         message=message,
                         is_tabular=True,
                         result_sets=result_sets,
+                        truncated=any_truncated,
                     )
                 return QueryResult(
                     columns=[],
@@ -580,6 +666,7 @@ class DatabaseDriver(ABC):
                     message=message,
                     is_tabular=False,
                     result_sets=[],
+                    truncated=False,
                 )
             except DatabaseError:
                 raise
