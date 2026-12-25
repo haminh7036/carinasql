@@ -1,0 +1,47 @@
+"""Database driver factory and exports."""
+
+from __future__ import annotations
+
+from carinasql.config import ConnectionProfile
+from carinasql.db.base import (
+    ColumnInfo,
+    DatabaseDriver,
+    DatabaseError,
+    DriverNotInstalledError,
+    ForeignKeyInfo,
+    IndexInfo,
+    PageResult,
+    QueryResult,
+    TableObject,
+)
+from carinasql.db.mysql import MySQLDriver
+from carinasql.db.postgres import PostgresDriver
+from carinasql.db.sqlite import SQLiteDriver
+
+
+def create_driver(profile: ConnectionProfile) -> DatabaseDriver:
+    """Instantiate the matching DatabaseDriver for a ConnectionProfile."""
+    if profile.dialect == "sqlite":
+        return SQLiteDriver(profile)
+    if profile.dialect == "postgresql":
+        return PostgresDriver(profile)
+    if profile.dialect == "mysql":
+        return MySQLDriver(profile)
+    raise DatabaseError(f"Unsupported dialect: {profile.dialect!r}")
+
+
+__all__ = [
+    "ColumnInfo",
+    "DatabaseDriver",
+    "DatabaseError",
+    "DriverNotInstalledError",
+    "ForeignKeyInfo",
+    "IndexInfo",
+    "MySQLDriver",
+    "PageResult",
+    "PostgresDriver",
+    "QueryResult",
+    "SQLiteDriver",
+    "TableObject",
+    "create_driver",
+]

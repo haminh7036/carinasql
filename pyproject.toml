@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "carinasql"
+version = "0.1.0"
+description = "Terminal SQL database client for SQLite, PostgreSQL, and MySQL."
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.10"
+authors = [
+    { name = "Minh Ha", email = "minhha7036@gmail.com" },
+]
+keywords = ["sql", "database", "tui", "terminal", "textual", "sqlite", "postgresql", "mysql"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database :: Front-Ends",
+]
+dependencies = [
+    "textual>=8.0.0",
+    "platformdirs>=4.0.0",
+    "tree-sitter>=0.25.0",
+    "tree-sitter-sql>=0.3.11",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2.0"]
+mysql = ["pymysql>=1.1.0"]
+all = ["carinasql[postgres,mysql]"]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "build>=1.2.0",
+]
+
+[project.scripts]
+carinasql = "carinasql.cli:main"
+csql = "carinasql.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/carinasql"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/assets",
+    "/src",
+    "/tests",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

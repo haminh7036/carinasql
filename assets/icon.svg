@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="CarinaSQL icon">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#172235"/>
+    </linearGradient>
+    <linearGradient id="constellation-line" x1="25%" y1="20%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.9"/>
+      <stop offset="55%" stop-color="#7aa2f7" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#5eead4" stop-opacity="0.75"/>
+    </linearGradient>
+    <radialGradient id="canopus-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fef9c3" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#fde68a" stop-opacity="0.45"/>
+      <stop offset="70%" stop-color="#93c5fd" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#93c5fd" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="miaplacidus-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.85"/>
+      <stop offset="45%" stop-color="#7aa2f7" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="badge-clip">
+      <rect x="8" y="8" width="240" height="240" rx="48"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rounded badge background -->
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#bg)"/>
+
+  <!-- Subtle star-chart / SQL grid lines -->
+  <g clip-path="url(#badge-clip)" stroke="#93c5fd" stroke-width="1" opacity="0.07">
+    <line x1="8" y1="64" x2="248" y2="64"/>
+    <line x1="8" y1="128" x2="248" y2="128"/>
+    <line x1="8" y1="192" x2="248" y2="192"/>
+    <line x1="64" y1="8" x2="64" y2="248"/>
+    <line x1="128" y1="8" x2="128" y2="248"/>
+    <line x1="192" y1="8" x2="192" y2="248"/>
+    <circle cx="128" cy="128" r="88" fill="none"/>
+  </g>
+
+  <!-- Crisp border -->
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="none" stroke="#2e3f5c" stroke-width="3"/>
+
+  <!-- Faint background micro-stars -->
+  <g fill="#cbd5e1">
+    <circle cx="48" cy="134" r="1.4" opacity="0.35"/>
+    <circle cx="58" cy="196" r="1.2" opacity="0.3"/>
+    <circle cx="134" cy="48" r="1.5" opacity="0.35"/>
+    <circle cx="204" cy="64" r="1.4" opacity="0.4"/>
+    <circle cx="212" cy="198" r="1.2" opacity="0.3"/>
+    <circle cx="94" cy="50" r="1.0" opacity="0.25"/>
+  </g>
+
+  <!-- Carina constellation lines -->
+  <g fill="none" stroke="url(#constellation-line)" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="72,68 116,114 168,108 192,134 186,170 154,186 106,182" stroke-width="2.6"/>
+    <polyline points="116,114 132,152 154,186" stroke-width="1.8" opacity="0.6"/>
+    <line x1="132" y1="152" x2="106" y2="182" stroke-width="1.8" opacity="0.5"/>
+  </g>
+
+  <!-- Glows for primary stars -->
+  <circle cx="72" cy="68" r="28" fill="url(#canopus-glow)"/>
+  <circle cx="106" cy="182" r="18" fill="url(#miaplacidus-glow)"/>
+
+  <!-- Secondary stars -->
+  <g fill="#e2e8f0">
+    <!-- Avior (epsilon Car) -->
+    <circle cx="116" cy="114" r="5.2" fill="#bfdbfe"/>
+    <circle cx="116" cy="114" r="2.6" fill="#f8fafc"/>
+    <!-- Aspidiske (iota Car) -->
+    <circle cx="168" cy="108" r="4.6" fill="#bae6fd"/>
+    <circle cx="168" cy="108" r="2.2" fill="#f8fafc"/>
+    <!-- q Car -->
+    <circle cx="192" cy="134" r="3.6" fill="#93c5fd"/>
+    <circle cx="192" cy="134" r="1.7" fill="#f8fafc"/>
+    <!-- theta Car -->
+    <circle cx="186" cy="170" r="4.0" fill="#99f6e4"/>
+    <circle cx="186" cy="170" r="1.9" fill="#f8fafc"/>
+    <!-- omega Car -->
+    <circle cx="154" cy="186" r="3.8" fill="#a5f3fc"/>
+    <circle cx="154" cy="186" r="1.8" fill="#f8fafc"/>
+    <!-- upsilon Car -->
+    <circle cx="132" cy="152" r="3.4" fill="#93c5fd"/>
+    <circle cx="132" cy="152" r="1.6" fill="#f8fafc"/>
+  </g>
+
+  <!-- Miaplacidus (beta Car) -->
+  <g transform="translate(106, 182)">
+    <path d="M 0,-10 L 2.2,-2.2 L 10,0 L 2.2,2.2 L 0,10 L -2.2,2.2 L -10,0 L -2.2,-2.2 Z" fill="#93c5fd" opacity="0.9"/>
+    <circle cx="0" cy="0" r="3.8" fill="#f0f9ff"/>
+  </g>
+
+  <!-- Canopus (alpha Car) - brightest star -->
+  <g transform="translate(72, 68)">
+    <path d="M 0,-20 L 3.4,-3.4 L 20,0 L 3.4,3.4 L 0,20 L -3.4,3.4 L -20,0 L -3.4,-3.4 Z" fill="#fef9c3"/>
+    <path d="M 0,-11 L 2.2,-2.2 L 11,0 L 2.2,2.2 L 0,11 L -2.2,2.2 L -11,0 L -2.2,-2.2 Z" transform="rotate(45)" fill="#93c5fd" opacity="0.7"/>
+    <circle cx="0" cy="0" r="5" fill="#ffffff"/>
+  </g>
+</svg>
