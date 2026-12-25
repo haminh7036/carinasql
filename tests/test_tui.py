@@ -2072,3 +2072,156 @@ async def test_resizable_sidebar_and_query_editor_persist_in_workspace(tmp_path:
         assert app2._query_editor_percent == saved_pct
         q_pane2 = app2.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
         assert q_pane2._editor_percent == saved_pct
+
+
+async def test_issue7_regressions_ssh_adopt_altd_fk_escape_and_keyring_warning(
+    tmp_path: Path,
+) -> None:
+    from carinasql.db import ColumnInfo, ForeignKeyInfo, TableObject
+    from carinasql.db.postgres import PostgresDriver
+    from carinasql.ui.modals import DatabasePickerModal
+    from carinasql.ui.sidebar_actions import _execute_drop_database
+
+    # 1. Pressing Alt+D while a query is running does not open DatabasePickerModal
+    app_pg = CarinaApp(store=ConnectionStore(tmp_path / "pg_c.json", secrets=FakeSecretStore()))
+
+    class _FakeMultiDbDriver(PostgresDriver):
+        def __init__(self, db: str, tunnel: object) -> None:
+            super().__init__(
+                ConnectionProfile(
+                    id="pg1",
+                    name="pg",
+                    dialect="postgresql",
+                    host="db.internal",
+                    database=db,
+                    ssh_enabled=True,
+                    ssh_host="bastion.local",
+                ),
+                tunnel=tunnel,
+            )
+            self._current_database = db
+            self.ddl_log: list[str] = []
+            self.closed = False
+
+        def connect(self) -> None:
+            pass
+
+        def is_connected(self) -> bool:
+            return not self.closed
+
+        def close(self) -> None:
+            self.closed = True
+            self._close_owned_tunnel()
+
+        def list_databases(self) -> list[str]:
+            return ["analytics", "main_db"]
+
+        def list_schemas(self) -> list[str]:
+            return ["public"]
+
+        def list_objects(self, schema: str) -> list[TableObject]:
+            return []
+
+        def list_all_columns(self, schema: str) -> dict[str, list[str]]:
+            return {}
+
+        def list_all_foreign_keys(self, schema: str) -> dict[str, list[ForeignKeyInfo]]:
+            return {}
+
+        def execute_ddl(self, sql: str, *, autocommit: bool = False) -> None:
+            assert self._tunnel is not None and self._tunnel.is_running
+            self.ddl_log.append(sql)
+
+    class _Tunnel:
+        def __init__(self) -> None:
+            self.is_running = True
+            self.close_calls = 0
+
+        @property
+        def local_address(self) -> tuple[str, int]:
+            return ("127.0.0.1", 45000)
+
+        def close(self) -> None:
+            self.is_running = False
+            self.close_calls += 1
+
+    tunnel = _Tunnel()
+    d_main = _FakeMultiDbDriver("main_db", tunnel)
+    d_main._owns_tunnel = True
+    d_sib = _FakeMultiDbDriver("analytics", tunnel)
+
+    async with app_pg.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        app_pg.profiles["pg1"] = d_main.profile
+        app_pg.drivers["pg1"] = d_main
+        app_pg.db_drivers[("pg1", "main_db")] = d_main
+        app_pg.db_drivers[("pg1", "analytics")] = d_sib
+        app_pg.server_databases["pg1"] = ["analytics", "main_db"]
+
+        await app_pg.open_query_tab("pg1", database="main_db")
+        await pilot.pause(0.2)
+        q_pane = app_pg.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
+        q_pane._query_running = True
+        await pilot.press("alt+d")
+        await pilot.pause(0.1)
+        assert not isinstance(app_pg.screen, DatabasePickerModal)
+        q_pane._query_running = False
+
+        # 2. Dropping the primary PG DB transfers SSH tunnel ownership to the surviving sibling
+        await _execute_drop_database(app_pg, "pg1", "main_db", 'DROP DATABASE "main_db"')
+        await pilot.pause(0.1)
+        assert tunnel.is_running is True
+        assert tunnel.close_calls == 0
+        assert d_sib._owns_tunnel is True
+        assert d_sib.ddl_log == ['DROP DATABASE "main_db"']
+
+    # 3. MySQL FK navigation escapes backslashes in target WHERE clause
+    app_my, _ = _make_app(tmp_path)
+    async with app_my.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        conn_id = next(iter(app_my.drivers.keys()))
+        opened: list[tuple[str, str, str, str, str]] = []
+        await app_my.open_table_tab(conn_id, "main", "orders", "table")
+        await pilot.pause(0.3)
+        pane = app_my.query_one("#workspace-tabs", TabbedContent).query_one(TableTabPane)
+        pane.driver.dialect = "mysql"  # type: ignore[misc]
+        pane.columns = ["code"]
+        pane.raw_rows = [("C:\\dept\\a",)]
+        pane.columns_meta = [ColumnInfo("code", "varchar(50)", False, None, True)]
+        pane.foreign_keys_meta = [
+            ForeignKeyInfo("code", "departments", "code", "RESTRICT", "RESTRICT", "main")
+        ]
+        pane._on_open_table = lambda *args: opened.append(args)
+        pane.query_one(".data-grid", DataTable).move_cursor(row=0, column=0)
+        await pane.action_follow_fk()
+        assert opened == [(conn_id, "", "main", "departments", "`code` = 'C:\\\\dept\\\\a'")]
+        pane.driver.dialect = "sqlite"  # type: ignore[misc]
+
+    # 4. Warning notification fires when OS keyring is unavailable for SSH passphrase only
+    class _UnavailableSecrets(FakeSecretStore):
+        def set_password(self, profile_id: str, password: str) -> bool:
+            return False
+
+    app_warn = CarinaApp(
+        store=ConnectionStore(tmp_path / "warn_c.json", secrets=_UnavailableSecrets())
+    )
+    notices: list[str] = []
+    async with app_warn.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        app_warn.notify = lambda msg, **_: notices.append(str(msg))  # type: ignore[method-assign]
+        ssh_only_profile = ConnectionProfile(
+            name="sq",
+            dialect="postgresql",
+            host="db.internal",
+            username="u",
+            password="",
+            save_password=False,
+            ssh_enabled=True,
+            ssh_host="bastion.local",
+            ssh_passphrase="secret-ssh-pass",
+            save_ssh_passphrase=True,
+        )
+        fake_drv = _FakeMultiDbDriver("postgres", tunnel)
+        with patch("carinasql.ui.app.create_driver", return_value=fake_drv):
+            assert await app_warn.connect_profile(ssh_only_profile, persist=True, refresh=False)
+        assert any("OS keyring unavailable" in n for n in notices)

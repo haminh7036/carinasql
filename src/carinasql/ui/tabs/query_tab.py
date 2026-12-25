@@ -315,6 +315,8 @@ class QueryTabPane(TabPane):
         self._notify_state_changed()
 
     def action_switch_database(self) -> None:
+        if self._query_running:
+            return
         if self.driver.supports_multi_database and self._on_switch_database is not None:
             self._on_switch_database(self)
 

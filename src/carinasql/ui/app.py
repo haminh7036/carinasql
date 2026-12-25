@@ -510,9 +510,14 @@ class CarinaApp(App[None]):
             except OSError as exc:
                 self.notify(f"Could not save profile: {exc}", severity="warning")
             saved_secret = await asyncio.to_thread(self.store.save_secret, profile)
-            if not saved_secret and profile.save_password and profile.password:
+            wants_keyring = (profile.save_password and bool(profile.password)) or (
+                profile.ssh_enabled
+                and profile.save_ssh_passphrase
+                and bool(profile.ssh_passphrase)
+            )
+            if not saved_secret and wants_keyring:
                 self.notify(
-                    "OS keyring unavailable; password kept for this session only.",
+                    "OS keyring unavailable; credentials kept for this session only.",
                     severity="warning",
                 )
 
@@ -689,8 +694,18 @@ class CarinaApp(App[None]):
                             else:
                                 self.db_drivers.pop(key, None)
                                 self.catalogs.pop(key, None)
-                                if self.drivers.get(conn_id) is drv:
-                                    self.drivers[conn_id] = kept_entries[0][1] if kept_entries else drv
+                                replacement = (
+                                    kept_entries[0][1]
+                                    if kept_entries
+                                    else next(
+                                        (d for _, d in open_entries if d is not drv),
+                                        None,
+                                    )
+                                )
+                                if replacement is not None:
+                                    replacement.adopt_tunnel(drv)
+                                if self.drivers.get(conn_id) is drv and replacement is not None:
+                                    self.drivers[conn_id] = replacement
                                 await asyncio.to_thread(_close_unique_drivers, [drv])
                         open_entries = kept_entries
 

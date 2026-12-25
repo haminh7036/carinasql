@@ -30,7 +30,7 @@ from carinasql.sql_utils import (
     build_delete_statement,
     build_row_update_statement,
     format_cell,
-    format_sql_literal,
+    format_sql_export_literal,
     quote_ident,
 )
 from carinasql.ui.helpers import (
@@ -512,7 +512,7 @@ class TableTabPane(TabPane):
                     severity="warning",
                 )
                 return
-        where = f"{quote_ident(ref_col, self.driver.dialect)} = {format_sql_literal(value)}"
+        where = f"{quote_ident(ref_col, self.driver.dialect)} = {format_sql_export_literal(value, self.driver.dialect)}"
         self._on_open_table(self.connection_id, self.database, ref_schema, fk.ref_table, where)
 
     def action_view_cell(self) -> None:

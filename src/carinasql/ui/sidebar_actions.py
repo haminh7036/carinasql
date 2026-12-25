@@ -555,6 +555,7 @@ async def _execute_drop_database(
                 app.drivers[connection_id] = exec_driver
             await app._close_tabs_matching(connection_id, database=db_name)
             if old_drv is not None:
+                exec_driver.adopt_tunnel(old_drv)
                 await asyncio.to_thread(_close_unique_drivers, [old_drv])
             app.catalogs.pop(key, None)
             app.schema_objects.pop(key, None)
