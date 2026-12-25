@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import threading
-import time
 from typing import Any
 
-from carinasql.config import ConnectionProfile
 from carinasql.db.base import (
     ColumnInfo,
     DatabaseDriver,
@@ -14,16 +11,9 @@ from carinasql.db.base import (
     DriverNotInstalledError,
     ForeignKeyInfo,
     IndexInfo,
-    PageResult,
-    QueryResult,
     TableObject,
 )
-from carinasql.sql_utils import (
-    build_delete_statement,
-    build_update_statement,
-    qualify_table,
-    quote_ident,
-)
+from carinasql.sql_utils import qualify_table
 
 
 def _import_pymysql() -> Any:
@@ -38,11 +28,6 @@ def _import_pymysql() -> Any:
 
 class MySQLDriver(DatabaseDriver):
     dialect = "mysql"
-
-    def __init__(self, profile: ConnectionProfile) -> None:
-        super().__init__(profile)
-        self._conn: Any = None
-        self._lock = threading.Lock()
 
     def connect(self) -> None:
         pymysql = _import_pymysql()
@@ -61,28 +46,16 @@ class MySQLDriver(DatabaseDriver):
             except Exception as exc:
                 raise DatabaseError(f"MySQL connection failed: {exc}") from exc
 
-    def close(self) -> None:
-        with self._lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                finally:
-                    self._conn = None
-
-    def is_connected(self) -> bool:
+    def _conn_is_open(self) -> bool:
         return self._conn is not None and bool(getattr(self._conn, "open", False))
 
-    def _require_conn(self) -> Any:
-        if not self.is_connected():
-            raise DatabaseError("Database is not connected.")
-        return self._conn
-
-    def _rollback_quietly(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.rollback()
-            except Exception:
-                pass
+    def _valid_column_names(self, cur: Any, schema: str, table: str) -> set[str]:
+        cur.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
+            (schema, table),
+        )
+        return {str(r[0]) for r in cur.fetchall()}
 
     def list_schemas(self) -> list[str]:
         if self.profile.database:
@@ -217,150 +190,6 @@ class MySQLDriver(DatabaseDriver):
                     if not row or len(row) < 2:
                         return f"-- No DDL available for {qualified}"
                     return str(row[1]).strip() + ";"
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
-
-    def fetch_page(
-        self,
-        schema: str,
-        table: str,
-        page: int = 1,
-        page_size: int = 100,
-        where: str = "",
-        sort_col: str | None = None,
-        sort_dir: str = "ASC",
-    ) -> PageResult:
-        page = max(1, page)
-        page_size = max(1, page_size)
-        qualified = qualify_table(schema, table, self.dialect)
-        where_sql = f" WHERE {where.strip()}" if where.strip() else ""
-        order_sql = ""
-
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    if sort_col:
-                        cur.execute(
-                            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                            "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
-                            (schema, table),
-                        )
-                        valid_cols = {str(r[0]) for r in cur.fetchall()}
-                        if sort_col not in valid_cols:
-                            raise DatabaseError(f"Unknown column for sorting: {sort_col!r}")
-                        direction = "DESC" if sort_dir.upper() == "DESC" else "ASC"
-                        order_sql = f" ORDER BY {quote_ident(sort_col, self.dialect)} {direction}"
-
-                    start = time.perf_counter()
-                    cur.execute(f"SELECT COUNT(*) FROM {qualified}{where_sql}")
-                    count_row = cur.fetchone()
-                    total_rows = int(count_row[0]) if count_row else 0
-
-                    offset = (page - 1) * page_size
-                    cur.execute(
-                        f"SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT %s OFFSET %s",
-                        (page_size, offset),
-                    )
-                    columns = [str(d[0]) for d in (cur.description or [])]
-                    rows = [tuple(r) for r in cur.fetchall()]
-                    elapsed_ms = (time.perf_counter() - start) * 1000.0
-                    display_sql = (
-                        f"SELECT * FROM {qualified}{where_sql}{order_sql} "
-                        f"LIMIT {page_size} OFFSET {offset}"
-                    )
-                    return PageResult(
-                        columns=columns,
-                        rows=rows,
-                        total_rows=total_rows,
-                        page=page,
-                        page_size=page_size,
-                        elapsed_ms=elapsed_ms,
-                        executed_sql=display_sql,
-                    )
-            except DatabaseError:
-                raise
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
-
-    def update_cell(
-        self,
-        schema: str,
-        table: str,
-        column: str,
-        new_value: Any,
-        pk_values: dict[str, Any],
-    ) -> int:
-        sql, params, _ = build_update_statement(
-            self.dialect, schema, table, column, new_value, pk_values
-        )
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    affected = cur.rowcount if cur.rowcount >= 0 else 0
-                conn.commit()
-                return affected
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
-
-    def delete_row(
-        self,
-        schema: str,
-        table: str,
-        pk_values: dict[str, Any],
-    ) -> int:
-        sql, params, _ = build_delete_statement(self.dialect, schema, table, pk_values)
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    affected = cur.rowcount if cur.rowcount >= 0 else 0
-                conn.commit()
-                return affected
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
-
-    def execute_query(self, sql: str) -> QueryResult:
-        statement = sql.strip()
-        if not statement:
-            return QueryResult([], [], 0, 0.0, "Empty query.", False)
-        with self._lock:
-            conn = self._require_conn()
-            start = time.perf_counter()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(statement)
-                    if cur.description is not None:
-                        columns = [str(d[0]) for d in cur.description]
-                        rows = [tuple(r) for r in cur.fetchall()]
-                        conn.commit()
-                        elapsed_ms = (time.perf_counter() - start) * 1000.0
-                        return QueryResult(
-                            columns=columns,
-                            rows=rows,
-                            row_count=len(rows),
-                            elapsed_ms=elapsed_ms,
-                            message=f"{len(rows)} rows in {elapsed_ms:.1f} ms",
-                            is_tabular=True,
-                        )
-                    affected = cur.rowcount if cur.rowcount >= 0 else 0
-                conn.commit()
-                elapsed_ms = (time.perf_counter() - start) * 1000.0
-                return QueryResult(
-                    columns=[],
-                    rows=[],
-                    row_count=affected,
-                    elapsed_ms=elapsed_ms,
-                    message=f"Affected {affected} rows in {elapsed_ms:.1f} ms",
-                    is_tabular=False,
-                )
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc

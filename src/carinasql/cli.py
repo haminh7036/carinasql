@@ -15,7 +15,7 @@ from carinasql.ui.app import CarinaApp
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="carinasql",
-        description=f"{APP_NAME} — Terminal SQL database client for SQLite, PostgreSQL, and MySQL.",
+        description=f"{APP_NAME} - Terminal SQL database client for SQLite, PostgreSQL, and MySQL.",
     )
     parser.add_argument(
         "target",

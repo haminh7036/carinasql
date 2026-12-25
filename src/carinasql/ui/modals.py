@@ -1,109 +1,134 @@
-"""Modal dialogs for connections, inline cell editing, SQL confirmation, and CSV export."""
+"""Modal dialogs sharing a single BaseModal template."""
 
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
-from carinasql.config import DEFAULT_PORTS, ConnectionProfile, Dialect
+from carinasql.config import DEFAULT_PORTS, ConnectionProfile
 from carinasql.db import DatabaseError, create_driver
 from carinasql.sql_utils import build_update_statement
 
+T = TypeVar("T")
 
-class ConnectionModal(ModalScreen[ConnectionProfile | None]):
-    """Dialog to create or edit a database connection profile."""
+
+class BaseModal(ModalScreen[T]):
+    """Unified rounded modal frame used by all CarinaSQL dialogs."""
 
     BINDINGS = [("escape", "cancel", "Cancel")]
+    dialog_classes: str = "modal-dialog"
 
-    def __init__(self, profile: ConnectionProfile | None = None) -> None:
+    def __init__(self, title: str) -> None:
         super().__init__()
-        self._existing = profile
+        self._modal_title = title
 
     def compose(self) -> ComposeResult:
+        with Vertical(classes=self.dialog_classes):
+            yield Label(self._modal_title, classes="modal-title")
+            yield from self.compose_body()
+            with Horizontal(classes="modal-buttons"):
+                yield from self.compose_buttons()
+
+    def compose_body(self) -> ComposeResult:
+        return ()
+
+    def compose_buttons(self) -> ComposeResult:
+        return ()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)  # type: ignore[arg-type]
+
+
+class ConnectionModal(BaseModal[ConnectionProfile | None]):
+    """Dialog to create or edit a database connection profile."""
+
+    dialog_classes = "modal-dialog modal-wide"
+
+    def __init__(self, profile: ConnectionProfile | None = None) -> None:
+        super().__init__("Edit Connection" if profile else "New Connection")
+        self._existing = profile
+
+    def compose_body(self) -> ComposeResult:
         existing = self._existing
         dialect = existing.dialect if existing else "sqlite"
-        with Vertical(classes="modal-dialog"):
-            yield Label(
-                "Edit Connection" if existing else "New Connection",
-                classes="modal-title",
-            )
-            yield Label("Dialect", classes="modal-label")
-            yield Select[str](
-                [
-                    ("SQLite", "sqlite"),
-                    ("PostgreSQL", "postgresql"),
-                    ("MySQL / MariaDB", "mysql"),
-                ],
-                value=dialect,
-                allow_blank=False,
-                id="conn-dialect",
-            )
-            yield Label("Name", classes="modal-label")
+        yield Label("Dialect", classes="modal-label")
+        yield Select[str](
+            [
+                ("SQLite", "sqlite"),
+                ("PostgreSQL", "postgresql"),
+                ("MySQL / MariaDB", "mysql"),
+            ],
+            value=dialect,
+            allow_blank=False,
+            id="conn-dialect",
+        )
+        yield Label("Name", classes="modal-label")
+        yield Input(
+            value=existing.name if existing else "",
+            placeholder="e.g. local-app",
+            id="conn-name",
+        )
+
+        with Vertical(id="sqlite-fields"):
+            yield Label("SQLite File Path (or :memory:)", classes="modal-label")
             yield Input(
-                value=existing.name if existing else "",
-                placeholder="e.g. local-app",
-                id="conn-name",
+                value=existing.file_path if existing else "",
+                placeholder="/path/to/database.db",
+                id="conn-file",
             )
 
-            with Vertical(id="sqlite-fields"):
-                yield Label("SQLite File Path (or :memory:)", classes="modal-label")
-                yield Input(
-                    value=existing.file_path if existing else "",
-                    placeholder="/path/to/database.db",
-                    id="conn-file",
-                )
+        with Vertical(id="server-fields"):
+            with Horizontal(classes="modal-field-row"):
+                with Vertical(classes="modal-col"):
+                    yield Label("Host", classes="modal-label")
+                    yield Input(
+                        value=existing.host if existing else "127.0.0.1",
+                        placeholder="127.0.0.1",
+                        id="conn-host",
+                    )
+                with Vertical(classes="modal-col-last"):
+                    yield Label("Port", classes="modal-label")
+                    port_val = (
+                        str(existing.port)
+                        if existing and existing.port
+                        else str(DEFAULT_PORTS.get(dialect, 5432))
+                    )
+                    yield Input(value=port_val, placeholder="5432", id="conn-port")
+            yield Label("Database", classes="modal-label")
+            yield Input(
+                value=existing.database if existing else "",
+                placeholder="database name",
+                id="conn-db",
+            )
+            with Horizontal(classes="modal-field-row"):
+                with Vertical(classes="modal-col"):
+                    yield Label("Username", classes="modal-label")
+                    yield Input(
+                        value=existing.username if existing else "",
+                        placeholder="user",
+                        id="conn-user",
+                    )
+                with Vertical(classes="modal-col-last"):
+                    yield Label("Password", classes="modal-label")
+                    yield Input(
+                        value=existing.password if existing else "",
+                        password=True,
+                        placeholder="password",
+                        id="conn-password",
+                    )
 
-            with Vertical(id="server-fields"):
-                with Horizontal(classes="modal-field-row"):
-                    with Vertical(classes="modal-col"):
-                        yield Label("Host", classes="modal-label")
-                        yield Input(
-                            value=existing.host if existing else "127.0.0.1",
-                            placeholder="127.0.0.1",
-                            id="conn-host",
-                        )
-                    with Vertical(classes="modal-col"):
-                        yield Label("Port", classes="modal-label")
-                        port_val = (
-                            str(existing.port)
-                            if existing and existing.port
-                            else str(DEFAULT_PORTS.get(dialect, 5432))
-                        )
-                        yield Input(value=port_val, placeholder="5432", id="conn-port")
-                yield Label("Database", classes="modal-label")
-                yield Input(
-                    value=existing.database if existing else "",
-                    placeholder="database name",
-                    id="conn-db",
-                )
-                with Horizontal(classes="modal-field-row"):
-                    with Vertical(classes="modal-col"):
-                        yield Label("Username", classes="modal-label")
-                        yield Input(
-                            value=existing.username if existing else "",
-                            placeholder="user",
-                            id="conn-user",
-                        )
-                    with Vertical(classes="modal-col"):
-                        yield Label("Password", classes="modal-label")
-                        yield Input(
-                            value=existing.password if existing else "",
-                            password=True,
-                            placeholder="password",
-                            id="conn-password",
-                        )
+        yield Static("", id="conn-status", classes="modal-status")
 
-            yield Static("", id="conn-status", classes="modal-status")
-            with Horizontal(classes="modal-buttons"):
-                yield Button("Test Connection", id="btn-conn-test")
-                yield Button("Cancel", id="btn-conn-cancel")
-                yield Button("Save & Connect", variant="primary", id="btn-conn-save")
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Test", id="btn-conn-test")
+        yield Button("Cancel", id="btn-conn-cancel")
+        yield Button("Save & Connect", id="btn-conn-save", classes="btn-primary")
 
     def on_mount(self) -> None:
         self._toggle_dialect_fields(str(self.query_one("#conn-dialect", Select).value))
@@ -165,7 +190,7 @@ class ConnectionModal(ModalScreen[ConnectionProfile | None]):
         if self._existing:
             kwargs["id"] = self._existing.id
             kwargs["ssl_mode"] = self._existing.ssl_mode
-        return ConnectionProfile(**kwargs)  # type: ignore[arg-type]
+        return ConnectionProfile(**kwargs)
 
     def _set_status(self, message: str, kind: str = "") -> None:
         status = self.query_one("#conn-status", Static)
@@ -199,9 +224,6 @@ class ConnectionModal(ModalScreen[ConnectionProfile | None]):
         if event.button.id == "btn-conn-save":
             self.dismiss(profile)
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
 
 def _test_connection(profile: ConnectionProfile) -> None:
     driver = create_driver(profile)
@@ -212,10 +234,8 @@ def _test_connection(profile: ConnectionProfile) -> None:
         driver.close()
 
 
-class EditCellModal(ModalScreen[tuple[bool, Any] | None]):
+class EditCellModal(BaseModal[tuple[bool, Any] | None]):
     """Dialog to edit a single cell value with live UPDATE SQL preview."""
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
 
     def __init__(
         self,
@@ -229,7 +249,7 @@ class EditCellModal(ModalScreen[tuple[bool, Any] | None]):
         current_value: Any,
         pk_values: dict[str, Any],
     ) -> None:
-        super().__init__()
+        super().__init__(f"Edit Cell: {table}.{column}")
         self._dialect = dialect
         self._schema = schema
         self._table = table
@@ -239,23 +259,22 @@ class EditCellModal(ModalScreen[tuple[bool, Any] | None]):
         self._current_value = current_value
         self._pk_values = pk_values
 
-    def compose(self) -> ComposeResult:
+    def compose_body(self) -> ComposeResult:
         is_null = self._current_value is None
         initial_text = "" if is_null else str(self._current_value)
-        with Vertical(classes="modal-dialog"):
-            yield Label(f"Edit Cell: {self._table}.{self._column}", classes="modal-title")
-            yield Static(
-                f"Type: {self._data_type} | Nullable: {'YES' if self._nullable else 'NO'}",
-                classes="modal-label",
-            )
-            yield Input(value=initial_text, id="edit-cell-input", disabled=is_null)
-            if self._nullable:
-                yield Checkbox("Set NULL", value=is_null, id="edit-cell-null")
-            yield Label("SQL Preview", classes="modal-label")
-            yield Static("", id="edit-cell-preview", classes="modal-preview")
-            with Horizontal(classes="modal-buttons"):
-                yield Button("Cancel", id="btn-edit-cancel")
-                yield Button("Apply", variant="primary", id="btn-edit-apply")
+        yield Static(
+            f"Type: {self._data_type} | Nullable: {'YES' if self._nullable else 'NO'}",
+            classes="modal-meta",
+        )
+        yield Input(value=initial_text, id="edit-cell-input", disabled=is_null)
+        if self._nullable:
+            yield Checkbox("Set NULL", value=is_null, id="edit-cell-null")
+        yield Label("SQL Preview", classes="modal-label")
+        yield Static("", id="edit-cell-preview", classes="modal-preview")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id="btn-edit-cancel")
+        yield Button("Apply", id="btn-edit-apply", classes="btn-primary")
 
     def on_mount(self) -> None:
         self._refresh_preview()
@@ -299,28 +318,21 @@ class EditCellModal(ModalScreen[tuple[bool, Any] | None]):
         elif event.button.id == "btn-edit-apply":
             self.dismiss((True, self._current_new_value()))
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
-
-class ConfirmSqlModal(ModalScreen[bool]):
+class ConfirmSqlModal(BaseModal[bool]):
     """Confirmation dialog displaying the exact SQL statement to execute."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
     def __init__(self, title: str, sql_preview: str, confirm_label: str = "Execute") -> None:
-        super().__init__()
-        self._title = title
+        super().__init__(title)
         self._sql_preview = sql_preview
         self._confirm_label = confirm_label
 
-    def compose(self) -> ComposeResult:
-        with Vertical(classes="modal-dialog"):
-            yield Label(self._title, classes="modal-title")
-            yield Static(self._sql_preview, classes="modal-preview")
-            with Horizontal(classes="modal-buttons"):
-                yield Button("Cancel", id="btn-confirm-cancel")
-                yield Button(self._confirm_label, variant="error", id="btn-confirm-ok")
+    def compose_body(self) -> ComposeResult:
+        yield Static(self._sql_preview, classes="modal-preview")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id="btn-confirm-cancel")
+        yield Button(self._confirm_label, id="btn-confirm-ok", classes="btn-danger")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "btn-confirm-ok")
@@ -329,24 +341,21 @@ class ConfirmSqlModal(ModalScreen[bool]):
         self.dismiss(False)
 
 
-class ExportCsvModal(ModalScreen[Path | None]):
+class ExportCsvModal(BaseModal[Path | None]):
     """Dialog asking for a destination CSV file path."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
     def __init__(self, default_path: Path) -> None:
-        super().__init__()
+        super().__init__("Export CSV")
         self._default_path = default_path
 
-    def compose(self) -> ComposeResult:
-        with Vertical(classes="modal-dialog"):
-            yield Label("Export CSV", classes="modal-title")
-            yield Label("Destination path", classes="modal-label")
-            yield Input(value=str(self._default_path), id="export-csv-path")
-            yield Static("", id="export-csv-status", classes="modal-status")
-            with Horizontal(classes="modal-buttons"):
-                yield Button("Cancel", id="btn-export-cancel")
-                yield Button("Export", variant="primary", id="btn-export-ok")
+    def compose_body(self) -> ComposeResult:
+        yield Label("Destination path", classes="modal-label")
+        yield Input(value=str(self._default_path), id="export-csv-path")
+        yield Static("", id="export-csv-status", classes="modal-status")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id="btn-export-cancel")
+        yield Button("Export", id="btn-export-ok", classes="btn-primary")
 
     def on_mount(self) -> None:
         self.query_one("#export-csv-path", Input).focus()
@@ -369,6 +378,3 @@ class ExportCsvModal(ModalScreen[Path | None]):
             self.dismiss(None)
         elif event.button.id == "btn-export-ok":
             self._submit()
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)

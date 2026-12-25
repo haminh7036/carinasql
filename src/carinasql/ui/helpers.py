@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from textual.widget import Widget
 
 
 def detect_sql_language() -> str | None:
@@ -31,3 +35,30 @@ def export_rows_to_csv(
         for row in rows:
             writer.writerow(["" if val is None else val for val in row])
     return len(rows)
+
+
+def prompt_export_csv(
+    widget: Widget,
+    columns: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    default_filename: str,
+) -> None:
+    """Open ExportCsvModal and write rows on confirmation."""
+    from carinasql.ui.modals import ExportCsvModal
+
+    if not columns:
+        widget.notify("No data loaded to export.", severity="warning")
+        return
+    default_path = Path.cwd() / default_filename
+
+    def _on_export(path: Path | None) -> None:
+        if path is None:
+            return
+        try:
+            count = export_rows_to_csv(path, columns, rows)
+        except OSError as exc:
+            widget.notify(f"Export failed: {exc}", severity="error")
+            return
+        widget.notify(f"Exported {count} rows to {path}")
+
+    widget.app.push_screen(ExportCsvModal(default_path), _on_export)

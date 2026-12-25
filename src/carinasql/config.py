@@ -39,14 +39,6 @@ class ConnectionProfile:
         if not self.port and self.dialect in DEFAULT_PORTS:
             self.port = DEFAULT_PORTS[self.dialect]
 
-    def summary(self) -> str:
-        """Short display string describing target endpoint without password."""
-        if self.dialect == "sqlite":
-            return self.file_path or ":memory:"
-        user_part = f"{self.username}@" if self.username else ""
-        db_part = f"/{self.database}" if self.database else ""
-        return f"{user_part}{self.host}:{self.port}{db_part}"
-
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
@@ -115,7 +107,6 @@ class ConnectionStore:
             raise
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, self.path)
-        os.chmod(self.path, 0o600)
 
     def upsert(self, profile: ConnectionProfile) -> list[ConnectionProfile]:
         profiles = self.load()

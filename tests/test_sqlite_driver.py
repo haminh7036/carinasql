@@ -71,6 +71,17 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         deleted = driver.delete_row("main", "customers", {"id": temp_id})
         assert deleted == 1
 
+        # Comment-prefixed DML with RETURNING commits immediately
+        commented = driver.execute_query(
+            "/* verify commit */ UPDATE orders SET notes = 'ret-note' WHERE id = 2 RETURNING notes"
+        )
+        assert commented.is_tabular
+        assert commented.rows == [("ret-note",)]
+        driver.close()
+        driver.connect()
+        persisted = driver.execute_query("SELECT notes FROM orders WHERE id = 2")
+        assert persisted.rows == [("ret-note",)]
+
         # Invalid SQL raises DatabaseError
         with pytest.raises(DatabaseError):
             driver.execute_query("SELECT * FROM nonexistent_table_xyz")

@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from carinasql.config import ConnectionProfile
+from carinasql.sql_utils import (
+    build_delete_statement,
+    build_update_statement,
+    placeholder_for,
+    qualify_table,
+    quote_ident,
+)
 
 
 class DatabaseError(Exception):
@@ -57,7 +68,6 @@ class PageResult:
     page: int
     page_size: int
     elapsed_ms: float
-    executed_sql: str
 
 
 @dataclass(slots=True)
@@ -71,24 +81,67 @@ class QueryResult:
 
 
 class DatabaseDriver(ABC):
-    """Interface implemented by all SQL backend drivers."""
+    """Interface and shared query/mutation logic for SQL backend drivers."""
 
     dialect: str
 
     def __init__(self, profile: ConnectionProfile) -> None:
         self.profile = profile
+        self._conn: Any = None
+        self._lock = threading.Lock()
 
     @abstractmethod
     def connect(self) -> None:
         """Open connection to the database."""
 
-    @abstractmethod
     def close(self) -> None:
         """Close the active connection."""
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
 
-    @abstractmethod
+    def _conn_is_open(self) -> bool:
+        return self._conn is not None
+
     def is_connected(self) -> bool:
         """Return True if the connection is open."""
+        return self._conn_is_open()
+
+    def _require_conn(self) -> Any:
+        if not self._conn_is_open():
+            raise DatabaseError("Database is not connected.")
+        return self._conn
+
+    def _rollback_quietly(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+
+    @contextmanager
+    def _cursor(self, conn: Any) -> Iterator[Any]:
+        cur = conn.cursor()
+        try:
+            yield cur
+        finally:
+            cur.close()
+
+    def _normalize_schema(self, schema: str) -> str:
+        return schema
+
+    def _desc_name(self, desc: Any) -> str:
+        return str(desc[0])
+
+    def _commit_after_select(self, conn: Any) -> None:
+        conn.commit()
+
+    @abstractmethod
+    def _valid_column_names(self, cur: Any, schema: str, table: str) -> set[str]:
+        """Return valid column names for sort-column validation."""
 
     @abstractmethod
     def list_schemas(self) -> list[str]:
@@ -114,7 +167,6 @@ class DatabaseDriver(ABC):
     def get_ddl(self, schema: str, table: str) -> str:
         """Return CREATE statement DDL for the given table or view."""
 
-    @abstractmethod
     def fetch_page(
         self,
         schema: str,
@@ -126,8 +178,64 @@ class DatabaseDriver(ABC):
         sort_dir: str = "ASC",
     ) -> PageResult:
         """Fetch a paginated slice of rows from a table or view."""
+        page = max(1, page)
+        page_size = max(1, page_size)
+        norm_schema = self._normalize_schema(schema)
+        qualified = qualify_table(norm_schema, table, self.dialect)
+        where_sql = f" WHERE {where.strip()}" if where.strip() else ""
+        ph = placeholder_for(self.dialect)
+        order_sql = ""
 
-    @abstractmethod
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    if sort_col:
+                        if sort_col not in self._valid_column_names(cur, norm_schema, table):
+                            raise DatabaseError(f"Unknown column for sorting: {sort_col!r}")
+                        direction = "DESC" if sort_dir.upper() == "DESC" else "ASC"
+                        order_sql = f" ORDER BY {quote_ident(sort_col, self.dialect)} {direction}"
+
+                    start = time.perf_counter()
+                    cur.execute(f"SELECT COUNT(*) FROM {qualified}{where_sql}")
+                    count_row = cur.fetchone()
+                    total_rows = int(count_row[0]) if count_row else 0
+
+                    offset = (page - 1) * page_size
+                    cur.execute(
+                        f"SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT {ph} OFFSET {ph}",
+                        (page_size, offset),
+                    )
+                    columns = [self._desc_name(d) for d in (cur.description or [])]
+                    rows = [tuple(r) for r in cur.fetchall()]
+                    elapsed_ms = (time.perf_counter() - start) * 1000.0
+                    return PageResult(
+                        columns=columns,
+                        rows=rows,
+                        total_rows=total_rows,
+                        page=page,
+                        page_size=page_size,
+                        elapsed_ms=elapsed_ms,
+                    )
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def _run_write(self, sql: str, params: list[Any]) -> int:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    cur.execute(sql, params)
+                    affected = cur.rowcount if cur.rowcount >= 0 else 0
+                conn.commit()
+                return int(affected)
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
     def update_cell(
         self,
         schema: str,
@@ -137,8 +245,11 @@ class DatabaseDriver(ABC):
         pk_values: dict[str, Any],
     ) -> int:
         """Update a single column value identified by primary key values."""
+        sql, params, _ = build_update_statement(
+            self.dialect, self._normalize_schema(schema), table, column, new_value, pk_values
+        )
+        return self._run_write(sql, params)
 
-    @abstractmethod
     def delete_row(
         self,
         schema: str,
@@ -146,7 +257,46 @@ class DatabaseDriver(ABC):
         pk_values: dict[str, Any],
     ) -> int:
         """Delete a single row identified by primary key values."""
+        sql, params, _ = build_delete_statement(
+            self.dialect, self._normalize_schema(schema), table, pk_values
+        )
+        return self._run_write(sql, params)
 
-    @abstractmethod
     def execute_query(self, sql: str) -> QueryResult:
         """Execute an arbitrary SQL statement."""
+        statement = sql.strip()
+        if not statement:
+            return QueryResult([], [], 0, 0.0, "Empty query.", False)
+        with self._lock:
+            conn = self._require_conn()
+            start = time.perf_counter()
+            try:
+                with self._cursor(conn) as cur:
+                    cur.execute(statement)
+                    if cur.description is not None:
+                        columns = [self._desc_name(d) for d in cur.description]
+                        rows = [tuple(r) for r in cur.fetchall()]
+                        self._commit_after_select(conn)
+                        elapsed_ms = (time.perf_counter() - start) * 1000.0
+                        return QueryResult(
+                            columns=columns,
+                            rows=rows,
+                            row_count=len(rows),
+                            elapsed_ms=elapsed_ms,
+                            message=f"{len(rows)} rows in {elapsed_ms:.1f} ms",
+                            is_tabular=True,
+                        )
+                    affected = cur.rowcount if cur.rowcount >= 0 else 0
+                conn.commit()
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                return QueryResult(
+                    columns=[],
+                    rows=[],
+                    row_count=affected,
+                    elapsed_ms=elapsed_ms,
+                    message=f"Affected {affected} rows in {elapsed_ms:.1f} ms",
+                    is_tabular=False,
+                )
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc

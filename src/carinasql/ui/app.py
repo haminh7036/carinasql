@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from typing import Literal
 
-from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Footer, Header, Static, TabbedContent, TabPane
@@ -21,7 +20,7 @@ from carinasql.ui.tabs.table_tab import TableTabPane
 
 
 class CarinaApp(App[None]):
-    """Multi-tab SQL database management TUI."""
+    """Terminal SQL database client."""
 
     TITLE = APP_NAME
     SUB_TITLE = f"v{__version__}"
@@ -71,38 +70,29 @@ class CarinaApp(App[None]):
             with TabbedContent(id="workspace-tabs"):
                 with TabPane("Welcome", id="welcome-tab"):
                     with Vertical(id="welcome-pane"):
-                        yield Static(
-                            Text(
-                                "  ✦\n"
-                                "   ╲\n"
-                                "    ●─────●──╮\n"
-                                "     ╲       ●\n"
-                                "      ●     ╱\n"
-                                "       ╲   ●\n"
-                                "     ★──●─╯",
-                            ),
-                            classes="welcome-banner",
-                        )
                         yield Static(f"{APP_NAME} v{__version__}", classes="welcome-title")
                         yield Static(
-                            "Open multiple table tabs and SQL query tabs side by side.\n"
-                            "Press Ctrl+N to add a connection, Ctrl+T for a new SQL tab, "
-                            "Ctrl+W to close the active tab.",
+                            "Open table tabs and SQL query tabs side by side.\n"
+                            "Ctrl+N: new connection  |  Ctrl+T: new SQL tab  |  Ctrl+W: close tab",
                             classes="welcome-body",
                         )
                         yield Static(
                             "Keys:\n"
-                            "  Ctrl+N         New connection\n"
-                            "  Ctrl+T         New SQL query tab\n"
-                            "  Ctrl+W         Close active tab\n"
-                            "  Ctrl+B         Toggle sidebar\n"
+                            "  Ctrl+N           New connection\n"
+                            "  Ctrl+T           New SQL query tab\n"
+                            "  Ctrl+W           Close active tab\n"
+                            "  Ctrl+B           Toggle sidebar\n"
                             "  Ctrl+Left/Right  Switch tabs (or Alt+1..9)\n"
-                            "  F5 / Ctrl+R    Run SQL in active query tab\n"
-                            "  Enter on cell  Edit cell (requires primary key)",
+                            "  F5 / Ctrl+R      Run SQL in active query tab\n"
+                            "  Enter on cell    Edit cell (requires primary key)",
                             classes="welcome-body",
                         )
                         with Horizontal(classes="welcome-actions"):
-                            yield Button("New Connection", id="btn-welcome-conn", variant="primary")
+                            yield Button(
+                                "New Connection",
+                                id="btn-welcome-conn",
+                                classes="btn-primary",
+                            )
         yield Footer()
 
     @property

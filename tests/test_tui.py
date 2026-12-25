@@ -55,16 +55,16 @@ async def test_multi_table_tabs_independent_state_and_subtabs(tmp_path: Path) ->
         await pilot.pause(0.1)
         assert workspace.active == customers_pane.pane_id
 
-        cols_grid = customers_pane.query_one(f"#{customers_pane._cols_grid_id}", DataTable)
+        cols_grid = customers_pane.query_one(".cols-grid", DataTable)
         assert cols_grid.row_count == 5
 
-        orders_idx_grid = orders_pane.query_one(f"#{orders_pane._idx_grid_id}", DataTable)
+        orders_idx_grid = orders_pane.query_one(".idx-grid", DataTable)
         assert orders_idx_grid.row_count >= 1
 
-        orders_fk_grid = orders_pane.query_one(f"#{orders_pane._fk_grid_id}", DataTable)
+        orders_fk_grid = orders_pane.query_one(".fk-grid", DataTable)
         assert orders_fk_grid.row_count == 1
 
-        ddl_view = orders_pane.query_one(f"#{orders_pane._ddl_id}", TextArea)
+        ddl_view = orders_pane.query_one(".ddl-view", TextArea)
         assert "CREATE TABLE" in ddl_view.text
 
 
@@ -83,8 +83,8 @@ async def test_multi_query_tabs_and_close(tmp_path: Path) -> None:
         q1, q2 = query_panes[0], query_panes[1]
 
         # Run different SQL in each tab
-        q1.query_one(f"#{q1._editor_id}", TextArea).load_text("SELECT COUNT(*) AS cnt FROM customers")
-        q2.query_one(f"#{q2._editor_id}", TextArea).load_text("SELECT COUNT(*) AS cnt FROM orders")
+        q1.query_one(".query-editor", TextArea).load_text("SELECT COUNT(*) AS cnt FROM customers")
+        q2.query_one(".query-editor", TextArea).load_text("SELECT COUNT(*) AS cnt FROM orders")
 
         workspace.active = q1.pane_id
         await pilot.pause(0.1)
@@ -116,7 +116,7 @@ async def test_inline_cell_edit_persists_to_sqlite(tmp_path: Path) -> None:
 
         workspace = app.query_one("#workspace-tabs", TabbedContent)
         pane = workspace.query_one(TableTabPane)
-        grid = pane.query_one(f"#{pane._data_grid_id}", DataTable)
+        grid = pane.query_one(".data-grid", DataTable)
         # Move cursor to row 0, col 1 ('name' = 'An Nguyen')
         grid.move_cursor(row=0, column=1)
         await pilot.pause(0.1)

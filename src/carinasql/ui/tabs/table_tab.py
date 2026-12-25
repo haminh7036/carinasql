@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-from pathlib import Path
 from typing import Any, Literal
 
 from textual.app import ComposeResult
@@ -20,8 +19,8 @@ from carinasql.db import (
     PageResult,
 )
 from carinasql.sql_utils import build_delete_statement, format_cell
-from carinasql.ui.helpers import detect_sql_language, export_rows_to_csv
-from carinasql.ui.modals import ConfirmSqlModal, EditCellModal, ExportCsvModal
+from carinasql.ui.helpers import detect_sql_language, prompt_export_csv
+from carinasql.ui.modals import ConfirmSqlModal, EditCellModal
 
 
 class TableTabPane(TabPane):
@@ -57,79 +56,37 @@ class TableTabPane(TabPane):
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
         self.columns_meta: list[ColumnInfo] = []
-        self._meta_loaded = False
-
-        # Scoped child widget IDs so multiple TableTabPanes coexist cleanly.
-        self._subtabs_id = f"{pane_id}-subtabs"
-        self._where_id = f"{pane_id}-where"
-        self._apply_id = f"{pane_id}-apply"
-        self._clear_id = f"{pane_id}-clear"
-        self._error_id = f"{pane_id}-error"
-        self._data_grid_id = f"{pane_id}-data-grid"
-        self._prev_id = f"{pane_id}-prev"
-        self._next_id = f"{pane_id}-next"
-        self._refresh_id = f"{pane_id}-refresh"
-        self._edit_id = f"{pane_id}-edit"
-        self._delete_id = f"{pane_id}-delete"
-        self._export_id = f"{pane_id}-export"
-        self._page_info_id = f"{pane_id}-page-info"
-        self._cols_grid_id = f"{pane_id}-cols-grid"
-        self._idx_grid_id = f"{pane_id}-idx-grid"
-        self._fk_grid_id = f"{pane_id}-fk-grid"
-        self._ddl_id = f"{pane_id}-ddl"
 
     def compose(self) -> ComposeResult:
         sql_lang = detect_sql_language()
-        with TabbedContent(id=self._subtabs_id, classes="table-subtabs"):
+        with TabbedContent(id=f"{self.pane_id}-subtabs", classes="table-subtabs"):
             with TabPane("Data", id=f"{self.pane_id}-tab-data"):
                 with Horizontal(classes="filter-bar"):
                     yield Input(
                         placeholder="WHERE filter (e.g. status = 'paid' AND total > 100)",
-                        id=self._where_id,
                         classes="filter-input",
                     )
-                    yield Button("Apply", id=self._apply_id, classes="btn-primary")
-                    yield Button("Clear", id=self._clear_id)
-                yield Static("", id=self._error_id, classes="table-error")
-                yield DataTable(
-                    id=self._data_grid_id,
-                    cursor_type="cell",
-                    zebra_stripes=True,
-                    classes="data-grid",
-                )
+                    yield Button("Apply", classes="btn-apply btn-primary")
+                    yield Button("Clear", classes="btn-clear")
+                yield Static("", classes="table-error")
+                yield DataTable(cursor_type="cell", zebra_stripes=True, classes="data-grid")
                 with Horizontal(classes="pager-bar"):
-                    yield Button("Prev", id=self._prev_id)
-                    yield Static("Loading...", id=self._page_info_id, classes="page-info")
-                    yield Button("Next", id=self._next_id)
-                    yield Button("Refresh", id=self._refresh_id)
-                    yield Button("Edit Cell", id=self._edit_id)
-                    yield Button("Delete Row", id=self._delete_id, classes="btn-danger")
-                    yield Button("Export CSV", id=self._export_id)
+                    yield Button("Prev", classes="btn-prev")
+                    yield Static("Loading...", classes="page-info")
+                    yield Button("Next", classes="btn-next")
+                    yield Button("Reload", classes="btn-refresh")
+                    yield Button("Edit", classes="btn-edit")
+                    yield Button("Delete", classes="btn-delete btn-danger")
+                    yield Button("Export", classes="btn-export")
             with TabPane("Columns", id=f"{self.pane_id}-tab-columns"):
-                yield DataTable(
-                    id=self._cols_grid_id,
-                    cursor_type="row",
-                    zebra_stripes=True,
-                    classes="meta-grid",
-                )
+                yield DataTable(cursor_type="row", zebra_stripes=True, classes="meta-grid cols-grid")
             with TabPane("Indexes", id=f"{self.pane_id}-tab-indexes"):
-                yield DataTable(
-                    id=self._idx_grid_id,
-                    cursor_type="row",
-                    zebra_stripes=True,
-                    classes="meta-grid",
-                )
+                yield DataTable(cursor_type="row", zebra_stripes=True, classes="meta-grid idx-grid")
             with TabPane("Foreign Keys", id=f"{self.pane_id}-tab-fks"):
-                yield DataTable(
-                    id=self._fk_grid_id,
-                    cursor_type="row",
-                    zebra_stripes=True,
-                    classes="meta-grid",
-                )
+                yield DataTable(cursor_type="row", zebra_stripes=True, classes="meta-grid fk-grid")
             with TabPane("DDL", id=f"{self.pane_id}-tab-ddl"):
                 yield TextArea(
                     "",
-                    id=self._ddl_id,
                     language=sql_lang,
                     read_only=True,
                     show_line_numbers=True,
@@ -144,7 +101,7 @@ class TableTabPane(TabPane):
         await asyncio.gather(self.load_page(), self.load_metadata())
 
     async def load_page(self) -> None:
-        error_box = self.query_one(f"#{self._error_id}", Static)
+        error_box = self.query_one(".table-error", Static)
         try:
             result: PageResult = await asyncio.to_thread(
                 self.driver.fetch_page,
@@ -159,7 +116,7 @@ class TableTabPane(TabPane):
         except DatabaseError as exc:
             error_box.update(f"Error: {exc}")
             error_box.add_class("visible")
-            self.query_one(f"#{self._page_info_id}", Static).update("Query failed")
+            self.query_one(".page-info", Static).update("Query failed")
             return
 
         error_box.update("")
@@ -170,7 +127,7 @@ class TableTabPane(TabPane):
         self.total_rows = result.total_rows
         self.page = result.page
 
-        grid = self.query_one(f"#{self._data_grid_id}", DataTable)
+        grid = self.query_one(".data-grid", DataTable)
         grid.clear(columns=True)
         for col in result.columns:
             label = col
@@ -182,9 +139,9 @@ class TableTabPane(TabPane):
             grid.add_row(*(format_cell(v) for v in row), key=str(idx))
 
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
-        sort_suffix = f" | sort: {self.sort_col} {self.sort_dir}" if self.sort_col else ""
-        self.query_one(f"#{self._page_info_id}", Static).update(
-            f"Page {self.page}/{total_pages} ({self.total_rows} rows, {result.elapsed_ms:.1f} ms){sort_suffix}"
+        sort_suffix = f" | {self.sort_col} {self.sort_dir}" if self.sort_col else ""
+        self.query_one(".page-info", Static).update(
+            f"{self.page}/{total_pages} | {self.total_rows} rows | {result.elapsed_ms:.1f}ms{sort_suffix}"
         )
 
     async def load_metadata(self) -> None:
@@ -200,15 +157,13 @@ class TableTabPane(TabPane):
             return
 
         self.columns_meta = cols
-        self._meta_loaded = True
-
         self._render_columns(cols)
         self._render_indexes(idxs)
         self._render_fks(fks)
-        self.query_one(f"#{self._ddl_id}", TextArea).load_text(ddl)
+        self.query_one(".ddl-view", TextArea).load_text(ddl)
 
     def _render_columns(self, cols: list[ColumnInfo]) -> None:
-        grid = self.query_one(f"#{self._cols_grid_id}", DataTable)
+        grid = self.query_one(".cols-grid", DataTable)
         grid.clear(columns=True)
         grid.add_columns("Column", "Type", "Nullable", "Default", "PK")
         for c in cols:
@@ -221,14 +176,14 @@ class TableTabPane(TabPane):
             )
 
     def _render_indexes(self, idxs: list[IndexInfo]) -> None:
-        grid = self.query_one(f"#{self._idx_grid_id}", DataTable)
+        grid = self.query_one(".idx-grid", DataTable)
         grid.clear(columns=True)
         grid.add_columns("Index", "Unique", "Columns")
         for ix in idxs:
             grid.add_row(ix.name, "YES" if ix.unique else "NO", ", ".join(ix.columns))
 
     def _render_fks(self, fks: list[ForeignKeyInfo]) -> None:
-        grid = self.query_one(f"#{self._fk_grid_id}", DataTable)
+        grid = self.query_one(".fk-grid", DataTable)
         grid.clear(columns=True)
         grid.add_columns("Column", "Ref Table", "Ref Column", "On Update", "On Delete")
         for fk in fks:
@@ -265,7 +220,7 @@ class TableTabPane(TabPane):
     def open_edit_selected_cell(self) -> None:
         if not self._ensure_editable() or not self.raw_rows:
             return
-        grid = self.query_one(f"#{self._data_grid_id}", DataTable)
+        grid = self.query_one(".data-grid", DataTable)
         row_idx = grid.cursor_row
         col_idx = grid.cursor_column
         if row_idx < 0 or row_idx >= len(self.raw_rows) or col_idx < 0 or col_idx >= len(self.columns):
@@ -327,9 +282,8 @@ class TableTabPane(TabPane):
     def open_delete_selected_row(self) -> None:
         if not self._ensure_editable() or not self.raw_rows:
             return
-        grid = self.query_one(f"#{self._data_grid_id}", DataTable)
-        row_idx = grid.cursor_row
-        pk_vals = self._extract_pk_values(row_idx)
+        grid = self.query_one(".data-grid", DataTable)
+        pk_vals = self._extract_pk_values(grid.cursor_row)
         if not pk_vals:
             self.notify("Could not resolve primary key for selected row.", severity="warning")
             return
@@ -361,60 +315,44 @@ class TableTabPane(TabPane):
         await self.load_page()
 
     def open_export_csv(self) -> None:
-        if not self.columns:
-            self.notify("No data loaded to export.", severity="warning")
-            return
-        default_path = Path.cwd() / f"{self.table_name}.csv"
-
-        def _on_export(path: Path | None) -> None:
-            if path is None:
-                return
-            try:
-                count = export_rows_to_csv(path, self.columns, self.raw_rows)
-            except OSError as exc:
-                self.notify(f"Export failed: {exc}", severity="error")
-                return
-            self.notify(f"Exported {count} rows to {path}")
-
-        self.app.push_screen(ExportCsvModal(default_path), _on_export)
+        prompt_export_csv(self, self.columns, self.raw_rows, f"{self.table_name}.csv")
 
     async def apply_filter(self, where_clause: str) -> None:
         self.where_clause = where_clause.strip()
-        self.query_one(f"#{self._where_id}", Input).value = self.where_clause
+        self.query_one(".filter-input", Input).value = self.where_clause
         self.page = 1
         await self.load_page()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == self._where_id:
+        if event.input.has_class("filter-input"):
             await self.apply_filter(event.value)
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
-        bid = event.button.id
-        if bid == self._apply_id:
-            where_val = self.query_one(f"#{self._where_id}", Input).value
-            await self.apply_filter(where_val)
-        elif bid == self._clear_id:
+        btn = event.button
+        if btn.has_class("btn-apply"):
+            await self.apply_filter(self.query_one(".filter-input", Input).value)
+        elif btn.has_class("btn-clear"):
             await self.apply_filter("")
-        elif bid == self._prev_id:
+        elif btn.has_class("btn-prev"):
             if self.page > 1:
                 self.page -= 1
                 await self.load_page()
-        elif bid == self._next_id:
+        elif btn.has_class("btn-next"):
             total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
             if self.page < total_pages:
                 self.page += 1
                 await self.load_page()
-        elif bid == self._refresh_id:
+        elif btn.has_class("btn-refresh"):
             await self.reload_all()
-        elif bid == self._edit_id:
+        elif btn.has_class("btn-edit"):
             self.open_edit_selected_cell()
-        elif bid == self._delete_id:
+        elif btn.has_class("btn-delete"):
             self.open_delete_selected_row()
-        elif bid == self._export_id:
+        elif btn.has_class("btn-export"):
             self.open_export_csv()
 
     async def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
-        if event.data_table.id != self._data_grid_id:
+        if not event.data_table.has_class("data-grid"):
             return
         col_name = str(event.column_key.value)
         if not col_name or col_name not in self.columns:
@@ -431,5 +369,5 @@ class TableTabPane(TabPane):
         await self.load_page()
 
     def on_data_table_cell_selected(self, event: DataTable.CellSelected) -> None:
-        if event.data_table.id == self._data_grid_id:
+        if event.data_table.has_class("data-grid"):
             self.open_edit_selected_cell()

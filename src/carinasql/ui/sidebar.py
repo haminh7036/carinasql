@@ -69,11 +69,12 @@ class Sidebar(Widget):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="sidebar-actions"):
-            yield Button("+ Conn", id="btn-sidebar-conn")
-            yield Button("+ SQL", id="btn-sidebar-sql")
-            yield Button("Refresh", id="btn-sidebar-refresh")
+            yield Button("+Conn", id="btn-sidebar-conn")
+            yield Button("+SQL", id="btn-sidebar-sql")
+            yield Button("Reload", id="btn-sidebar-refresh")
         tree: Tree[_NodeData | None] = Tree("Connections", id="schema-tree")
         tree.show_root = False
+        tree.guide_depth = 2
         yield tree
 
     def populate(self, snapshots: list[SchemaSnapshot]) -> None:

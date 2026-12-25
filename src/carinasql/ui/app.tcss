@@ -1,18 +1,207 @@
+/* CarinaSQL Unified Design Tokens & Template */
+
+$bg: #0f141c;
+$surface: #151c27;
+$surface-elevated: #1e293b;
+$surface-hover: #2a3950;
+$row-alt: #131a25;
+$border: #2a364a;
+$border-focus: #5b8af5;
+$accent: #7aa2f7;
+$accent-soft: #1f3354;
+$teal: #5eead4;
+$text: #e2e8f0;
+$text-muted: #94a3b8;
+$danger: #fca5a5;
+$danger-bg: #5c1d24;
+$danger-hover: #7f1d1d;
+$success: #86efac;
+
 Screen {
-    background: #11161f;
-    color: #e2e8f0;
+    background: $bg;
+    color: $text;
 }
 
 Header {
-    background: #182130;
-    color: #f8fafc;
+    background: $surface;
+    color: $text;
+    border-bottom: solid $border;
 }
 
 Footer {
-    background: #182130;
-    color: #cbd5e1;
+    background: $surface;
+    color: $text-muted;
 }
 
+/* Global Widget Overrides (remove default Textual tall borders) */
+Button,
+Button.-style-default,
+Button.-style-flat {
+    height: 1;
+    min-width: 8;
+    border: none;
+    padding: 0 2;
+    margin: 0;
+    background: $surface-elevated;
+    color: $text;
+    text-style: none;
+}
+
+Button:hover,
+Button.-style-default:hover,
+Button.-style-flat:hover {
+    background: $surface-hover;
+    color: #f8fafc;
+}
+
+Button:focus,
+Button.-style-default:focus,
+Button.-style-flat:focus {
+    background: $surface-hover;
+    color: #f8fafc;
+    text-style: bold underline;
+}
+
+.btn-primary,
+.btn-primary.-style-default,
+.btn-primary.-style-flat {
+    background: $accent;
+    color: #0b1017;
+    text-style: bold;
+}
+
+.btn-primary:hover,
+.btn-primary.-style-default:hover,
+.btn-primary.-style-flat:hover {
+    background: #93b4fb;
+    color: #0b1017;
+}
+
+.btn-primary:focus,
+.btn-primary.-style-default:focus,
+.btn-primary.-style-flat:focus {
+    background: #93b4fb;
+    color: #0b1017;
+    text-style: bold underline;
+}
+
+.btn-danger,
+.btn-danger.-style-default,
+.btn-danger.-style-flat {
+    background: $danger-bg;
+    color: $danger;
+}
+
+.btn-danger:hover,
+.btn-danger.-style-default:hover,
+.btn-danger.-style-flat:hover {
+    background: $danger-hover;
+    color: #fee2e2;
+}
+
+Input {
+    height: 3;
+    border: round $border;
+    background: $bg;
+    color: $text;
+    padding: 0 1;
+}
+
+Input:focus {
+    border: round $border-focus;
+    background: $bg;
+    background-tint: transparent;
+}
+
+Input:disabled {
+    color: $text-muted;
+    background: $surface;
+    border: round $border;
+    opacity: 0.7;
+}
+
+Checkbox {
+    height: 1;
+    width: auto;
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin: 1 0 0 0;
+    color: $text;
+}
+
+Checkbox > .toggle--button {
+    background: $surface-elevated;
+    color: $text-muted;
+}
+
+Checkbox.-on > .toggle--button {
+    background: $accent-soft;
+    color: $accent;
+}
+
+Checkbox:focus {
+    background: transparent;
+}
+
+Checkbox:focus > .toggle--label {
+    text-style: underline;
+}
+
+Select {
+    height: auto;
+}
+
+Select > SelectCurrent {
+    height: 3;
+    border: round $border;
+    background: $bg;
+    color: $text;
+    padding: 0 1;
+}
+
+Select:focus > SelectCurrent {
+    border: round $border-focus;
+    background: $bg;
+    background-tint: transparent;
+}
+
+Select > SelectOverlay {
+    border: round $border-focus;
+    background: $surface;
+    color: $text;
+}
+
+DataTable {
+    background: $bg;
+    color: $text;
+    scrollbar-size: 1 1;
+}
+
+DataTable > .datatable--header {
+    background: $surface;
+    color: $accent;
+    text-style: bold;
+}
+
+DataTable > .datatable--even-row {
+    background: $bg;
+}
+
+DataTable > .datatable--odd-row {
+    background: $row-alt;
+}
+
+DataTable > .datatable--cursor {
+    background: $accent-soft;
+    color: #f8fafc;
+}
+
+DataTable > .datatable--header-hover {
+    background: $surface-hover;
+}
+
+/* Main Shell */
 #main-layout {
     height: 1fr;
     width: 1fr;
@@ -24,9 +213,8 @@ Footer {
     min-width: 24;
     max-width: 48;
     height: 1fr;
-    background: #151b26;
-    border-right: solid #2a3447;
-    padding: 0;
+    background: $surface;
+    border-right: solid $border;
 }
 
 #sidebar.hidden {
@@ -37,90 +225,82 @@ Footer {
     height: 3;
     padding: 0 1;
     align: left middle;
-    background: #182130;
-    border-bottom: solid #2a3447;
+    background: $surface;
+    border-bottom: solid $border;
 }
 
 #sidebar-actions Button {
-    min-width: 6;
-    height: 1;
-    margin-right: 1;
+    min-width: 0;
     padding: 0 1;
-    border: none;
-    background: #253247;
-    color: #e2e8f0;
-}
-
-#sidebar-actions Button:hover {
-    background: #334563;
+    margin-right: 1;
 }
 
 #schema-tree {
     height: 1fr;
     padding: 0 1;
-    background: #151b26;
+    background: $surface;
     scrollbar-size: 1 1;
+}
+
+#schema-tree > .tree--cursor {
+    background: $accent-soft;
+    color: #f8fafc;
+    text-style: bold;
+}
+
+#schema-tree > .tree--guides {
+    color: $border;
 }
 
 /* Workspace Tabs */
 #workspace-tabs {
     width: 1fr;
     height: 1fr;
-    background: #11161f;
+    background: $bg;
 }
 
 #workspace-tabs > ContentTabs {
-    background: #182130;
-    border-bottom: solid #2a3447;
+    background: $surface;
+    border-bottom: solid $border;
     height: 2;
 }
 
 #workspace-tabs > ContentTabs Tab {
-    color: #94a3b8;
+    color: $text-muted;
     padding: 0 2;
     height: 2;
 }
 
 #workspace-tabs > ContentTabs Tab.-active {
     color: #f8fafc;
-    background: #26354d;
+    background: $accent-soft;
     text-style: bold;
 }
 
 #workspace-tabs > ContentTabs Underline > .underline--bar {
-    color: #7aa2f7;
-    background: #2a3447;
+    color: $accent;
+    background: $border;
 }
 
 #welcome-pane {
     padding: 2 4;
     height: 1fr;
-    content-align: left top;
-}
-
-.welcome-banner {
-    color: #7aa2f7;
-    margin-bottom: 1;
 }
 
 .welcome-title {
-    color: #93c5fd;
+    color: $accent;
     text-style: bold;
     margin-bottom: 1;
 }
 
 .welcome-body {
-    color: #cbd5e1;
+    color: $text-muted;
     margin-bottom: 1;
 }
 
 .welcome-actions {
-    height: 3;
+    height: auto;
     margin-top: 1;
-}
-
-.welcome-actions Button {
-    margin-right: 2;
 }
 
 /* Table Tab & Sub-tabs */
@@ -130,34 +310,34 @@ Footer {
 }
 
 .table-subtabs > ContentTabs {
-    background: #141b25;
-    border-bottom: solid #243044;
+    background: $surface;
+    border-bottom: solid $border;
     height: 2;
 }
 
 .table-subtabs > ContentTabs Tab {
-    color: #94a3b8;
+    color: $text-muted;
     padding: 0 2;
     height: 2;
 }
 
 .table-subtabs > ContentTabs Tab.-active {
-    color: #e2e8f0;
-    background: #1f2b3f;
+    color: $text;
+    background: $surface-elevated;
     text-style: bold;
 }
 
 .table-subtabs > ContentTabs Underline > .underline--bar {
-    color: #5eead4;
-    background: #243044;
+    color: $teal;
+    background: $border;
 }
 
 .filter-bar {
     height: 3;
     padding: 0 1;
     align: left middle;
-    background: #151b26;
-    border-bottom: solid #243044;
+    background: $surface;
+    border-bottom: solid $border;
 }
 
 .filter-input {
@@ -165,44 +345,22 @@ Footer {
     height: 1;
     margin-right: 1;
     border: none;
-    background: #0f141d;
-    color: #f8fafc;
+    background: $bg;
+    color: $text;
+    padding: 0 1;
+}
+
+.filter-input:focus {
+    border: none;
+    background: $bg;
 }
 
 .filter-bar Button,
 .pager-bar Button,
 .query-toolbar Button {
-    min-width: 7;
-    height: 1;
     margin-right: 1;
     padding: 0 1;
-    border: none;
-    background: #253247;
-    color: #e2e8f0;
-}
-
-.filter-bar Button:hover,
-.pager-bar Button:hover,
-.query-toolbar Button:hover {
-    background: #334563;
-}
-
-.btn-primary {
-    background: #2563eb;
-    color: #f8fafc;
-}
-
-.btn-primary:hover {
-    background: #1d4ed8;
-}
-
-.btn-danger {
-    background: #7f1d1d;
-    color: #fecaca;
-}
-
-.btn-danger:hover {
-    background: #991b1b;
+    min-width: 0;
 }
 
 .data-grid,
@@ -210,20 +368,19 @@ Footer {
 .query-grid {
     height: 1fr;
     width: 1fr;
-    background: #11161f;
 }
 
 .pager-bar {
     height: 3;
     padding: 0 1;
     align: left middle;
-    background: #151b26;
-    border-top: solid #243044;
+    background: $surface;
+    border-top: solid $border;
 }
 
 .page-info {
     width: 1fr;
-    color: #cbd5e1;
+    color: $text-muted;
     padding: 0 1;
 }
 
@@ -231,7 +388,7 @@ Footer {
     height: 1fr;
     width: 1fr;
     border: none;
-    background: #0f141d;
+    background: $bg;
 }
 
 /* Query Tab */
@@ -243,80 +400,88 @@ Footer {
 .query-editor {
     height: 40%;
     min-height: 6;
-    border-bottom: solid #2a3447;
-    background: #0f141d;
+    border-bottom: solid $border;
+    background: $bg;
 }
 
 .query-toolbar {
     height: 3;
     padding: 0 1;
     align: left middle;
-    background: #151b26;
-    border-bottom: solid #243044;
+    background: $surface;
+    border-bottom: solid $border;
 }
 
 .query-conn-label {
-    color: #93c5fd;
+    width: auto;
+    color: $accent;
     padding: 0 1;
 }
 
 .query-status {
     width: 1fr;
-    color: #cbd5e1;
+    color: $text-muted;
     text-align: right;
     padding: 0 1;
 }
 
-.query-error {
-    display: none;
-    padding: 1 2;
-    background: #3b1219;
-    color: #fecaca;
-    border-bottom: solid #7f1d1d;
-    height: auto;
-}
-
-.query-error.visible {
-    display: block;
-}
-
+.query-error,
 .table-error {
     display: none;
     padding: 0 2;
     background: #3b1219;
-    color: #fecaca;
+    color: $danger;
+    border-bottom: solid $danger-hover;
     height: auto;
 }
 
+.query-error.visible,
 .table-error.visible {
     display: block;
 }
 
-/* Modals */
+/* Unified Modal Template (BaseModal) */
 ModalScreen {
     align: center middle;
     background: rgba(5, 8, 13, 0.72);
 }
 
 .modal-dialog {
-    width: 72;
+    width: 58;
     max-width: 92%;
     height: auto;
-    max-height: 90%;
+    max-height: 92%;
     padding: 1 2;
-    background: #182130;
-    border: solid #3b4b68;
+    background: $surface;
+    border: round $border-focus;
+}
+
+.modal-wide {
+    width: 64;
 }
 
 .modal-title {
+    width: 1fr;
     text-style: bold;
-    color: #93c5fd;
+    color: $accent;
+    padding-bottom: 1;
+    margin-bottom: 1;
+    border-bottom: solid $border;
+}
+
+.modal-meta {
+    color: $text-muted;
     margin-bottom: 1;
 }
 
 .modal-label {
-    color: #cbd5e1;
+    color: $text-muted;
     margin-top: 1;
+}
+
+#sqlite-fields,
+#server-fields {
+    height: auto;
 }
 
 .modal-field-row {
@@ -325,36 +490,43 @@ ModalScreen {
 }
 
 .modal-col {
+    height: auto;
     width: 1fr;
     margin-right: 1;
 }
 
+.modal-col-last {
+    height: auto;
+    width: 1fr;
+}
+
 .modal-preview {
-    margin-top: 1;
-    padding: 1;
-    background: #0f141d;
-    border: solid #2a3447;
+    padding: 0 1;
+    background: $bg;
+    border: round $border;
     color: #a5f3fc;
     height: auto;
 }
 
 .modal-status {
     margin-top: 1;
-    color: #cbd5e1;
+    color: $text-muted;
     height: auto;
 }
 
 .modal-status.error {
-    color: #fca5a5;
+    color: $danger;
 }
 
 .modal-status.ok {
-    color: #86efac;
+    color: $success;
 }
 
 .modal-buttons {
     margin-top: 1;
-    height: 3;
+    padding-top: 1;
+    border-top: solid $border;
+    height: auto;
     align: right middle;
 }
 
