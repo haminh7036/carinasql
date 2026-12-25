@@ -211,8 +211,9 @@ class MySQLDriver(DatabaseDriver):
             try:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, "
-                        "kcu.REFERENCED_COLUMN_NAME, rc.UPDATE_RULE, rc.DELETE_RULE "
+                        "SELECT kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, "
+                        "kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, "
+                        "rc.UPDATE_RULE, rc.DELETE_RULE "
                         "FROM information_schema.KEY_COLUMN_USAGE kcu "
                         "LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc "
                         "  ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA "
@@ -230,8 +231,9 @@ class MySQLDriver(DatabaseDriver):
                             ref_column=str(ref_col),
                             on_update=str(on_upd or ""),
                             on_delete=str(on_del or ""),
+                            ref_schema=str(ref_sch or ""),
                         )
-                        for col, ref_tbl, ref_col, on_upd, on_del in cur.fetchall()
+                        for col, ref_sch, ref_tbl, ref_col, on_upd, on_del in cur.fetchall()
                     ]
                 self._commit_after_select(conn)
                 return fks

@@ -14,6 +14,7 @@ from carinasql.config import ConnectionProfile
 from carinasql.sql_utils import (
     build_delete_statement,
     build_insert_statement,
+    build_row_update_statement,
     build_update_statement,
     placeholder_for,
     qualify_table,
@@ -53,6 +54,7 @@ class ForeignKeyInfo:
     ref_column: str
     on_update: str
     on_delete: str
+    ref_schema: str = ""
 
 
 @dataclass(slots=True)
@@ -305,6 +307,53 @@ class DatabaseDriver(ABC):
             self.dialect, self._normalize_schema(schema), table, pk_values
         )
         return self._run_write(sql, params)
+
+    def apply_staged_changes(
+        self,
+        schema: str,
+        table: str,
+        updates: list[tuple[dict[str, Any], dict[str, Any]]],
+        deletes: list[dict[str, Any]],
+    ) -> int:
+        """Apply staged UPDATE and DELETE statements atomically in one transaction."""
+        norm_schema = self._normalize_schema(schema)
+        statements: list[tuple[str, list[Any]]] = []
+        for col_updates, pk_values in updates:
+            sql, params, _ = build_row_update_statement(
+                self.dialect, norm_schema, table, col_updates, pk_values
+            )
+            statements.append((sql, params))
+        for pk_values in deletes:
+            sql, params, _ = build_delete_statement(
+                self.dialect, norm_schema, table, pk_values
+            )
+            statements.append((sql, params))
+        if not statements:
+            return 0
+
+        with self._lock:
+            conn = self._require_conn()
+            total_affected = 0
+            try:
+                for idx, (sql, params) in enumerate(statements, start=1):
+                    try:
+                        with self._cursor(conn) as cur:
+                            cur.execute(sql, params)
+                            total_affected += int(cur.rowcount) if cur.rowcount >= 0 else 0
+                    except Exception as exc:
+                        self._rollback_quietly()
+                        if len(statements) == 1:
+                            raise DatabaseError(str(exc)) from exc
+                        raise DatabaseError(
+                            f"Statement {idx}/{len(statements)}: {exc}"
+                        ) from exc
+                conn.commit()
+                return total_affected
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
 
     def execute_query(self, sql: str) -> QueryResult:
         """Execute one or more semicolon-separated SQL statements."""

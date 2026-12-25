@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any, Literal
 
 from rich.text import Text
@@ -26,7 +26,13 @@ from carinasql.db import (
     PageResult,
 )
 from carinasql.sql_complete import CompletionItem, get_filter_completions
-from carinasql.sql_utils import build_delete_statement, format_cell
+from carinasql.sql_utils import (
+    build_delete_statement,
+    build_row_update_statement,
+    format_cell,
+    format_sql_literal,
+    quote_ident,
+)
 from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
@@ -119,20 +125,29 @@ class FilterInput(Input):
 class TableTabPane(TabPane):
     """Independent workspace tab inspecting a single table or view."""
 
+    COMPONENT_CLASSES = {
+        "table--cell-modified",
+        "table--cell-deleted",
+    }
+
     BINDINGS = [
         Binding("slash", "focus_filter", "Filter"),
-        Binding("s", "sort_current_column", "Sort"),
+        Binding("s", "sort_current_column", "Sort", show=False),
         Binding("[", "prev_page", "Prev", show=False),
         Binding("]", "next_page", "Next", show=False),
         Binding("r", "reload_table", "Reload", show=False),
         Binding("c", "clear_filter", "Clear", show=False),
         Binding("i", "insert_row", "Insert", show=False),
+        Binding("ctrl+d", "duplicate_row", "Dup", show=False),
         Binding("v", "view_cell", "View", show=False),
         Binding("y", "copy_cell", "Copy", show=False),
         Binding("p", "cycle_page_size", "Page Size", show=False),
         Binding("e", "edit_cell", "Edit"),
         Binding("d", "delete_row", "Del"),
-        Binding("x", "export_csv", "CSV"),
+        Binding("g", "follow_fk", "FK"),
+        Binding("ctrl+s", "save_staged", "Save"),
+        Binding("u", "revert_staged", "Revert", show=False),
+        Binding("x", "export_csv", "CSV", show=False),
         Binding("1", "switch_subtab(0)", "Data", show=False),
         Binding("2", "switch_subtab(1)", "Columns", show=False),
         Binding("3", "switch_subtab(2)", "Indexes", show=False),
@@ -165,6 +180,7 @@ class TableTabPane(TabPane):
         sort_dir: str = "ASC",
         page: int = 1,
         on_state_changed: Callable[[], None] | None = None,
+        on_open_table: Callable[[str, str, str, str, str], None] | None = None,
     ) -> None:
         super().__init__(title, id=pane_id)
         self.pane_id = pane_id
@@ -175,6 +191,7 @@ class TableTabPane(TabPane):
         self.table_name = table_name
         self.object_type = object_type
         self._on_state_changed = on_state_changed
+        self._on_open_table = on_open_table
 
         self.page = max(1, page)
         self.page_size = page_size
@@ -186,6 +203,9 @@ class TableTabPane(TabPane):
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
         self.columns_meta: list[ColumnInfo] = []
+        self.foreign_keys_meta: list[ForeignKeyInfo] = []
+        self._staged_updates: dict[tuple[int, str], Any] = {}
+        self._staged_deletes: set[int] = set()
         self._filter_completions: list[CompletionItem] = []
         self._filter_replace_start: int = 0
 
@@ -204,11 +224,16 @@ class TableTabPane(TabPane):
                     yield Button("Clear", classes="btn-clear")
                 yield Static("", classes="table-error")
                 yield DataTable(cursor_type="cell", zebra_stripes=True, classes="data-grid")
+                with Horizontal(classes="staged-bar hidden"):
+                    yield Static("", classes="staged-info")
+                    yield Button("Save (Ctrl+S)", classes="btn-save btn-primary")
+                    yield Button("Revert (u)", classes="btn-revert")
                 with Horizontal(classes="pager-bar"):
                     yield Button("Prev", classes="btn-prev")
                     yield Static("Loading...", classes="page-info")
                     yield Button("Next", classes="btn-next")
                     yield Button("+Row", classes="btn-insert")
+                    yield Button("Dup", classes="btn-duplicate")
                     yield Button("Edit", classes="btn-edit")
                     yield Button("Del", classes="btn-delete btn-danger")
                     yield Button("Export", classes="btn-export")
@@ -351,35 +376,55 @@ class TableTabPane(TabPane):
         grid = self.query_one(".data-grid", DataTable)
         col_idx = grid.cursor_column
         if 0 <= col_idx < len(self.columns):
-            await self._toggle_sort(self.columns[col_idx])
+            col_name = self.columns[col_idx]
+            if self.has_staged_changes():
+                self._guard_staged(lambda: self._toggle_sort(col_name))
+            else:
+                await self._toggle_sort(col_name)
+
+    async def _step_page(self, delta: int) -> None:
+        total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
+        target = self.page + delta
+        if 1 <= target <= total_pages:
+            self.page = target
+            await self.load_page(recount=False)
+            self._notify_state_changed()
 
     async def action_prev_page(self) -> None:
         if self._in_text_input():
             return
         if self.page > 1:
-            self.page -= 1
-            await self.load_page(recount=False)
-            self._notify_state_changed()
+            if self.has_staged_changes():
+                self._guard_staged(lambda: self._step_page(-1))
+            else:
+                await self._step_page(-1)
 
     async def action_next_page(self) -> None:
         if self._in_text_input():
             return
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
         if self.page < total_pages:
-            self.page += 1
-            await self.load_page(recount=False)
-            self._notify_state_changed()
+            if self.has_staged_changes():
+                self._guard_staged(lambda: self._step_page(1))
+            else:
+                await self._step_page(1)
 
     async def action_reload_table(self) -> None:
         if self._in_text_input():
             return
-        await self.reload_all()
+        if self.has_staged_changes():
+            self._guard_staged(self.reload_all)
+        else:
+            await self.reload_all()
 
     async def action_clear_filter(self) -> None:
         if self._in_text_input():
             return
         if self.where_clause:
-            await self.apply_filter("")
+            if self.has_staged_changes():
+                self._guard_staged(lambda: self.apply_filter(""))
+            else:
+                await self.apply_filter("")
 
     def action_edit_cell(self) -> None:
         if self._in_text_input():
@@ -391,6 +436,75 @@ class TableTabPane(TabPane):
             return
         self.open_insert_row()
 
+    def action_duplicate_row(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_duplicate_selected_row()
+
+    def action_save_staged(self) -> None:
+        if self._in_text_input():
+            return
+        self.open_save_staged_changes()
+
+    def action_revert_staged(self) -> None:
+        if self._in_text_input():
+            return
+        self.revert_staged_changes()
+
+    async def action_follow_fk(self) -> None:
+        if self._in_text_input() or self._on_open_table is None:
+            return
+        subtabs = self.query_one(".table-subtabs", TabbedContent)
+        if subtabs.active == self._subtab_id("tab-fks"):
+            fk_grid = self.query_one(".fk-grid", DataTable)
+            row_idx = fk_grid.cursor_row
+            if 0 <= row_idx < len(self.foreign_keys_meta):
+                fk = self.foreign_keys_meta[row_idx]
+                self._on_open_table(
+                    self.connection_id,
+                    self.database,
+                    fk.ref_schema or self.schema,
+                    fk.ref_table,
+                    "",
+                )
+            return
+        if subtabs.active != self._subtab_id("tab-data") or not self.raw_rows:
+            return
+        grid = self.query_one(".data-grid", DataTable)
+        row_idx = grid.cursor_row
+        col_idx = grid.cursor_column
+        if not (0 <= row_idx < len(self.raw_rows) and 0 <= col_idx < len(self.columns)):
+            return
+        col_name = self.columns[col_idx]
+        fk = next((f for f in self.foreign_keys_meta if f.column == col_name), None)
+        if fk is None:
+            self.notify(f"Column '{col_name}' has no foreign key.", severity="warning")
+            return
+        value = self._effective_cell_value(row_idx, col_name)
+        if value is None:
+            self.notify(f"Cannot follow NULL foreign key '{col_name}'.", severity="warning")
+            return
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            self.notify(f"Cannot follow binary foreign key '{col_name}'.", severity="warning")
+            return
+        ref_schema = fk.ref_schema or self.schema
+        ref_col = fk.ref_column
+        if not ref_col:
+            try:
+                ref_cols = await asyncio.to_thread(self.driver.get_columns, ref_schema, fk.ref_table)
+            except DatabaseError as exc:
+                self.notify(f"Could not inspect '{fk.ref_table}': {exc}", severity="error")
+                return
+            ref_col = next((c.name for c in ref_cols if c.is_primary_key), "")
+            if not ref_col:
+                self.notify(
+                    f"Could not determine referenced column on '{fk.ref_table}'.",
+                    severity="warning",
+                )
+                return
+        where = f"{quote_ident(ref_col, self.driver.dialect)} = {format_sql_literal(value)}"
+        self._on_open_table(self.connection_id, self.database, ref_schema, fk.ref_table, where)
+
     def action_view_cell(self) -> None:
         if self._in_text_input():
             return
@@ -401,9 +515,7 @@ class TableTabPane(TabPane):
             return
         self.copy_selected_cell()
 
-    async def action_cycle_page_size(self) -> None:
-        if self._in_text_input():
-            return
+    async def _cycle_page_size_now(self) -> None:
         try:
             idx = PAGE_SIZES.index(self.page_size)
             self.page_size = PAGE_SIZES[(idx + 1) % len(PAGE_SIZES)]
@@ -413,10 +525,18 @@ class TableTabPane(TabPane):
         await self.load_page(recount=False)
         self._notify_state_changed()
 
+    async def action_cycle_page_size(self) -> None:
+        if self._in_text_input():
+            return
+        if self.has_staged_changes():
+            self._guard_staged(self._cycle_page_size_now)
+        else:
+            await self._cycle_page_size_now()
+
     def action_delete_row(self) -> None:
         if self._in_text_input():
             return
-        self.open_delete_selected_row()
+        self.toggle_delete_selected_row()
 
     def action_export_csv(self) -> None:
         if self._in_text_input():
@@ -442,11 +562,11 @@ class TableTabPane(TabPane):
             elif event.key == "ctrl+l":
                 event.stop()
                 event.prevent_default()
-                self.run_worker(self._clear_filter_and_focus_grid(), exclusive=False)
+                self._guard_staged(self._clear_filter_and_focus_grid)
             elif event.key in ("f5", "ctrl+r"):
                 event.stop()
                 event.prevent_default()
-                self.run_worker(self._submit_filter_from_input(), exclusive=False)
+                self._guard_staged(self._submit_filter_from_input)
 
     async def _clear_filter_and_focus_grid(self) -> None:
         await self.apply_filter("")
@@ -491,6 +611,7 @@ class TableTabPane(TabPane):
         self.raw_rows = result.rows
         self.total_rows = result.total_rows
         self.page = result.page
+        self._clear_staged_state()
 
         grid = self.query_one(".data-grid", DataTable)
         grid.clear(columns=True)
@@ -501,7 +622,11 @@ class TableTabPane(TabPane):
                 label = f"{col} {arrow}"
             grid.add_column(label, key=col)
         for idx, row in enumerate(result.rows):
-            grid.add_row(*(format_cell(v) for v in row), key=str(idx))
+            cells = [
+                self._format_grid_cell(idx, col, val, col_idx)
+                for col_idx, (col, val) in enumerate(zip(result.columns, row))
+            ]
+            grid.add_row(*cells, key=str(idx))
 
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
         sort_suffix = f" | {self.sort_col} {self.sort_dir}" if self.sort_col else ""
@@ -526,6 +651,7 @@ class TableTabPane(TabPane):
             return
 
         self.columns_meta = cols
+        self.foreign_keys_meta = fks
         self._render_columns(cols)
         self._render_indexes(idxs)
         self._render_fks(fks)
@@ -556,7 +682,12 @@ class TableTabPane(TabPane):
         grid.clear(columns=True)
         grid.add_columns("Column", "Ref Table", "Ref Column", "On Update", "On Delete")
         for fk in fks:
-            grid.add_row(fk.column, fk.ref_table, fk.ref_column, fk.on_update, fk.on_delete)
+            ref_label = (
+                f"{fk.ref_schema}.{fk.ref_table}"
+                if fk.ref_schema and fk.ref_schema != self.schema
+                else fk.ref_table
+            )
+            grid.add_row(fk.column, ref_label, fk.ref_column, fk.on_update, fk.on_delete)
 
     def _pk_columns(self) -> list[str]:
         return [c.name for c in self.columns_meta if c.is_primary_key]
@@ -586,6 +717,111 @@ class TableTabPane(TabPane):
             return False
         return True
 
+    def has_staged_changes(self) -> bool:
+        return bool(self._staged_updates or self._staged_deletes)
+
+    def _staged_counts(self) -> tuple[int, int]:
+        edits = sum(1 for row_idx, _ in self._staged_updates if row_idx not in self._staged_deletes)
+        return edits, len(self._staged_deletes)
+
+    def _staged_summary_text(self) -> str:
+        edits, deletes = self._staged_counts()
+        parts: list[str] = []
+        if edits:
+            parts.append(f"{edits} cell edit(s)")
+        if deletes:
+            parts.append(f"{deletes} row delete(s)")
+        return ", ".join(parts)
+
+    def _clear_staged_state(self) -> None:
+        self._staged_updates.clear()
+        self._staged_deletes.clear()
+        self._update_staged_bar()
+
+    def _update_staged_bar(self) -> None:
+        bar = self.query_one(".staged-bar", Horizontal)
+        info = self.query_one(".staged-info", Static)
+        if not self.has_staged_changes():
+            bar.add_class("hidden")
+            info.update("")
+            return
+        bar.remove_class("hidden")
+        info.update(Text(f"Staged: {self._staged_summary_text()}"))
+
+    def _effective_cell_value(self, row_idx: int, col_name: str) -> Any:
+        key = (row_idx, col_name)
+        if key in self._staged_updates:
+            return self._staged_updates[key]
+        return self.raw_rows[row_idx][self.columns.index(col_name)]
+
+    @staticmethod
+    def _same_value(orig: Any, new_val: Any) -> bool:
+        if orig is None and new_val is None:
+            return True
+        if orig is None or new_val is None:
+            return False
+        return str(orig) == str(new_val)
+
+    def _format_grid_cell(self, row_idx: int, col_name: str, raw_value: Any, col_idx: int) -> Text:
+        if row_idx in self._staged_deletes:
+            val = self._staged_updates.get((row_idx, col_name), raw_value)
+            prefix = "- " if col_idx == 0 else ""
+            style = self.get_component_rich_style("table--cell-deleted", partial=True)
+            return Text(f"{prefix}{format_cell(val)}", style=style)
+        if (row_idx, col_name) in self._staged_updates:
+            style = self.get_component_rich_style("table--cell-modified", partial=True)
+            return Text(f"* {format_cell(self._staged_updates[(row_idx, col_name)])}", style=style)
+        return Text(format_cell(raw_value))
+
+    def _refresh_grid_cell(self, row_idx: int, col_idx: int) -> None:
+        if not (0 <= row_idx < len(self.raw_rows) and 0 <= col_idx < len(self.columns)):
+            return
+        col_name = self.columns[col_idx]
+        grid = self.query_one(".data-grid", DataTable)
+        grid.update_cell(
+            str(row_idx),
+            col_name,
+            self._format_grid_cell(row_idx, col_name, self.raw_rows[row_idx][col_idx], col_idx),
+            update_width=True,
+        )
+
+    def _refresh_grid_row(self, row_idx: int) -> None:
+        if not (0 <= row_idx < len(self.raw_rows)):
+            return
+        for col_idx in range(len(self.columns)):
+            self._refresh_grid_cell(row_idx, col_idx)
+
+    def _guard_staged(self, action: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        if not self.has_staged_changes():
+            self.run_worker(action(), exclusive=False)
+            return
+
+        def _on_confirm(confirmed: bool | None) -> None:
+            if not confirmed:
+                return
+            self._clear_staged_state()
+            self.run_worker(action(), exclusive=False)
+
+        self.app.push_screen(
+            ConfirmSqlModal(
+                "Unsaved Changes",
+                f"Discard staged changes ({self._staged_summary_text()})?",
+                confirm_label="Discard",
+            ),
+            _on_confirm,
+        )
+
+    def request_apply_filter(self, where_clause: str) -> None:
+        subtabs = self.query_one(".table-subtabs", TabbedContent)
+        subtabs.active = self._subtab_id("tab-data")
+
+        async def _apply_and_focus() -> None:
+            ok = await self.apply_filter(where_clause)
+            if ok:
+                self.query_one(".data-grid", DataTable).focus()
+
+        self._guard_staged(_apply_and_focus)
+
     def open_edit_selected_cell(self) -> None:
         if not self._ensure_editable() or not self.raw_rows:
             return
@@ -594,13 +830,19 @@ class TableTabPane(TabPane):
         col_idx = grid.cursor_column
         if row_idx < 0 or row_idx >= len(self.raw_rows) or col_idx < 0 or col_idx >= len(self.columns):
             return
+        if row_idx in self._staged_deletes:
+            self.notify(
+                "Row is marked for deletion; press d to unmark or u to revert.",
+                severity="warning",
+            )
+            return
         pk_vals = self._extract_pk_values(row_idx)
         if not pk_vals:
             self.notify("Could not resolve primary key for selected row.", severity="warning")
             return
         col_name = self.columns[col_idx]
         col_info = next((c for c in self.columns_meta if c.name == col_name), None)
-        current_value = self.raw_rows[row_idx][col_idx]
+        current_value = self._effective_cell_value(row_idx, col_name)
 
         def _on_edit_done(result: tuple[bool, Any] | None) -> None:
             if result is None:
@@ -608,10 +850,13 @@ class TableTabPane(TabPane):
             confirmed, new_value = result
             if not confirmed:
                 return
-            self.run_worker(
-                self._apply_cell_update(col_name, new_value, pk_vals),
-                exclusive=False,
-            )
+            orig_value = self.raw_rows[row_idx][col_idx]
+            if self._same_value(orig_value, new_value):
+                self._staged_updates.pop((row_idx, col_name), None)
+            else:
+                self._staged_updates[(row_idx, col_name)] = new_value
+            self._refresh_grid_cell(row_idx, col_idx)
+            self._update_staged_bar()
 
         self.app.push_screen(
             EditCellModal(
@@ -627,70 +872,120 @@ class TableTabPane(TabPane):
             _on_edit_done,
         )
 
-    async def _apply_cell_update(
-        self,
-        column: str,
-        new_value: Any,
-        pk_values: dict[str, Any],
-    ) -> None:
-        try:
-            affected = await asyncio.to_thread(
-                self.driver.update_cell,
-                self.schema,
-                self.table_name,
-                column,
-                new_value,
-                pk_values,
-            )
-        except DatabaseError as exc:
-            self.notify(f"Update failed: {exc}", severity="error")
-            return
-        self.notify(f"Updated {affected} row(s).")
-        await self.load_page()
-
-    def open_delete_selected_row(self) -> None:
+    def toggle_delete_selected_row(self) -> None:
         if not self._ensure_editable() or not self.raw_rows:
             return
         grid = self.query_one(".data-grid", DataTable)
-        pk_vals = self._extract_pk_values(grid.cursor_row)
-        if not pk_vals:
+        row_idx = grid.cursor_row
+        if not (0 <= row_idx < len(self.raw_rows)):
+            return
+        if not self._extract_pk_values(row_idx):
             self.notify("Could not resolve primary key for selected row.", severity="warning")
             return
-        _, _, preview = build_delete_statement(
-            self.driver.dialect, self.schema, self.table_name, pk_vals
+        if row_idx in self._staged_deletes:
+            self._staged_deletes.remove(row_idx)
+        else:
+            self._staged_deletes.add(row_idx)
+        self._refresh_grid_row(row_idx)
+        self._update_staged_bar()
+
+    def _build_staged_batch(
+        self,
+    ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[dict[str, Any]], str]:
+        updates_batch: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        deletes_batch: list[dict[str, Any]] = []
+        previews: list[str] = []
+
+        modified_rows = sorted(
+            {row_idx for row_idx, _ in self._staged_updates if row_idx not in self._staged_deletes}
         )
+        for row_idx in modified_rows:
+            pk_vals = self._extract_pk_values(row_idx)
+            if not pk_vals:
+                continue
+            col_updates = {
+                col: self._staged_updates[(row_idx, col)]
+                for col in self.columns
+                if (row_idx, col) in self._staged_updates
+            }
+            if not col_updates:
+                continue
+            updates_batch.append((col_updates, pk_vals))
+            _, _, preview = build_row_update_statement(
+                self.driver.dialect, self.schema, self.table_name, col_updates, pk_vals
+            )
+            previews.append(preview)
+
+        for row_idx in sorted(self._staged_deletes):
+            pk_vals = self._extract_pk_values(row_idx)
+            if not pk_vals:
+                continue
+            deletes_batch.append(pk_vals)
+            _, _, preview = build_delete_statement(
+                self.driver.dialect, self.schema, self.table_name, pk_vals
+            )
+            previews.append(preview)
+
+        return updates_batch, deletes_batch, "\n".join(previews)
+
+    def open_save_staged_changes(self) -> None:
+        if not self.has_staged_changes():
+            self.notify("No staged changes to save.")
+            return
+        updates_batch, deletes_batch, preview = self._build_staged_batch()
+        total_stmts = len(updates_batch) + len(deletes_batch)
+        if total_stmts == 0:
+            self._clear_staged_state()
+            return
 
         def _on_confirm(confirmed: bool | None) -> None:
             if confirmed:
-                self.run_worker(self._apply_row_delete(pk_vals), exclusive=False)
+                self.run_worker(
+                    self._commit_staged_changes(updates_batch, deletes_batch),
+                    exclusive=False,
+                )
 
         self.app.push_screen(
-            ConfirmSqlModal("Confirm Row Delete", preview, confirm_label="Delete"),
+            ConfirmSqlModal(
+                f"Save {total_stmts} Statement(s)",
+                preview,
+                confirm_label="Commit",
+                confirm_classes="btn-danger" if deletes_batch else "btn-primary",
+            ),
             _on_confirm,
         )
 
-    async def _apply_row_delete(self, pk_values: dict[str, Any]) -> None:
+    async def _commit_staged_changes(
+        self,
+        updates_batch: list[tuple[dict[str, Any], dict[str, Any]]],
+        deletes_batch: list[dict[str, Any]],
+    ) -> None:
         try:
             affected = await asyncio.to_thread(
-                self.driver.delete_row,
+                self.driver.apply_staged_changes,
                 self.schema,
                 self.table_name,
-                pk_values,
+                updates_batch,
+                deletes_batch,
             )
         except DatabaseError as exc:
-            self.notify(f"Delete failed: {exc}", severity="error")
+            self.notify(f"Save failed (rolled back): {exc}", severity="error")
             return
-        self.notify(f"Deleted {affected} row(s).")
+        self._clear_staged_state()
+        self.notify(f"Committed {affected} row(s).")
         await self.load_page()
 
-    def open_insert_row(self) -> None:
-        if self.object_type == "view":
-            self.notify("Views are read-only.", severity="warning")
+    def revert_staged_changes(self) -> None:
+        if not self.has_staged_changes():
+            self.notify("No staged changes to revert.")
             return
-        if not self.columns_meta:
-            self.notify("Column metadata not loaded yet.", severity="warning")
-            return
+        affected_rows = {row_idx for row_idx, _ in self._staged_updates} | set(self._staged_deletes)
+        self._clear_staged_state()
+        for row_idx in sorted(affected_rows):
+            self._refresh_grid_row(row_idx)
+        self.notify("Reverted staged changes.")
 
+    def _open_insert_row_now(self) -> None:
         def _on_submit(values: dict[str, Any] | None) -> None:
             if values is not None:
                 self.run_worker(self._apply_row_insert(values), exclusive=False)
@@ -704,6 +999,74 @@ class TableTabPane(TabPane):
             ),
             _on_submit,
         )
+
+    def open_insert_row(self) -> None:
+        if self.object_type == "view":
+            self.notify("Views are read-only.", severity="warning")
+            return
+        if not self.columns_meta:
+            self.notify("Column metadata not loaded yet.", severity="warning")
+            return
+        if self.has_staged_changes():
+            async def _open() -> None:
+                self._open_insert_row_now()
+
+            self._guard_staged(_open)
+            return
+        self._open_insert_row_now()
+
+    def _open_duplicate_row_now(self, initial_values: dict[str, Any]) -> None:
+        def _on_submit(values: dict[str, Any] | None) -> None:
+            if values is not None:
+                self.run_worker(self._apply_row_insert(values), exclusive=False)
+
+        self.app.push_screen(
+            InsertRowModal(
+                dialect=self.driver.dialect,
+                schema=self.schema,
+                table=self.table_name,
+                columns=self.columns_meta,
+                initial_values=initial_values,
+                title=f"Duplicate Row: {self.table_name}",
+            ),
+            _on_submit,
+        )
+
+    def open_duplicate_selected_row(self) -> None:
+        if self.object_type == "view":
+            self.notify("Views are read-only.", severity="warning")
+            return
+        if not self.columns_meta:
+            self.notify("Column metadata not loaded yet.", severity="warning")
+            return
+        if not self.raw_rows:
+            return
+        grid = self.query_one(".data-grid", DataTable)
+        row_idx = grid.cursor_row
+        if not (0 <= row_idx < len(self.raw_rows)):
+            return
+        pk_cols = set(self._pk_columns())
+        initial_values: dict[str, Any] = {}
+        skipped_binary = False
+        for col in self.columns_meta:
+            if col.is_primary_key or col.name in pk_cols or col.name not in self.columns:
+                continue
+            val = self._effective_cell_value(row_idx, col.name)
+            if val is None:
+                continue
+            if isinstance(val, (bytes, bytearray, memoryview)):
+                skipped_binary = True
+                continue
+            initial_values[col.name] = val
+        if skipped_binary:
+            self.notify("Skipped binary column(s) while duplicating row.", severity="warning")
+        if self.has_staged_changes():
+            async def _open() -> None:
+                self._open_duplicate_row_now(initial_values)
+
+            self._guard_staged(_open)
+            return
+        self._open_duplicate_row_now(initial_values)
 
     async def _apply_row_insert(self, values: dict[str, Any]) -> None:
         try:
@@ -720,9 +1083,14 @@ class TableTabPane(TabPane):
         await self.load_page()
 
     def _selected_cell(self) -> tuple[str, Any] | None:
-        return selected_grid_cell(
+        cell = selected_grid_cell(
             self.query_one(".data-grid", DataTable), self.columns, self.raw_rows
         )
+        if cell is None:
+            return None
+        row_idx = self.query_one(".data-grid", DataTable).cursor_row
+        col_name = cell[0]
+        return col_name, self._effective_cell_value(row_idx, col_name)
 
     def open_view_selected_cell(self) -> None:
         cell = self._selected_cell()
@@ -763,40 +1131,60 @@ class TableTabPane(TabPane):
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.has_class("filter-input"):
-            ok = await self.apply_filter(event.value)
-            if ok:
-                self.query_one(".data-grid", DataTable).focus()
+            if self.has_staged_changes():
+                self._guard_staged(self._submit_filter_from_input)
+            else:
+                await self._submit_filter_from_input()
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         btn = event.button
         if btn.has_class("btn-apply"):
-            await self.apply_filter(self.query_one(".filter-input", Input).value)
+            value = self.query_one(".filter-input", Input).value
+            if self.has_staged_changes():
+                self._guard_staged(lambda: self.apply_filter(value))
+            else:
+                await self.apply_filter(value)
         elif btn.has_class("btn-clear"):
-            await self.apply_filter("")
+            if self.has_staged_changes():
+                self._guard_staged(lambda: self.apply_filter(""))
+            else:
+                await self.apply_filter("")
         elif btn.has_class("btn-prev"):
             if self.page > 1:
-                self.page -= 1
-                await self.load_page(recount=False)
-                self._notify_state_changed()
+                if self.has_staged_changes():
+                    self._guard_staged(lambda: self._step_page(-1))
+                else:
+                    await self._step_page(-1)
         elif btn.has_class("btn-next"):
             total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
             if self.page < total_pages:
-                self.page += 1
-                await self.load_page(recount=False)
-                self._notify_state_changed()
+                if self.has_staged_changes():
+                    self._guard_staged(lambda: self._step_page(1))
+                else:
+                    await self._step_page(1)
         elif btn.has_class("btn-insert"):
             self.open_insert_row()
+        elif btn.has_class("btn-duplicate"):
+            self.open_duplicate_selected_row()
         elif btn.has_class("btn-edit"):
             self.open_edit_selected_cell()
         elif btn.has_class("btn-delete"):
-            self.open_delete_selected_row()
+            self.toggle_delete_selected_row()
+        elif btn.has_class("btn-save"):
+            self.open_save_staged_changes()
+        elif btn.has_class("btn-revert"):
+            self.revert_staged_changes()
         elif btn.has_class("btn-export"):
             self.open_export_csv()
 
     async def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
         if not event.data_table.has_class("data-grid"):
             return
-        await self._toggle_sort(str(event.column_key.value))
+        col_name = str(event.column_key.value)
+        if self.has_staged_changes():
+            self._guard_staged(lambda: self._toggle_sort(col_name))
+        else:
+            await self._toggle_sort(col_name)
 
     def on_data_table_cell_selected(self, event: DataTable.CellSelected) -> None:
         if event.data_table.has_class("data-grid"):

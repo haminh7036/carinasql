@@ -35,7 +35,10 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         assert any(ix.name == "idx_orders_customer_status" for ix in idxs)
 
         fks = driver.get_foreign_keys("main", "orders")
-        assert any(fk.ref_table == "customers" and fk.column == "customer_id" for fk in fks)
+        assert any(
+            fk.ref_schema == "main" and fk.ref_table == "customers" and fk.column == "customer_id"
+            for fk in fks
+        )
 
         ddl = driver.get_ddl("main", "orders")
         assert "CREATE TABLE" in ddl
@@ -120,6 +123,54 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         assert (
             driver.execute_query("SELECT name FROM customers WHERE id = 1").rows[0][0]
             == "An Nguyen"
+        )
+
+        # apply_staged_changes commits multi-column UPDATE and DELETE atomically
+        assert driver.apply_staged_changes("main", "customers", [], []) == 0
+        driver.insert_row(
+            "main",
+            "customers",
+            {
+                "name": "Temp Stage",
+                "email": "temp.stage@example.com",
+                "country": "VN",
+                "created_at": "2026-06-04",
+            },
+        )
+        temp_stage_id = driver.execute_query(
+            "SELECT id FROM customers WHERE email = 'temp.stage@example.com'"
+        ).rows[0][0]
+        affected = driver.apply_staged_changes(
+            "main",
+            "customers",
+            [({"name": "An Staged", "country": "SG"}, {"id": 1})],
+            [{"id": temp_stage_id}],
+        )
+        assert affected == 2
+        assert driver.execute_query("SELECT name, country FROM customers WHERE id = 1").rows == [
+            ("An Staged", "SG")
+        ]
+        assert (
+            driver.execute_query(
+                "SELECT id FROM customers WHERE email = 'temp.stage@example.com'"
+            ).rows
+            == []
+        )
+
+        # apply_staged_changes rolls back earlier UPDATE when a later statement fails
+        with pytest.raises(DatabaseError, match="Statement 2/2"):
+            driver.apply_staged_changes(
+                "main",
+                "customers",
+                [
+                    ({"name": "ShouldRollback"}, {"id": 1}),
+                    ({"email": "an.nguyen@example.com"}, {"id": 2}),
+                ],
+                [],
+            )
+        assert (
+            driver.execute_query("SELECT name FROM customers WHERE id = 1").rows[0][0]
+            == "An Staged"
         )
 
         # Invalid SQL raises DatabaseError

@@ -16,6 +16,8 @@ $danger: #fca5a5;
 $danger-bg: #5c1d24;
 $danger-hover: #7f1d1d;
 $success: #86efac;
+$warning: #fbbf24;
+$warning-bg: #2b2210;
 
 Screen {
     background: $bg;
@@ -355,10 +357,49 @@ DataTable > .datatable--header-hover {
     background: $bg;
 }
 
-.filter-bar Button,
-.pager-bar Button {
+.filter-bar Button {
     margin-right: 1;
     padding: 0 1;
+    min-width: 0;
+}
+
+.pager-bar Button,
+.pager-bar Button.-style-default,
+.pager-bar Button.-style-flat {
+    margin-right: 1;
+    padding: 0;
+    min-width: 0;
+}
+
+TableTabPane > .table--cell-modified {
+    color: $warning;
+    text-style: bold;
+}
+
+TableTabPane > .table--cell-deleted {
+    color: $danger;
+    text-style: strike;
+}
+
+.staged-bar {
+    height: 3;
+    padding: 0 1;
+    align: left middle;
+    background: $warning-bg;
+    border-top: solid $warning;
+}
+
+.staged-info {
+    width: 1fr;
+    color: $warning;
+    padding: 0 1;
+}
+
+.staged-bar Button,
+.staged-bar Button.-style-default,
+.staged-bar Button.-style-flat {
+    margin-left: 1;
+    padding: 0;
     min-width: 0;
 }
 
@@ -526,6 +567,9 @@ ModalScreen {
     border: round $border;
     color: #a5f3fc;
     height: auto;
+    max-height: 16;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
 }
 
 .modal-status {

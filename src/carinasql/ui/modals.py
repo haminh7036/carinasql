@@ -331,7 +331,7 @@ class EditCellModal(BaseModal[tuple[bool, Any] | None]):
 
     def compose_buttons(self) -> ComposeResult:
         yield Button("Cancel", id="btn-edit-cancel")
-        yield Button("Apply", id="btn-edit-apply", classes="btn-primary")
+        yield Button("Stage", id="btn-edit-apply", classes="btn-primary")
 
     def on_mount(self) -> None:
         self._refresh_preview()
@@ -379,17 +379,25 @@ class EditCellModal(BaseModal[tuple[bool, Any] | None]):
 class ConfirmSqlModal(BaseModal[bool]):
     """Confirmation dialog displaying the exact SQL statement to execute."""
 
-    def __init__(self, title: str, sql_preview: str, confirm_label: str = "Execute") -> None:
+    def __init__(
+        self,
+        title: str,
+        sql_preview: str,
+        confirm_label: str = "Execute",
+        *,
+        confirm_classes: str = "btn-danger",
+    ) -> None:
         super().__init__(title)
         self._sql_preview = sql_preview
         self._confirm_label = confirm_label
+        self._confirm_classes = confirm_classes
 
     def compose_body(self) -> ComposeResult:
         yield Static(Text(self._sql_preview), classes="modal-preview")
 
     def compose_buttons(self) -> ComposeResult:
         yield Button("Cancel", id="btn-confirm-cancel")
-        yield Button(self._confirm_label, id="btn-confirm-ok", classes="btn-danger")
+        yield Button(self._confirm_label, id="btn-confirm-ok", classes=self._confirm_classes)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "btn-confirm-ok")
@@ -597,12 +605,15 @@ class InsertRowModal(BaseModal[dict[str, Any] | None]):
         schema: str,
         table: str,
         columns: list[ColumnInfo],
+        initial_values: dict[str, Any] | None = None,
+        title: str | None = None,
     ) -> None:
-        super().__init__(f"Insert Row: {table}")
+        super().__init__(title or f"Insert Row: {table}")
         self._dialect = dialect
         self._schema = schema
         self._table = table
         self._columns = columns
+        self._initial_values = dict(initial_values) if initial_values else {}
 
     def compose_body(self) -> ComposeResult:
         with Vertical(id="insert-fields"):
@@ -620,7 +631,12 @@ class InsertRowModal(BaseModal[dict[str, Any] | None]):
                     if (col.is_primary_key or col.default is not None)
                     else ("NULL if empty" if col.nullable else "required")
                 )
-                yield Input(placeholder=placeholder, id=f"ins-col-{idx}")
+                raw = self._initial_values.get(col.name)
+                yield Input(
+                    value="" if raw is None else str(raw),
+                    placeholder=placeholder,
+                    id=f"ins-col-{idx}",
+                )
         yield Label("SQL Preview", classes="modal-label")
         yield Static("", id="insert-preview", classes="modal-preview")
 
@@ -631,7 +647,13 @@ class InsertRowModal(BaseModal[dict[str, Any] | None]):
     def on_mount(self) -> None:
         self._refresh_preview()
         if self._columns:
-            self.query_one("#ins-col-0", Input).focus()
+            focus_idx = 0
+            if self._initial_values:
+                focus_idx = next(
+                    (i for i, col in enumerate(self._columns) if not col.is_primary_key),
+                    0,
+                )
+            self.query_one(f"#ins-col-{focus_idx}", Input).focus()
             self.call_after_refresh(
                 lambda: self.query_one("#insert-fields", Vertical).scroll_home(animate=False)
             )

@@ -249,7 +249,7 @@ class PostgresDriver(DatabaseDriver):
             try:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT kcu.column_name, ccu.table_name, ccu.column_name, "
+                        "SELECT kcu.column_name, ccu.table_schema, ccu.table_name, ccu.column_name, "
                         "rc.update_rule, rc.delete_rule "
                         "FROM information_schema.table_constraints tc "
                         "JOIN information_schema.key_column_usage kcu "
@@ -273,8 +273,9 @@ class PostgresDriver(DatabaseDriver):
                             ref_column=str(ref_col),
                             on_update=str(on_upd),
                             on_delete=str(on_del),
+                            ref_schema=str(ref_sch),
                         )
-                        for col, ref_tbl, ref_col, on_upd, on_del in cur.fetchall()
+                        for col, ref_sch, ref_tbl, ref_col, on_upd, on_del in cur.fetchall()
                     ]
                 self._commit_after_select(conn)
                 return fks

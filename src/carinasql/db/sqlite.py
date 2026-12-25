@@ -129,6 +129,7 @@ class SQLiteDriver(DatabaseDriver):
             q_schema = quote_ident(self._normalize_schema(schema), self.dialect)
             q_table = quote_ident(table, self.dialect)
             try:
+                norm_schema = self._normalize_schema(schema)
                 rows = conn.execute(f"PRAGMA {q_schema}.foreign_key_list({q_table})").fetchall()
                 return [
                     ForeignKeyInfo(
@@ -137,6 +138,7 @@ class SQLiteDriver(DatabaseDriver):
                         ref_column=str(row[4] or ""),
                         on_update=str(row[5] or ""),
                         on_delete=str(row[6] or ""),
+                        ref_schema=norm_schema,
                     )
                     for row in rows
                 ]

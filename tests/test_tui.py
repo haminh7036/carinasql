@@ -147,12 +147,30 @@ async def test_inline_cell_edit_persists_to_sqlite(tmp_path: Path) -> None:
         pane.open_edit_selected_cell()
         await pilot.pause(0.2)
         assert isinstance(app.screen, EditCellModal)
+        assert str(app.screen.query_one("#btn-edit-apply", Button).label) == "Stage"
 
         edit_input = app.screen.query_one("#edit-cell-input", Input)
         edit_input.value = "An Updated"
         await pilot.click("#btn-edit-apply")
+        await pilot.pause(0.2)
+
+        # Edit is staged in memory; database stays unchanged until Save is confirmed
+        assert pane.has_staged_changes() is True
+        assert not pane.query_one(".staged-bar").has_class("hidden")
+        check_before = app.drivers[conn_id].execute_query("SELECT name FROM customers WHERE id = 1")
+        assert check_before.rows == [("An Nguyen",)]
+
+        await pilot.press("ctrl+s")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        preview = str(app.screen.query_one(".modal-preview").render())
+        assert 'UPDATE "main"."customers"' in preview
+        assert "An Updated" in preview
+        await pilot.click("#btn-confirm-ok")
         await pilot.pause(0.3)
 
+        assert pane.has_staged_changes() is False
+        assert pane.query_one(".staged-bar").has_class("hidden")
         check = app.drivers[conn_id].execute_query("SELECT name FROM customers WHERE id = 1")
         assert check.rows == [("An Updated",)]
 
@@ -976,3 +994,206 @@ async def test_postgres_multi_database_workspace_restore(tmp_path: Path) -> None
             assert q_pane.database == "postgres"
             assert q_pane.current_sql() == "SELECT 2"
             assert workspace.active == q_pane.pane_id
+
+
+async def test_staged_batch_edits_deletes_revert_and_rollback(tmp_path: Path) -> None:
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.2)
+        conn_id = next(iter(app.drivers.keys()))
+        # Insert an unreferenced customer row so DELETE is not blocked by FK RESTRICT
+        app.drivers[conn_id].insert_row(
+            "main",
+            "customers",
+            {
+                "name": "Temp Row",
+                "email": "temp.row@example.com",
+                "country": "VN",
+                "created_at": "2026-07-10",
+            },
+        )
+        await app.open_table_tab(conn_id, "main", "customers", "table")
+        await pilot.pause(0.3)
+
+        pane = app.query_one(TableTabPane)
+        grid = pane.query_one(".data-grid", DataTable)
+        staged_bar = pane.query_one(".staged-bar")
+        assert staged_bar.has_class("hidden")
+
+        # Stage 2 column edits on row 0 + 1 row delete on row 10, then revert with 'u'
+        grid.move_cursor(row=0, column=1)
+        pane.open_edit_selected_cell()
+        await pilot.pause(0.15)
+        app.screen.query_one("#edit-cell-input", Input).value = "An Batch"
+        await pilot.click("#btn-edit-apply")
+        await pilot.pause(0.1)
+
+        grid.move_cursor(row=0, column=3)
+        pane.open_edit_selected_cell()
+        await pilot.pause(0.15)
+        app.screen.query_one("#edit-cell-input", Input).value = "SG"
+        await pilot.click("#btn-edit-apply")
+        await pilot.pause(0.1)
+
+        grid.move_cursor(row=10, column=0)
+        await pilot.press("d")
+        await pilot.pause(0.1)
+        assert not staged_bar.has_class("hidden")
+        assert "2 cell edit(s), 1 row delete(s)" in str(pane.query_one(".staged-info").render())
+        assert str(grid.get_cell_at((0, 1))).startswith("* ")
+        assert str(grid.get_cell_at((10, 0))).startswith("- ")
+
+        await pilot.press("u")
+        await pilot.pause(0.15)
+        assert staged_bar.has_class("hidden")
+        assert pane.has_staged_changes() is False
+        assert str(grid.get_cell_at((0, 1))) == "An Nguyen"
+        assert str(grid.get_cell_at((10, 0))) == "11"
+
+        # Re-stage 2 edits on row 0 + delete on row 10, verify combined UPDATE + DELETE preview and commit
+        grid.move_cursor(row=0, column=1)
+        pane.open_edit_selected_cell()
+        await pilot.pause(0.15)
+        app.screen.query_one("#edit-cell-input", Input).value = "An Batch"
+        await pilot.click("#btn-edit-apply")
+        await pilot.pause(0.1)
+
+        grid.move_cursor(row=0, column=3)
+        pane.open_edit_selected_cell()
+        await pilot.pause(0.15)
+        app.screen.query_one("#edit-cell-input", Input).value = "SG"
+        await pilot.click("#btn-edit-apply")
+        await pilot.pause(0.1)
+
+        grid.move_cursor(row=10, column=0)
+        await pilot.press("d")
+        await pilot.pause(0.1)
+
+        await pilot.press("ctrl+s")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        preview = str(app.screen.query_one(".modal-preview").render())
+        assert preview.count("UPDATE ") == 1
+        assert '"name" = \'An Batch\', "country" = \'SG\'' in preview
+        assert 'DELETE FROM "main"."customers" WHERE "id" = 11;' in preview
+        await pilot.click("#btn-confirm-ok")
+        await pilot.pause(0.3)
+
+        assert pane.has_staged_changes() is False
+        assert app.drivers[conn_id].execute_query(
+            "SELECT name, country FROM customers WHERE id = 1"
+        ).rows == [("An Batch", "SG")]
+        assert pane.total_rows == 10
+
+        # Failing batch (UNIQUE email collision on row 1) rolls back row 0 and retains staged state
+        grid.move_cursor(row=0, column=1)
+        pane.open_edit_selected_cell()
+        await pilot.pause(0.15)
+        app.screen.query_one("#edit-cell-input", Input).value = "ShouldRollback"
+        await pilot.click("#btn-edit-apply")
+        await pilot.pause(0.1)
+
+        grid.move_cursor(row=1, column=2)
+        pane.open_edit_selected_cell()
+        await pilot.pause(0.15)
+        app.screen.query_one("#edit-cell-input", Input).value = "an.nguyen@example.com"
+        await pilot.click("#btn-edit-apply")
+        await pilot.pause(0.1)
+
+        await pilot.press("ctrl+s")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        await pilot.click("#btn-confirm-ok")
+        await pilot.pause(0.3)
+
+        assert pane.has_staged_changes() is True
+        assert app.drivers[conn_id].execute_query(
+            "SELECT name FROM customers WHERE id = 1"
+        ).rows == [("An Batch",)]
+
+        # Closing tab with staged changes asks confirmation
+        await pilot.press("ctrl+w")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConfirmSqlModal)
+        await pilot.click("#btn-confirm-cancel")
+        await pilot.pause(0.1)
+        assert len(list(app.query(TableTabPane))) == 1
+
+
+async def test_duplicate_row_prefills_non_pk_and_inserts(tmp_path: Path) -> None:
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.2)
+        conn_id = next(iter(app.drivers.keys()))
+        await app.open_table_tab(conn_id, "main", "orders", "table")
+        await pilot.pause(0.3)
+
+        pane = app.query_one(TableTabPane)
+        grid = pane.query_one(".data-grid", DataTable)
+        grid.move_cursor(row=0, column=0)
+        await pilot.pause(0.1)
+
+        await pilot.press("ctrl+d")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, InsertRowModal)
+        # col 0 is PK id (left blank); cols 1..5 are pre-filled
+        assert app.screen.query_one("#ins-col-0", Input).value == ""
+        assert app.screen.query_one("#ins-col-1", Input).value == "1"
+        assert app.screen.query_one("#ins-col-2", Input).value == "paid"
+        assert app.screen.query_one("#ins-col-3", Input).value == "168.0"
+        assert app.screen.query_one("#ins-col-4", Input).value == "Leave at front desk"
+        assert app.screen.query_one("#ins-col-5", Input).value == "2026-04-10"
+
+        await pilot.click("#btn-ins-ok")
+        await pilot.pause(0.3)
+        assert pane.total_rows == 16
+
+
+async def test_fk_navigation_opens_and_reuses_filtered_target_table(tmp_path: Path) -> None:
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.2)
+        conn_id = next(iter(app.drivers.keys()))
+        await app.open_table_tab(conn_id, "main", "orders", "table")
+        await pilot.pause(0.3)
+
+        workspace = app.query_one("#workspace-tabs", TabbedContent)
+        orders_pane = workspace.query_one(TableTabPane)
+        orders_grid = orders_pane.query_one(".data-grid", DataTable)
+
+        # Follow orders.customer_id = 1 -> opens customers filtered to "id" = 1
+        orders_grid.move_cursor(row=0, column=1)
+        await pilot.pause(0.1)
+        await pilot.press("g")
+        await pilot.pause(0.3)
+
+        tbl_panes = {p.table_name: p for p in workspace.query(TableTabPane)}
+        assert set(tbl_panes.keys()) == {"orders", "customers"}
+        customers_pane = tbl_panes["customers"]
+        assert workspace.active == customers_pane.pane_id
+        assert customers_pane.where_clause == '"id" = 1'
+        assert customers_pane.total_rows == 1
+
+        # Switch back to orders, follow customer_id = 2 -> reuses existing customers tab
+        workspace.active = orders_pane.pane_id
+        await pilot.pause(0.1)
+        orders_grid.focus()
+        orders_grid.move_cursor(row=1, column=1)
+        await pilot.pause(0.1)
+        await pilot.press("g")
+        await pilot.pause(0.3)
+
+        assert len(list(workspace.query(TableTabPane))) == 2
+        assert workspace.active == customers_pane.pane_id
+        assert customers_pane.where_clause == '"id" = 2'
+        assert customers_pane.total_rows == 1
+
+        # Pressing 'g' on non-FK column keeps active tab on orders without crashing
+        workspace.active = orders_pane.pane_id
+        await pilot.pause(0.1)
+        orders_grid.focus()
+        orders_grid.move_cursor(row=0, column=2)
+        await pilot.pause(0.1)
+        await pilot.press("g")
+        await pilot.pause(0.15)
+        assert workspace.active == orders_pane.pane_id

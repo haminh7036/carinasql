@@ -9,6 +9,7 @@ import pytest
 from carinasql.sql_utils import (
     build_delete_statement,
     build_insert_statement,
+    build_row_update_statement,
     build_update_statement,
     format_cell,
     qualify_table,
@@ -56,6 +57,39 @@ def test_build_update_statement_postgres_composite_pk_and_null() -> None:
 def test_build_update_statement_requires_pk() -> None:
     with pytest.raises(ValueError, match="Primary key"):
         build_update_statement("sqlite", "main", "logs", "msg", "hi", {})
+
+
+def test_build_row_update_statement_multi_column_and_validation() -> None:
+    sql, params, preview = build_row_update_statement(
+        "postgresql",
+        "public",
+        "orders",
+        {"status": "paid", "notes": None},
+        {"tenant_id": 3, "id": 7},
+    )
+    assert (
+        sql
+        == 'UPDATE "public"."orders" SET "status" = %s, "notes" = %s '
+        'WHERE "tenant_id" = %s AND "id" = %s'
+    )
+    assert params == ["paid", None, 3, 7]
+    assert (
+        preview
+        == 'UPDATE "public"."orders" SET "status" = \'paid\', "notes" = NULL '
+        'WHERE "tenant_id" = 3 AND "id" = 7;'
+    )
+
+    my_sql, my_params, my_preview = build_row_update_statement(
+        "mysql", "app", "items", {"a": "x", "b": 2}, {"id": 5}
+    )
+    assert my_sql == "UPDATE `app`.`items` SET `a` = %s, `b` = %s WHERE `id` = %s"
+    assert my_params == ["x", 2, 5]
+    assert my_preview == "UPDATE `app`.`items` SET `a` = 'x', `b` = 2 WHERE `id` = 5;"
+
+    with pytest.raises(ValueError, match="column update"):
+        build_row_update_statement("sqlite", "main", "logs", {}, {"id": 1})
+    with pytest.raises(ValueError, match="Primary key"):
+        build_row_update_statement("sqlite", "main", "logs", {"msg": "hi"}, {})
 
 
 def test_build_delete_statement() -> None:

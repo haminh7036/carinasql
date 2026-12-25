@@ -134,7 +134,8 @@ class CarinaApp(App[None]):
                                 "  Ctrl+PgUp/PgDn     Switch tabs (or Alt+1..9, Ctrl+Left/Right)\n"
                                 "  F5 / Ctrl+R        Run SQL  |  F9: run stmt  |  Ctrl+O/S: open/save .sql\n"
                                 "  Alt+H              History  |  Tab / Ctrl+Space: autocomplete\n"
-                                "  Table grid         /: filter (Enter/Ctrl+L/c)  s: sort  i: +row  e: edit  d: del\n"
+                                "  Table grid         /: filter (Enter/Ctrl+L/c)  s: sort  i: +row  Ctrl+D: dup\n"
+                                "                     e: edit  d: del  Ctrl+S: save  u: revert  g: FK\n"
                                 "                     v: view cell  y: copy cell  p: page size  [/]: page  1..5: sub-tabs"
                             ),
                             classes="welcome-body",
@@ -641,6 +642,7 @@ class CarinaApp(App[None]):
         page_size: int = 100,
         save: bool = True,
         focus: bool = True,
+        force_filter: bool = False,
     ) -> str | None:
         if connection_id not in self.drivers:
             self.notify("Connection is not active.", severity="error")
@@ -658,7 +660,14 @@ class CarinaApp(App[None]):
         tabs = self._workspace_tabs
         if pane_id in self._tab_order:
             tabs.active = pane_id
-            if focus:
+            if force_filter:
+                try:
+                    existing = tabs.get_pane(pane_id)
+                except Exception:
+                    existing = None
+                if isinstance(existing, TableTabPane):
+                    existing.request_apply_filter(where_clause)
+            if focus and not force_filter:
                 self.call_after_refresh(self._focus_active_pane)
             return pane_id
 
@@ -685,6 +694,7 @@ class CarinaApp(App[None]):
             sort_dir=sort_dir,
             page=page,
             on_state_changed=self.save_workspace,
+            on_open_table=self._handle_table_fk_open,
         )
         await tabs.add_pane(pane)
         self._tab_order.append(pane_id)
@@ -779,22 +789,68 @@ class CarinaApp(App[None]):
         )
         self.notify(f"{pane.title_text} -> {target_db}")
 
+    def _handle_table_fk_open(
+        self,
+        connection_id: str,
+        database: str,
+        schema: str,
+        table_name: str,
+        where_clause: str,
+    ) -> None:
+        self.run_worker(
+            self.open_table_tab(
+                connection_id,
+                schema,
+                table_name,
+                "table",
+                database=database,
+                where_clause=where_clause,
+                force_filter=True,
+            ),
+            exclusive=False,
+        )
+
     async def action_new_query_tab(self) -> None:
         await self.open_query_tab()
+
+    async def _remove_tab_by_id(self, pane_id: str) -> None:
+        if pane_id not in self._tab_order:
+            return
+        tabs = self._workspace_tabs
+        idx = self._tab_order.index(pane_id)
+        self._tab_order.pop(idx)
+        await tabs.remove_pane(pane_id)
+        if self._tab_order:
+            next_idx = min(idx, len(self._tab_order) - 1)
+            tabs.active = self._tab_order[next_idx]
+            self.call_after_refresh(self._focus_active_pane)
+        self.save_workspace()
 
     async def action_close_active_tab(self) -> None:
         tabs = self._workspace_tabs
         active_id = tabs.active
         if not active_id or active_id not in self._tab_order:
             return
-        idx = self._tab_order.index(active_id)
-        self._tab_order.pop(idx)
-        await tabs.remove_pane(active_id)
-        if self._tab_order:
-            next_idx = min(idx, len(self._tab_order) - 1)
-            tabs.active = self._tab_order[next_idx]
-            self.call_after_refresh(self._focus_active_pane)
-        self.save_workspace()
+        try:
+            pane = tabs.get_pane(active_id)
+        except Exception:
+            pane = None
+        if isinstance(pane, TableTabPane) and pane.has_staged_changes():
+            def _on_confirm(confirmed: bool | None) -> None:
+                if confirmed:
+                    self.run_worker(self._remove_tab_by_id(active_id), exclusive=False)
+
+            self.push_screen(
+                ConfirmSqlModal(
+                    "Unsaved Changes",
+                    f"Close '{pane.table_name}' and discard staged changes "
+                    f"({pane._staged_summary_text()})?",
+                    confirm_label="Discard & Close",
+                ),
+                _on_confirm,
+            )
+            return
+        await self._remove_tab_by_id(active_id)
 
     def action_new_connection(self) -> None:
         def _on_saved(profile: ConnectionProfile | None) -> None:

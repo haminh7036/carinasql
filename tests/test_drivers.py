@@ -220,3 +220,39 @@ def test_postgres_list_databases_open_database_and_summary(monkeypatch: Any) -> 
     summary = drv.connection_summary()
     assert "postgres" in summary
     assert "minh" in summary
+
+
+def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> None:
+    pg_cur = _FakeCursor(
+        rows=[("customer_id", "crm", "customers", "id", "CASCADE", "RESTRICT")]
+    )
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = lambda **_: _FakeConn(pg_cur)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    pg_drv = PostgresDriver(
+        ConnectionProfile(name="pg", dialect="postgresql", database="app", username="minh")
+    )
+    pg_drv.connect()
+    pg_fks = pg_drv.get_foreign_keys("public", "orders")
+    assert len(pg_fks) == 1
+    assert pg_fks[0].ref_schema == "crm"
+    assert pg_fks[0].ref_table == "customers"
+    assert pg_fks[0].ref_column == "id"
+
+    my_cur = _FakeCursor(
+        rows=[("customer_id", "shop_crm", "customers", "id", "CASCADE", "RESTRICT")]
+    )
+    fake_pymysql = types.ModuleType("pymysql")
+    fake_pymysql.connect = lambda **_: _FakeConn(my_cur)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymysql", fake_pymysql)
+
+    my_drv = MySQLDriver(
+        ConnectionProfile(name="my", dialect="mysql", database="shop", username="root")
+    )
+    my_drv.connect()
+    my_fks = my_drv.get_foreign_keys("shop", "orders")
+    assert len(my_fks) == 1
+    assert my_fks[0].ref_schema == "shop_crm"
+    assert my_fks[0].ref_table == "customers"
+    assert my_fks[0].ref_column == "id"

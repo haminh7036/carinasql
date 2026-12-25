@@ -43,26 +43,33 @@ def format_sql_literal(value: Any) -> str:
     return f"'{text}'"
 
 
-def build_update_statement(
+def build_row_update_statement(
     dialect: str,
     schema: str | None,
     table: str,
-    column: str,
-    new_value: Any,
+    updates: dict[str, Any],
     pk_values: dict[str, Any],
 ) -> tuple[str, list[Any], str]:
-    """Build parameterized UPDATE SQL and a human-readable preview string."""
+    """Build parameterized multi-column UPDATE SQL and a human-readable preview string."""
+    if not updates:
+        raise ValueError("At least one column update is required to build an UPDATE statement.")
     if not pk_values:
         raise ValueError("Primary key values are required to build an UPDATE statement.")
 
     target = qualify_table(schema, table, dialect)
-    q_col = quote_ident(column, dialect)
     ph = placeholder_for(dialect)
+
+    set_parts: list[str] = []
+    preview_set_parts: list[str] = []
+    params: list[Any] = []
+    for col, val in updates.items():
+        q_col = quote_ident(col, dialect)
+        set_parts.append(f"{q_col} = {ph}")
+        preview_set_parts.append(f"{q_col} = {format_sql_literal(val)}")
+        params.append(val)
 
     where_parts: list[str] = []
     preview_where_parts: list[str] = []
-    params: list[Any] = [new_value]
-
     for pk_col, pk_val in pk_values.items():
         q_pk = quote_ident(pk_col, dialect)
         if pk_val is None:
@@ -73,12 +80,24 @@ def build_update_statement(
             preview_where_parts.append(f"{q_pk} = {format_sql_literal(pk_val)}")
             params.append(pk_val)
 
-    sql = f"UPDATE {target} SET {q_col} = {ph} WHERE {' AND '.join(where_parts)}"
+    sql = f"UPDATE {target} SET {', '.join(set_parts)} WHERE {' AND '.join(where_parts)}"
     preview = (
-        f"UPDATE {target} SET {q_col} = {format_sql_literal(new_value)} "
+        f"UPDATE {target} SET {', '.join(preview_set_parts)} "
         f"WHERE {' AND '.join(preview_where_parts)};"
     )
     return sql, params, preview
+
+
+def build_update_statement(
+    dialect: str,
+    schema: str | None,
+    table: str,
+    column: str,
+    new_value: Any,
+    pk_values: dict[str, Any],
+) -> tuple[str, list[Any], str]:
+    """Build parameterized UPDATE SQL and a human-readable preview string."""
+    return build_row_update_statement(dialect, schema, table, {column: new_value}, pk_values)
 
 
 def build_delete_statement(
