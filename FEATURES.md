@@ -25,6 +25,7 @@
 ## SQL Editor & Autocomplete
 
 - Multi-statement SQL execution (`;`-separated) with multiple result sets (`[` / `]` switcher), configurable row fetch limit (`Alt+L`: `1000` / `5000` / `10000` / unlimited), run-statement-at-cursor (`F9` / `Alt+Enter`), query cancellation (`Alt+C`: SQLite `interrupt()`, psycopg `cancel_safe()`/`cancel()`, MySQL `KILL QUERY`), dialect-aware `EXPLAIN` (`F8` / `Alt+E`), `sqlglot` SQL formatting (`Alt+F`), and open/save `.sql` scripts.
+- Per-tab manual transaction mode (`Alt+T` toggle, `Alt+M` commit, `Alt+R` rollback) with isolated database sessions, uncommitted/aborted transaction indicators, PostgreSQL aborted-transaction recovery guidance, and confirmation prompts before closing tabs, switching databases, disconnecting, or quitting.
 - SQL syntax highlighting via `tree-sitter` and `tree-sitter-sql`, plus `sqlglot`-backed schema-aware autocomplete (multi-line clauses, comment/string suppression, CTEs, derived subqueries, and FK `JOIN ... ON` predicates).
 
 ## Export & Persistence

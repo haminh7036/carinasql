@@ -25,6 +25,7 @@ from carinasql.db import (
     QueryCancelledError,
     QueryResult,
     ResultSet,
+    TransactionState,
 )
 from carinasql.sql_complete import CompletionItem, SchemaCatalog, get_completions
 from carinasql.sql_utils import (
@@ -49,13 +50,20 @@ from carinasql.ui.helpers import (
     prompt_export,
     selected_grid_cell,
 )
-from carinasql.ui.modals import CellDetailModal, ExportConfig, FilePathModal, QueryHistoryModal
+from carinasql.ui.modals import (
+    CellDetailModal,
+    ExportConfig,
+    FilePathModal,
+    QueryHistoryModal,
+    TransactionPromptModal,
+)
 from carinasql.ui.splitter import PaneSplitter
 
 _NAV_HIDE_KEYS = frozenset(
     {"left", "right", "home", "end", "up", "down", "pageup", "pagedown", "enter"}
 )
 _DDL_START_RE = re.compile(r"^(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
+_ROLLBACK_START_RE = re.compile(r"^ROLLBACK\b(?!\s+TO\b)", re.IGNORECASE)
 QUERY_ROW_LIMITS: tuple[int, ...] = (1000, 5000, 10000, 0)
 _ENV_CLASSES = ("env-dev", "env-stg", "env-prod", "env-ro")
 
@@ -182,6 +190,9 @@ class QueryTabPane(TabPane):
         Binding("alt+f", "format_sql", "Format", show=False, priority=True),
         Binding("alt+c", "cancel_query", "Cancel", show=False, priority=True),
         Binding("alt+l", "cycle_row_limit", "Row Limit", show=False, priority=True),
+        Binding("alt+t", "toggle_autocommit", "Txn", priority=True),
+        Binding("alt+m", "commit_transaction", "Commit", show=False, priority=True),
+        Binding("alt+r", "rollback_transaction", "Rollback", show=False, priority=True),
         Binding("alt+d", "switch_database", "DB", priority=True),
         Binding("ctrl+o", "open_sql_file", "Open SQL", show=False, priority=True),
         Binding("ctrl+s", "save_sql_file", "Save SQL", show=False, priority=True),
@@ -218,8 +229,12 @@ class QueryTabPane(TabPane):
         self.pane_id = pane_id
         self.title_text = title
         self.connection_id = connection_id
+        self._shared_driver: DatabaseDriver = driver
+        self._session_driver: DatabaseDriver | None = None
         self.driver = driver
         self.database = database
+        self._autocommit: bool = True
+        self._pending_schema_refresh: bool = False
         self._initial_sql = initial_sql
         self._history_store = history_store
         self._catalog_provider = catalog_provider
@@ -282,10 +297,19 @@ class QueryTabPane(TabPane):
                         self._connection_label_text(),
                         classes="query-conn-label",
                     )
+            with Horizontal(classes="txn-bar hidden"):
+                yield Static(
+                    "Manual transaction mode — Commit (Alt+M) / Rollback (Alt+R)",
+                    classes="txn-info",
+                )
+                yield Button("Commit", classes="btn-txn-commit btn-primary", disabled=True)
+                yield Button("Rollback", classes="btn-txn-rollback btn-danger", disabled=True)
             yield Static("", classes="query-error")
             with Horizontal(classes="result-bar"):
                 yield Horizontal(classes="result-tabs hidden")
+                yield Static("", classes="txn-badge hidden")
                 yield Static("Ready", classes="query-status")
+                yield Button("Auto:ON", classes="btn-autocommit")
                 yield Button(self._row_limit_label(), classes="btn-row-limit")
             yield DataTable(cursor_type="cell", zebra_stripes=True, classes="query-grid")
             popup = OptionList(classes="sql-autocomplete")
@@ -343,17 +367,221 @@ class QueryTabPane(TabPane):
             if css_cls == "env-prod":
                 toolbar.add_class("env-prod")
 
+    def is_manual_mode(self) -> bool:
+        return not self._autocommit
+
+    def transaction_state(self) -> TransactionState:
+        if self._autocommit:
+            return "idle"
+        return self.driver.transaction_state()
+
+    def has_open_transaction(self) -> bool:
+        return (not self._autocommit) and self.transaction_state() != "idle"
+
+    def take_session_driver(self) -> DatabaseDriver | None:
+        """Detach and return the dedicated manual-mode session driver, if owned."""
+        session = self._session_driver
+        self._session_driver = None
+        self.driver = self._shared_driver
+        self._autocommit = True
+        self._pending_schema_refresh = False
+        if session is not None and session is not self._shared_driver:
+            return session
+        return None
+
+    def _sync_transaction_ui(self) -> None:
+        if not self.is_mounted:
+            return
+        state = self.transaction_state()
+        toggle_btn = self.query_one(".btn-autocommit", Button)
+        toggle_btn.remove_class("txn-manual", "txn-aborted")
+        txn_bar = self.query_one(".txn-bar", Horizontal)
+        txn_bar.remove_class("txn-active", "txn-aborted")
+        txn_info = self.query_one(".txn-info", Static)
+        badge = self.query_one(".txn-badge", Static)
+        badge.remove_class("txn-active", "txn-aborted")
+        commit_btn = self.query_one(".btn-txn-commit", Button)
+        rollback_btn = self.query_one(".btn-txn-rollback", Button)
+
+        if self._autocommit:
+            toggle_btn.label = "Auto:ON"
+            txn_bar.add_class("hidden")
+            badge.add_class("hidden")
+            badge.update("")
+            commit_btn.disabled = True
+            rollback_btn.disabled = True
+            return
+
+        toggle_btn.label = "Manual"
+        toggle_btn.add_class("txn-manual")
+        txn_bar.remove_class("hidden")
+        if state == "aborted":
+            toggle_btn.add_class("txn-aborted")
+            txn_bar.add_class("txn-aborted")
+            txn_info.update("Transaction aborted — Rollback (Alt+R) required")
+            badge.update("TXN ABORTED")
+            badge.add_class("txn-aborted")
+            badge.remove_class("hidden")
+        elif state == "active":
+            txn_bar.add_class("txn-active")
+            txn_info.update("Uncommitted transaction — Commit (Alt+M) or Rollback (Alt+R)")
+            badge.update("TXN OPEN")
+            badge.add_class("txn-active")
+            badge.remove_class("hidden")
+        else:
+            txn_info.update("Manual transaction mode — Commit (Alt+M) / Rollback (Alt+R)")
+            badge.add_class("hidden")
+            badge.update("")
+        commit_btn.disabled = self._query_running or state != "active"
+        rollback_btn.disabled = self._query_running or state == "idle"
+
+    async def enable_manual_mode(self) -> bool:
+        if not self._autocommit:
+            return True
+        try:
+            cloned = await asyncio.to_thread(self._shared_driver.clone_session)
+        except DatabaseError as exc:
+            self.notify(f"Could not start manual transaction session: {exc}", severity="error")
+            return False
+        self._session_driver = cloned if cloned is not self._shared_driver else None
+        self.driver = cloned
+        self._autocommit = False
+        self._pending_schema_refresh = False
+        self._sync_transaction_ui()
+        self.notify("Manual transaction mode enabled")
+        return True
+
+    async def disable_manual_mode(self) -> None:
+        old = self.take_session_driver()
+        if old is not None:
+            await asyncio.to_thread(old.close)
+        self._sync_transaction_ui()
+        self.notify("Auto-commit enabled")
+
+    async def commit_transaction(self) -> bool:
+        if self._query_running or self._autocommit:
+            return False
+        error_box = self.query_one(".query-error", Static)
+        status = self.query_one(".query-status", Static)
+        try:
+            await asyncio.to_thread(self.driver.commit_transaction)
+        except DatabaseError as exc:
+            if self.is_mounted:
+                error_box.update(Text(f"Error: {exc}"))
+                error_box.add_class("visible")
+                self._sync_transaction_ui()
+            self.notify(f"Commit failed: {exc}", severity="error")
+            return False
+        if self.is_mounted:
+            error_box.update("")
+            error_box.remove_class("visible")
+            status.update("Committed")
+            self._sync_transaction_ui()
+        if self._pending_schema_refresh:
+            self._pending_schema_refresh = False
+            if self._on_schema_changed is not None:
+                self._on_schema_changed()
+        self.notify("Transaction committed")
+        return True
+
+    async def rollback_transaction(self) -> bool:
+        if self._query_running or self._autocommit:
+            return False
+        error_box = self.query_one(".query-error", Static)
+        status = self.query_one(".query-status", Static)
+        try:
+            await asyncio.to_thread(self.driver.rollback_transaction)
+        except DatabaseError as exc:
+            if self.is_mounted:
+                self._sync_transaction_ui()
+            self.notify(f"Rollback failed: {exc}", severity="error")
+            return False
+        self._pending_schema_refresh = False
+        if self.is_mounted:
+            error_box.update("")
+            error_box.remove_class("visible")
+            status.update("Rolled back")
+            self._sync_transaction_ui()
+        self.notify("Transaction rolled back")
+        return True
+
+    async def _resolve_and_disable_manual(self, *, commit: bool) -> None:
+        ok = await (self.commit_transaction() if commit else self.rollback_transaction())
+        if ok:
+            await self.disable_manual_mode()
+
+    def action_toggle_autocommit(self) -> None:
+        if self._query_running:
+            return
+        if self._autocommit:
+            self.run_worker(self.enable_manual_mode(), exclusive=False)
+            return
+        if not self.has_open_transaction():
+            self.run_worker(self.disable_manual_mode(), exclusive=False)
+            return
+        state = self.transaction_state()
+        allow_commit = state != "aborted"
+        message = (
+            "Current transaction is aborted and must be rolled back before switching to auto-commit."
+            if state == "aborted"
+            else "Switching to auto-commit requires ending the active transaction."
+        )
+
+        def _on_choice(choice: str | None) -> None:
+            if choice == "commit":
+                self.run_worker(self._resolve_and_disable_manual(commit=True), exclusive=False)
+            elif choice == "rollback":
+                self.run_worker(self._resolve_and_disable_manual(commit=False), exclusive=False)
+
+        self.app.push_screen(
+            TransactionPromptModal(
+                "Uncommitted Transaction",
+                message,
+                commit_label="Commit & Auto",
+                rollback_label="Rollback & Auto",
+                allow_commit=allow_commit,
+            ),
+            _on_choice,
+        )
+
+    def action_commit_transaction(self) -> None:
+        if self._autocommit or self._query_running:
+            return
+        state = self.transaction_state()
+        if state == "idle":
+            self.notify("No active transaction to commit.")
+            return
+        if state == "aborted":
+            self.notify("Transaction is aborted; roll back first (Alt+R).", severity="error")
+            return
+        self.run_worker(self.commit_transaction(), exclusive=False)
+
+    def action_rollback_transaction(self) -> None:
+        if self._autocommit or self._query_running:
+            return
+        if self.transaction_state() == "idle":
+            self.notify("No active transaction to roll back.")
+            return
+        self.run_worker(self.rollback_transaction(), exclusive=False)
+
     def rebind_driver(
         self,
         driver: DatabaseDriver,
         database: str,
         catalog_provider: Callable[[], SchemaCatalog],
+        *,
+        session_driver: DatabaseDriver | None = None,
     ) -> None:
-        self.driver = driver
+        self._shared_driver = driver
+        self._session_driver = session_driver if session_driver is not driver else None
+        self.driver = session_driver if session_driver is not None else driver
+        self._autocommit = session_driver is None
+        self._pending_schema_refresh = False
         self.database = database
         self._catalog_provider = catalog_provider
         self.hide_completion()
         self.refresh_connection_label()
+        self._sync_transaction_ui()
         self._notify_state_changed()
 
     def action_switch_database(self) -> None:
@@ -491,10 +719,11 @@ class QueryTabPane(TabPane):
         else:
             cancel_btn.add_class("hidden")
             run_btn.remove_class("hidden")
-        for selector in (".btn-explain", ".btn-clear"):
+        for selector in (".btn-explain", ".btn-clear", ".btn-autocommit"):
             self.query_one(selector, Button).disabled = running
         if self.driver.supports_multi_database:
             self.query_one(".btn-query-db", Button).disabled = running
+        self._sync_transaction_ui()
 
     def _start_query(
         self,
@@ -518,6 +747,7 @@ class QueryTabPane(TabPane):
     def on_mount(self) -> None:
         self.set_editor_percent(self._editor_percent, persist=False)
         self.refresh_connection_label()
+        self._sync_transaction_ui()
 
     def set_editor_percent(self, percent: int, *, persist: bool = True) -> None:
         clamped = max(MIN_QUERY_EDITOR_PERCENT, min(MAX_QUERY_EDITOR_PERCENT, percent))
@@ -544,6 +774,9 @@ class QueryTabPane(TabPane):
     def on_unmount(self) -> None:
         if self._query_running:
             threading.Thread(target=self.driver.cancel_query, daemon=True).start()
+        orphan = self.take_session_driver()
+        if orphan is not None:
+            threading.Thread(target=orphan.close, daemon=True).start()
 
     def action_run_query(self) -> None:
         self.hide_completion()
@@ -670,25 +903,39 @@ class QueryTabPane(TabPane):
         status.update("Running... (Alt+C to cancel)")
         try:
             result: QueryResult = await asyncio.to_thread(
-                lambda: self.driver.execute_query(sql, row_limit=self._row_limit)
+                lambda: self.driver.execute_query(
+                    sql,
+                    row_limit=self._row_limit,
+                    autocommit=self._autocommit,
+                )
             )
         except QueryCancelledError:
             if self.is_mounted:
                 error_box.update("")
                 error_box.remove_class("visible")
-                status.update("Query cancelled")
+                status.update(
+                    "Transaction aborted — Rollback required"
+                    if self.transaction_state() == "aborted"
+                    else "Query cancelled"
+                )
+                self._sync_transaction_ui()
             return
         except DatabaseError as exc:
             if self.is_mounted:
                 error_box.update(Text(f"Error: {exc}"))
                 error_box.add_class("visible")
-                status.update("Failed")
+                status.update(
+                    "Transaction aborted — Rollback required"
+                    if self.transaction_state() == "aborted"
+                    else "Failed"
+                )
                 self._result_sets = []
                 self._active_result_index = 0
                 await self._render_result_tabs()
                 self.columns = []
                 self.raw_rows = []
                 grid.clear(columns=True)
+                self._sync_transaction_ui()
             return
         finally:
             self._set_running(False)
@@ -711,8 +958,20 @@ class QueryTabPane(TabPane):
             self.columns = []
             self.raw_rows = []
 
-        if self._on_schema_changed is not None and _contains_ddl(sql, self.driver.dialect):
-            self._on_schema_changed()
+        self._sync_transaction_ui()
+        has_ddl = _contains_ddl(sql, self.driver.dialect)
+        if self._autocommit:
+            if has_ddl and self._on_schema_changed is not None:
+                self._on_schema_changed()
+        else:
+            if has_ddl:
+                self._pending_schema_refresh = True
+            if self._pending_schema_refresh and result.transaction_state == "idle":
+                stmts = [s for _, _, s in split_sql_statements(sql, dialect=self.driver.dialect)]
+                last_clean = LEADING_COMMENTS_RE.sub("", stmts[-1]) if stmts else ""
+                self._pending_schema_refresh = False
+                if not _ROLLBACK_START_RE.match(last_clean) and self._on_schema_changed is not None:
+                    self._on_schema_changed()
 
     def action_history_prev(self) -> None:
         if not self._history:
@@ -870,11 +1129,16 @@ class QueryTabPane(TabPane):
 
             try:
                 count = await asyncio.to_thread(
-                    self.driver.export_query, active_rs.statement_sql, _writer
+                    self.driver.export_query,
+                    active_rs.statement_sql,
+                    _writer,
+                    autocommit=self._autocommit,
                 )
             except (OSError, ValueError, DatabaseError) as exc:
+                self._sync_transaction_ui()
                 self.notify(f"Export failed: {exc}", severity="error")
                 return
+            self._sync_transaction_ui()
             self.notify(f"Exported {count} rows ({cfg.fmt.upper()}) to {cfg.path}")
             return
 
@@ -931,5 +1195,11 @@ class QueryTabPane(TabPane):
             self.open_export()
         elif btn.has_class("btn-row-limit"):
             self.action_cycle_row_limit()
+        elif btn.has_class("btn-autocommit"):
+            self.action_toggle_autocommit()
+        elif btn.has_class("btn-txn-commit"):
+            self.action_commit_transaction()
+        elif btn.has_class("btn-txn-rollback"):
+            self.action_rollback_transaction()
         elif btn.has_class("btn-query-db"):
             self.action_switch_database()

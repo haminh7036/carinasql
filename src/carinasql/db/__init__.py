@@ -16,6 +16,7 @@ from carinasql.db.base import (
     QueryResult,
     ResultSet,
     TableObject,
+    TransactionState,
 )
 from carinasql.db.mysql import MySQLDriver
 from carinasql.db.postgres import PostgresDriver
@@ -49,5 +50,6 @@ __all__ = [
     "ResultSet",
     "SQLiteDriver",
     "TableObject",
+    "TransactionState",
     "create_driver",
 ]

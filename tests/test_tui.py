@@ -2354,3 +2354,174 @@ async def test_read_only_mode_env_tags_and_query_row_limit_export(tmp_path: Path
         lines = export_path.read_text(encoding="utf-8").splitlines()
         # 1 header + all 10 seeded customers (beyond row_limit=5)
         assert len(lines) == 11
+
+
+async def test_manual_transaction_commit_rollback_guards_and_aborted_ui(tmp_path: Path) -> None:
+    from carinasql.db import DatabaseError
+    from carinasql.ui.modals import TransactionPromptModal
+
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.25)
+        conn_id = next(iter(app.drivers.keys()))
+        workspace = app.query_one("#workspace-tabs", TabbedContent)
+        q_pane = workspace.query_one(QueryTabPane)
+        editor = q_pane.query_one(".query-editor", TextArea)
+
+        # Default mode is Auto:ON and transaction bar is hidden
+        assert str(q_pane.query_one(".btn-autocommit", Button).label) == "Auto:ON"
+        assert q_pane.query_one(".txn-bar").has_class("hidden")
+        assert q_pane.query_one(".txn-badge").has_class("hidden")
+
+        # Toggle to Manual mode (Alt+T) -> opens dedicated session
+        await pilot.press("alt+t")
+        await pilot.pause(0.2)
+        assert q_pane.is_manual_mode() is True
+        assert q_pane.driver is not app.drivers[conn_id]
+        assert str(q_pane.query_one(".btn-autocommit", Button).label) == "Manual"
+        assert not q_pane.query_one(".txn-bar").has_class("hidden")
+        assert q_pane.query_one(".btn-txn-commit", Button).disabled is True
+        assert q_pane.query_one(".btn-txn-rollback", Button).disabled is True
+
+        # UPDATE in manual mode shows TXN OPEN badge and stays isolated from primary driver
+        editor.load_text("UPDATE customers SET name = 'Rollback Me' WHERE id = 1")
+        await pilot.press("f5")
+        await pilot.pause(0.25)
+        assert q_pane.has_open_transaction() is True
+        assert not q_pane.query_one(".txn-badge").has_class("hidden")
+        assert "TXN OPEN" in str(q_pane.query_one(".txn-badge", Static).render())
+        assert q_pane.query_one(".btn-txn-commit", Button).disabled is False
+        assert q_pane.query_one(".btn-txn-rollback", Button).disabled is False
+        assert app.drivers[conn_id].execute_query(
+            "SELECT name FROM customers WHERE id = 1"
+        ).rows == [("An Nguyen",)]
+
+        # Alt+R rolls back leaving DB unchanged
+        await pilot.press("alt+r")
+        await pilot.pause(0.25)
+        assert q_pane.has_open_transaction() is False
+        assert q_pane.query_one(".txn-badge").has_class("hidden")
+        assert app.drivers[conn_id].execute_query(
+            "SELECT name FROM customers WHERE id = 1"
+        ).rows == [("An Nguyen",)]
+
+        # UPDATE + Alt+M commits and persists change
+        editor.load_text("UPDATE customers SET name = 'Saved Manual' WHERE id = 1")
+        await pilot.press("f5")
+        await pilot.pause(0.25)
+        await pilot.press("alt+m")
+        await pilot.pause(0.25)
+        assert q_pane.has_open_transaction() is False
+        assert app.drivers[conn_id].execute_query(
+            "SELECT name FROM customers WHERE id = 1"
+        ).rows == [("Saved Manual",)]
+
+        # Toggling Manual -> Auto:ON with open transaction opens TransactionPromptModal
+        editor.load_text("UPDATE customers SET name = 'Auto Guard' WHERE id = 1")
+        await pilot.press("f5")
+        await pilot.pause(0.25)
+        await pilot.press("alt+t")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, TransactionPromptModal)
+        await pilot.click("#btn-txn-cancel")
+        await pilot.pause(0.1)
+        assert q_pane.is_manual_mode() is True
+        assert q_pane.has_open_transaction() is True
+
+        # Ctrl+W close-tab guard: Cancel keeps tab, Rollback & Close reverts and closes
+        await pilot.press("ctrl+w")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, TransactionPromptModal)
+        await pilot.click("#btn-txn-cancel")
+        await pilot.pause(0.1)
+        assert q_pane.pane_id in app._tab_order
+
+        await pilot.press("ctrl+w")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, TransactionPromptModal)
+        await pilot.click("#btn-txn-rollback")
+        await pilot.pause(0.25)
+        assert q_pane.pane_id not in app._tab_order
+        assert app.drivers[conn_id].execute_query(
+            "SELECT name FROM customers WHERE id = 1"
+        ).rows == [("Saved Manual",)]
+
+        # Open a new query tab, commit via Ctrl+W -> Commit & Close
+        q2_id = await app.open_query_tab(conn_id)
+        assert q2_id is not None
+        await pilot.pause(0.2)
+        q2 = workspace.get_pane(q2_id)
+        assert isinstance(q2, QueryTabPane)
+        await pilot.press("alt+t")
+        await pilot.pause(0.2)
+        q2.query_one(".query-editor", TextArea).load_text(
+            "UPDATE customers SET name = 'Commit On Close' WHERE id = 1"
+        )
+        await pilot.press("f5")
+        await pilot.pause(0.25)
+        await pilot.press("ctrl+w")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, TransactionPromptModal)
+        await pilot.click("#btn-txn-commit")
+        await pilot.pause(0.25)
+        assert q2_id not in app._tab_order
+        assert app.drivers[conn_id].execute_query(
+            "SELECT name FROM customers WHERE id = 1"
+        ).rows == [("Commit On Close",)]
+
+        # Disconnect confirmation guard when transaction is open
+        q3_id = await app.open_query_tab(conn_id)
+        assert q3_id is not None
+        await pilot.pause(0.2)
+        q3 = workspace.get_pane(q3_id)
+        assert isinstance(q3, QueryTabPane)
+        await pilot.press("alt+t")
+        await pilot.pause(0.2)
+        q3.query_one(".query-editor", TextArea).load_text(
+            "UPDATE customers SET name = 'Disc Guard' WHERE id = 1"
+        )
+        await pilot.press("f5")
+        await pilot.pause(0.25)
+        app.request_disconnect_connection(conn_id)
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, TransactionPromptModal)
+        await pilot.click("#btn-txn-cancel")
+        await pilot.pause(0.1)
+        assert conn_id in app.drivers
+
+        # Simulated aborted transaction (PostgreSQL INERROR): Commit disabled, Rollback enabled
+        state_holder = {"state": "aborted"}
+
+        def _fake_state() -> str:
+            return state_holder["state"]
+
+        def _fail_exec(sql: str, **kwargs: object):
+            raise DatabaseError(
+                "current transaction is aborted\n"
+                "Transaction is aborted — run ROLLBACK (Alt+R or Rollback) to recover."
+            )
+
+        q3.driver.transaction_state = _fake_state  # type: ignore[method-assign]
+        q3.driver.execute_query = _fail_exec  # type: ignore[method-assign]
+        q3.query_one(".query-editor", TextArea).load_text("SELECT 1/0")
+        await pilot.press("f5")
+        await pilot.pause(0.25)
+        assert "TXN ABORTED" in str(q3.query_one(".txn-badge", Static).render())
+        assert q3.query_one(".txn-bar").has_class("txn-aborted")
+        assert q3.query_one(".btn-txn-commit", Button).disabled is True
+        assert q3.query_one(".btn-txn-rollback", Button).disabled is False
+
+        # Close-tab modal while aborted hides Commit button
+        await pilot.press("ctrl+w")
+        await pilot.pause(0.15)
+        assert isinstance(app.screen, TransactionPromptModal)
+        assert len(app.screen.query("#btn-txn-commit")) == 0
+        assert len(app.screen.query("#btn-txn-rollback")) == 1
+        def _fake_rollback() -> None:
+            state_holder["state"] = "idle"
+
+        q3.driver.rollback_transaction = _fake_rollback  # type: ignore[method-assign]
+        await pilot.click("#btn-txn-rollback")
+        await pilot.pause(0.25)
+        assert state_holder["state"] == "idle"
+        assert q3_id not in app._tab_order

@@ -554,6 +554,47 @@ class ConfirmSqlModal(BaseModal[bool]):
         self.dismiss(False)
 
 
+class TransactionPromptModal(BaseModal[Literal["commit", "rollback", "cancel"]]):
+    """Confirmation dialog asking whether to commit or roll back an open transaction."""
+
+    dialog_classes = "modal-dialog modal-wide modal-txn"
+
+    def __init__(
+        self,
+        title: str,
+        message: str,
+        *,
+        commit_label: str = "Commit",
+        rollback_label: str = "Rollback",
+        allow_commit: bool = True,
+    ) -> None:
+        super().__init__(title)
+        self._message = message
+        self._commit_label = commit_label
+        self._rollback_label = rollback_label
+        self._allow_commit = allow_commit
+
+    def compose_body(self) -> ComposeResult:
+        yield Static(Text(self._message), classes="modal-preview")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id="btn-txn-cancel")
+        yield Button(self._rollback_label, id="btn-txn-rollback", classes="btn-danger")
+        if self._allow_commit:
+            yield Button(self._commit_label, id="btn-txn-commit", classes="btn-primary")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-txn-commit":
+            self.dismiss("commit")
+        elif event.button.id == "btn-txn-rollback":
+            self.dismiss("rollback")
+        else:
+            self.dismiss("cancel")
+
+    def action_cancel(self) -> None:
+        self.dismiss("cancel")
+
+
 class FilePathModal(BaseModal[Path | None]):
     """Reusable dialog asking for a file path to open or write."""
 

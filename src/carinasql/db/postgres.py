@@ -13,6 +13,7 @@ from carinasql.db.base import (
     ForeignKeyInfo,
     IndexInfo,
     TableObject,
+    TransactionState,
 )
 from carinasql.sql_utils import qualify_table, quote_ident
 
@@ -93,6 +94,27 @@ class PostgresDriver(DatabaseDriver):
     def open_database(self, database: str) -> PostgresDriver:
         child_profile = replace(self.profile, database=database)
         driver = PostgresDriver(child_profile, tunnel=self._tunnel)
+        driver.connect()
+        return driver
+
+    def transaction_state(self) -> TransactionState:
+        if not self._conn_is_open():
+            return "idle"
+        status = getattr(getattr(self._conn, "info", None), "transaction_status", None)
+        if status is None:
+            return super().transaction_state()
+        code = int(status)
+        if code == 3:
+            return "aborted"
+        if code in (1, 2):
+            return "active"
+        return "idle"
+
+    def clone_session(self) -> PostgresDriver:
+        driver = PostgresDriver(
+            replace(self.profile, database=self._current_database),
+            tunnel=self._tunnel,
+        )
         driver.connect()
         return driver
 

@@ -219,10 +219,7 @@ def _dispatch_sidebar_action(app: CarinaApp, target: SidebarTarget, action_id: s
             exclusive=False,
         )
     elif action_id == "disconnect_database":
-        app.run_worker(
-            app.disconnect_database(target.connection_id, target.name),
-            exclusive=False,
-        )
+        app.request_disconnect_database(target.connection_id, target.name)
     elif action_id == "new_query":
         app.run_worker(
             app.open_query_tab(target.connection_id, database=target.database),
@@ -235,7 +232,7 @@ def _dispatch_sidebar_action(app: CarinaApp, target: SidebarTarget, action_id: s
     elif action_id == "edit_connection":
         app.action_edit_connection(target.connection_id)
     elif action_id == "disconnect_connection":
-        app.run_worker(app.disconnect_connection(target.connection_id), exclusive=False)
+        app.request_disconnect_connection(target.connection_id)
     elif action_id == "delete_connection":
         app.request_delete_connection(target.connection_id)
 
@@ -505,22 +502,32 @@ def _prompt_drop_database(app: CarinaApp, target: SidebarTarget) -> None:
         return
     sql, preview = build_drop_database_statement(primary.dialect, db_name)
 
-    def _on_confirm(confirmed: bool | None) -> None:
-        if confirmed:
-            app.run_worker(
-                _execute_drop_database(app, target.connection_id, db_name, sql),
-                exclusive=False,
-            )
+    def _confirm_drop() -> None:
+        def _on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                app.run_worker(
+                    _execute_drop_database(app, target.connection_id, db_name, sql),
+                    exclusive=False,
+                )
 
-    app.push_screen(
-        ConfirmSqlModal(
-            f"Drop Database: {db_name}",
-            preview,
-            confirm_label="Drop",
-            confirm_classes="btn-danger",
-        ),
-        _on_confirm,
+        app.push_screen(
+            ConfirmSqlModal(
+                f"Drop Database: {db_name}",
+                preview,
+                confirm_label="Drop",
+                confirm_classes="btn-danger",
+            ),
+            _on_confirm,
+        )
+
+    pending = app._pending_txn_tabs(
+        target.connection_id,
+        database=db_name if primary.supports_multi_database else None,
     )
+    if pending:
+        app._guard_pending_transactions(pending, action_label="Drop", on_proceed=_confirm_drop)
+        return
+    _confirm_drop()
 
 
 async def _execute_drop_database(
@@ -565,6 +572,9 @@ async def _execute_drop_database(
                 app.db_drivers[(connection_id, fallback_db)] = fallback_drv
                 app.drivers[connection_id] = fallback_drv
                 exec_driver = fallback_drv
+            old_sessions = app._detach_tab_sessions(connection_id, database=db_name)
+            if old_sessions:
+                await asyncio.to_thread(_close_unique_drivers, old_sessions)
             old_drv = app.db_drivers.pop(key, None)
             if app.drivers.get(connection_id) is old_drv:
                 app.drivers[connection_id] = exec_driver

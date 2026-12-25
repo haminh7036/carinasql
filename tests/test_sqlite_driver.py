@@ -379,3 +379,79 @@ def test_sqlite_read_only_mode_and_query_row_limit_export(tmp_path: Path) -> Non
             ro_driver.export_query("PRAGMA foreign_keys = ON", _writer)
     finally:
         ro_driver.close()
+
+
+def test_sqlite_manual_transaction_isolation_commit_rollback_and_export(tmp_path: Path) -> None:
+    db_path = ensure_demo_db(tmp_path / "manual_txn.db")
+    primary = create_driver(ConnectionProfile(name="p", dialect="sqlite", file_path=str(db_path)))
+    primary.connect()
+    session = primary.clone_session()
+    try:
+        assert session is not primary
+        assert session.transaction_state() == "idle"
+        assert primary.transaction_state() == "idle"
+
+        # UPDATE in manual mode is visible in session, invisible in primary, and reverted on rollback
+        upd = session.execute_query(
+            "UPDATE customers SET name = 'Temp Name' WHERE id = 1",
+            autocommit=False,
+        )
+        assert upd.transaction_state == "active"
+        assert session.transaction_state() == "active"
+        assert session.execute_query(
+            "SELECT name FROM customers WHERE id = 1", autocommit=False
+        ).rows == [("Temp Name",)]
+        assert primary.execute_query("SELECT name FROM customers WHERE id = 1").rows == [
+            ("An Nguyen",)
+        ]
+
+        # export_query(..., autocommit=False) must NOT commit the pending transaction
+        collected: list[tuple[object, ...]] = []
+
+        def _collect(_cols: list[str], rows_iter: object) -> int:
+            for r in rows_iter:  # type: ignore[attr-defined]
+                collected.append(r)
+            return len(collected)
+
+        assert (
+            session.export_query(
+                "SELECT name FROM customers WHERE id = 1",
+                _collect,
+                autocommit=False,
+            )
+            == 1
+        )
+        assert collected == [("Temp Name",)]
+        assert session.transaction_state() == "active"
+        assert primary.execute_query("SELECT name FROM customers WHERE id = 1").rows == [
+            ("An Nguyen",)
+        ]
+
+        session.rollback_transaction()
+        assert session.transaction_state() == "idle"
+        assert primary.execute_query("SELECT name FROM customers WHERE id = 1").rows == [
+            ("An Nguyen",)
+        ]
+
+        # UPDATE followed by commit_transaction() persists to primary
+        session.execute_query(
+            "UPDATE customers SET name = 'Committed Name' WHERE id = 1",
+            autocommit=False,
+        )
+        assert session.transaction_state() == "active"
+        session.commit_transaction()
+        assert session.transaction_state() == "idle"
+        assert primary.execute_query("SELECT name FROM customers WHERE id = 1").rows == [
+            ("Committed Name",)
+        ]
+
+        # :memory: SQLite reuses the active connection
+        mem = create_driver(ConnectionProfile(name="mem", dialect="sqlite", file_path=":memory:"))
+        mem.connect()
+        try:
+            assert mem.clone_session() is mem
+        finally:
+            mem.close()
+    finally:
+        session.close()
+        primary.close()

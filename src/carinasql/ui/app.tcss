@@ -584,6 +584,97 @@ TableTabPane > .table--cell-deleted {
     color: $text-muted;
 }
 
+.btn-autocommit,
+.btn-autocommit.-style-default,
+.btn-autocommit.-style-flat {
+    width: auto;
+    height: 1;
+    min-width: 0;
+    padding: 0 1;
+    margin-left: 1;
+    background: $surface-elevated;
+    color: $text-muted;
+}
+
+.btn-autocommit.txn-manual,
+.btn-autocommit.txn-manual.-style-default,
+.btn-autocommit.txn-manual.-style-flat {
+    background: $warning-bg;
+    color: $warning;
+    text-style: bold;
+}
+
+.btn-autocommit.txn-aborted,
+.btn-autocommit.txn-aborted.-style-default,
+.btn-autocommit.txn-aborted.-style-flat {
+    background: $danger-bg;
+    color: $danger;
+    text-style: bold;
+}
+
+.txn-bar {
+    height: 2;
+    padding: 0 1;
+    align: left middle;
+    background: $surface;
+    border-bottom: solid $border;
+}
+
+.txn-bar.txn-active {
+    background: $warning-bg;
+    border-bottom: solid $warning;
+}
+
+.txn-bar.txn-aborted {
+    background: $danger-bg;
+    border-bottom: solid $danger;
+}
+
+.txn-info {
+    width: 1fr;
+    color: $text-muted;
+    padding: 0 1;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
+}
+
+.txn-bar.txn-active .txn-info {
+    color: $warning;
+    text-style: bold;
+}
+
+.txn-bar.txn-aborted .txn-info {
+    color: $danger;
+    text-style: bold;
+}
+
+.txn-bar Button,
+.txn-bar Button.-style-default,
+.txn-bar Button.-style-flat {
+    height: 1;
+    min-width: 0;
+    padding: 0 1;
+    margin-left: 1;
+}
+
+.txn-badge {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    margin-right: 1;
+    text-style: bold;
+}
+
+.txn-badge.txn-active {
+    background: $warning-bg;
+    color: $warning;
+}
+
+.txn-badge.txn-aborted {
+    background: $danger-bg;
+    color: $danger;
+}
+
 .result-bar {
     height: 2;
     padding: 0 1;
@@ -740,6 +831,14 @@ ModalScreen {
 
 .modal-buttons Button {
     margin-left: 1;
+}
+
+.modal-txn .modal-buttons Button,
+.modal-txn .modal-buttons Button.-style-default,
+.modal-txn .modal-buttons Button.-style-flat {
+    width: auto;
+    min-width: 0;
+    padding: 0;
 }
 
 .hidden {

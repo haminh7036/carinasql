@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
 
@@ -35,6 +35,7 @@ from carinasql.ui.modals import (
     DatabasePickerModal,
     PasswordPromptModal,
     QuickJumpModal,
+    TransactionPromptModal,
 )
 from carinasql.ui.sidebar import NodeKey, SchemaSnapshot, Sidebar
 from carinasql.ui.sidebar_actions import open_sidebar_actions
@@ -156,6 +157,7 @@ class CarinaApp(App[None]):
                                 "  Ctrl+PgUp/PgDn     Switch tabs (or Alt+1..9, Ctrl+Left/Right)\n"
                                 "  F5 / Ctrl+R        Run SQL  |  F9: run stmt  |  F8: explain  |  Alt+F: format\n"
                                 "  Alt+C              Cancel query  |  [/]: result sets  |  Ctrl+O/S: open/save .sql\n"
+                                "  Alt+T / M / R      Toggle manual txn / Commit / Rollback  |  Alt+L: row limit\n"
                                 "  Alt+H              History  |  Tab / Ctrl+Space: autocomplete  |  x: export\n"
                                 "  Table grid         /: filter (Enter/Ctrl+L/c)  s: sort  i: +row  Ctrl+D: dup\n"
                                 "                     e: edit  d: del  Ctrl+S: save  u: revert  g: FK\n"
@@ -261,6 +263,8 @@ class CarinaApp(App[None]):
 
     def on_unmount(self) -> None:
         self.save_workspace()
+        sessions = self._detach_tab_sessions()
+        _close_unique_drivers(sessions)
         _close_unique_drivers([*self.drivers.values(), *self.db_drivers.values()])
         self.drivers.clear()
         self.db_drivers.clear()
@@ -375,6 +379,116 @@ class CarinaApp(App[None]):
             self.schema_objects.pop(key, None)
         self.server_databases.pop(connection_id, None)
         return old_drivers
+
+    def _matching_query_tabs(
+        self,
+        connection_id: str | None = None,
+        database: str | None = None,
+    ) -> list[QueryTabPane]:
+        try:
+            tabs = self._workspace_tabs
+        except Exception:
+            return []
+        matched: list[QueryTabPane] = []
+        for pane_id in self._tab_order:
+            if pane_id == "welcome-tab":
+                continue
+            try:
+                pane = tabs.get_pane(pane_id)
+            except Exception:
+                continue
+            if not isinstance(pane, QueryTabPane):
+                continue
+            if connection_id is not None and pane.connection_id != connection_id:
+                continue
+            if database is not None and pane.database != database:
+                continue
+            matched.append(pane)
+        return matched
+
+    def _pending_txn_tabs(
+        self,
+        connection_id: str | None = None,
+        database: str | None = None,
+    ) -> list[QueryTabPane]:
+        return [
+            pane
+            for pane in self._matching_query_tabs(connection_id, database)
+            if pane.has_open_transaction()
+        ]
+
+    def _detach_tab_sessions(
+        self,
+        connection_id: str | None = None,
+        database: str | None = None,
+    ) -> list[DatabaseDriver]:
+        detached: list[DatabaseDriver] = []
+        for pane in self._matching_query_tabs(connection_id, database):
+            session = pane.take_session_driver()
+            if session is not None:
+                detached.append(session)
+        return detached
+
+    def _guard_pending_transactions(
+        self,
+        pending: list[QueryTabPane],
+        *,
+        action_label: str,
+        on_proceed: Callable[[], None],
+    ) -> None:
+        if not pending:
+            on_proceed()
+            return
+        names = ", ".join(p.title_text for p in pending)
+        has_aborted = any(p.transaction_state() == "aborted" for p in pending)
+        if has_aborted:
+            message = (
+                f"Aborted transaction in: {names}.\n"
+                f"Roll back before continuing ({action_label})."
+            )
+        else:
+            message = (
+                f"Uncommitted transaction in: {names}.\n"
+                f"Commit or roll back before continuing ({action_label})."
+            )
+
+        def _on_choice(choice: str | None) -> None:
+            if choice == "commit":
+                self.run_worker(
+                    self._resolve_pending_txns(pending, commit=True, on_proceed=on_proceed),
+                    exclusive=False,
+                )
+            elif choice == "rollback":
+                self.run_worker(
+                    self._resolve_pending_txns(pending, commit=False, on_proceed=on_proceed),
+                    exclusive=False,
+                )
+
+        self.push_screen(
+            TransactionPromptModal(
+                "Uncommitted Transaction",
+                message,
+                commit_label=f"Commit & {action_label}",
+                rollback_label=f"Rollback & {action_label}",
+                allow_commit=not has_aborted,
+            ),
+            _on_choice,
+        )
+
+    async def _resolve_pending_txns(
+        self,
+        pending: list[QueryTabPane],
+        *,
+        commit: bool,
+        on_proceed: Callable[[], None],
+    ) -> None:
+        for pane in pending:
+            if not pane.has_open_transaction():
+                continue
+            ok = await (pane.commit_transaction() if commit else pane.rollback_transaction())
+            if not ok:
+                return
+        on_proceed()
 
     async def _close_tabs_matching(
         self,
@@ -495,6 +609,9 @@ class CarinaApp(App[None]):
             self.notify(f"Connection failed: {exc}", severity="error")
             return False
 
+        old_sessions = self._detach_tab_sessions(profile.id)
+        if old_sessions:
+            await asyncio.to_thread(_close_unique_drivers, old_sessions)
         old_drivers = self._pop_connection_state(profile.id)
         if old_drivers:
             await asyncio.to_thread(_close_unique_drivers, old_drivers)
@@ -942,6 +1059,16 @@ class CarinaApp(App[None]):
         def _on_picked(target_db: str | None) -> None:
             if target_db is None or target_db == pane.database:
                 return
+            if pane.has_open_transaction():
+                self._guard_pending_transactions(
+                    [pane],
+                    action_label="Switch",
+                    on_proceed=lambda: self.run_worker(
+                        self._rebind_query_tab_database(pane, target_db),
+                        exclusive=False,
+                    ),
+                )
+                return
             self.run_worker(
                 self._rebind_query_tab_database(pane, target_db),
                 exclusive=False,
@@ -953,14 +1080,30 @@ class CarinaApp(App[None]):
         )
 
     async def _rebind_query_tab_database(self, pane: QueryTabPane, target_db: str) -> None:
+        was_manual = pane.is_manual_mode()
+        old_session = pane.take_session_driver()
+        if old_session is not None:
+            await asyncio.to_thread(_close_unique_drivers, [old_session])
         driver = await self.ensure_database_driver(pane.connection_id, target_db)
         if driver is None:
+            pane._sync_transaction_ui()
             return
+        new_session: DatabaseDriver | None = None
+        if was_manual:
+            try:
+                new_session = await asyncio.to_thread(driver.clone_session)
+            except DatabaseError as exc:
+                self.notify(
+                    f"Manual session unavailable on '{target_db}'; switched to Auto:ON ({exc})",
+                    severity="warning",
+                )
+                new_session = None
         db_key: DbKey = (pane.connection_id, target_db)
         pane.rebind_driver(
             driver,
             target_db,
             lambda key=db_key: self.catalogs.get(key, SchemaCatalog({}, {})),
+            session_driver=new_session,
         )
         self.notify(f"{pane.title_text} -> {target_db}")
 
@@ -992,6 +1135,14 @@ class CarinaApp(App[None]):
         if pane_id not in self._tab_order:
             return
         tabs = self._workspace_tabs
+        try:
+            pane = tabs.get_pane(pane_id)
+        except Exception:
+            pane = None
+        if isinstance(pane, QueryTabPane):
+            old_session = pane.take_session_driver()
+            if old_session is not None:
+                await asyncio.to_thread(_close_unique_drivers, [old_session])
         idx = self._tab_order.index(pane_id)
         self._tab_order.pop(idx)
         await tabs.remove_pane(pane_id)
@@ -1025,7 +1176,23 @@ class CarinaApp(App[None]):
                 _on_confirm,
             )
             return
+        if isinstance(pane, QueryTabPane) and pane.has_open_transaction():
+            self._guard_pending_transactions(
+                [pane],
+                action_label="Close",
+                on_proceed=lambda: self.run_worker(
+                    self._remove_tab_by_id(active_id), exclusive=False
+                ),
+            )
+            return
         await self._remove_tab_by_id(active_id)
+
+    async def action_quit(self) -> None:
+        pending = self._pending_txn_tabs()
+        if not pending:
+            self.exit()
+            return
+        self._guard_pending_transactions(pending, action_label="Quit", on_proceed=self.exit)
 
     def action_new_connection(self) -> None:
         def _on_saved(profile: ConnectionProfile | None) -> None:
@@ -1055,8 +1222,19 @@ class CarinaApp(App[None]):
             )
 
         def _on_saved(updated: ConnectionProfile | None) -> None:
-            if updated is not None:
-                self.run_worker(self.connect_profile(updated, persist=True), exclusive=False)
+            if updated is None:
+                return
+            pending = self._pending_txn_tabs(profile.id)
+            if pending:
+                self._guard_pending_transactions(
+                    pending,
+                    action_label="Reconnect",
+                    on_proceed=lambda: self.run_worker(
+                        self.connect_profile(updated, persist=True), exclusive=False
+                    ),
+                )
+                return
+            self.run_worker(self.connect_profile(updated, persist=True), exclusive=False)
 
         self.push_screen(
             ConnectionModal(
@@ -1156,12 +1334,47 @@ class CarinaApp(App[None]):
     ) -> None:
         await self.connect_saved_profile(event.connection_id)
 
+    def request_disconnect_database(self, connection_id: str, database: str) -> None:
+        open_keys = [k for k in self.db_drivers if k[0] == connection_id]
+        if len(open_keys) <= 1:
+            self.request_disconnect_connection(connection_id)
+            return
+        pending = self._pending_txn_tabs(connection_id, database=database)
+        if pending:
+            self._guard_pending_transactions(
+                pending,
+                action_label="Disconnect",
+                on_proceed=lambda: self.run_worker(
+                    self.disconnect_database(connection_id, database), exclusive=False
+                ),
+            )
+            return
+        self.run_worker(self.disconnect_database(connection_id, database), exclusive=False)
+
+    def request_disconnect_connection(self, connection_id: str) -> None:
+        pending = self._pending_txn_tabs(connection_id)
+        if pending:
+            self._guard_pending_transactions(
+                pending,
+                action_label="Disconnect",
+                on_proceed=lambda: self.run_worker(
+                    self.disconnect_connection(connection_id), exclusive=False
+                ),
+            )
+            return
+        self.run_worker(self.disconnect_connection(connection_id), exclusive=False)
+
     async def disconnect_database(self, connection_id: str, database: str) -> None:
         open_keys = [k for k in self.db_drivers if k[0] == connection_id]
         if len(open_keys) <= 1:
             await self.disconnect_connection(connection_id)
             return
         key = (connection_id, database)
+        if key not in self.db_drivers:
+            return
+        old_sessions = self._detach_tab_sessions(connection_id, database=database)
+        if old_sessions:
+            await asyncio.to_thread(_close_unique_drivers, old_sessions)
         drv = self.db_drivers.pop(key, None)
         if drv is None:
             return
@@ -1181,6 +1394,9 @@ class CarinaApp(App[None]):
             self.notify(f"Disconnected: {profile.name}/{database}")
 
     async def disconnect_connection(self, connection_id: str) -> None:
+        old_sessions = self._detach_tab_sessions(connection_id)
+        if old_sessions:
+            await asyncio.to_thread(_close_unique_drivers, old_sessions)
         old_drivers = self._pop_connection_state(connection_id)
         if old_drivers:
             await asyncio.to_thread(_close_unique_drivers, old_drivers)
@@ -1195,19 +1411,29 @@ class CarinaApp(App[None]):
         profile = self.profiles.get(connection_id)
         if profile is None:
             return
-        preview = (
-            f"Remove saved connection '{profile.name}' ({profile.dialect})\n"
-            "and delete its saved keyring password (if any)?"
-        )
 
-        def _on_confirm(confirmed: bool | None) -> None:
-            if confirmed:
-                self.run_worker(self.delete_connection(connection_id), exclusive=False)
+        def _confirm_delete() -> None:
+            preview = (
+                f"Remove saved connection '{profile.name}' ({profile.dialect})\n"
+                "and delete its saved keyring password (if any)?"
+            )
 
-        self.push_screen(
-            ConfirmSqlModal("Delete Connection", preview, confirm_label="Delete"),
-            _on_confirm,
-        )
+            def _on_confirm(confirmed: bool | None) -> None:
+                if confirmed:
+                    self.run_worker(self.delete_connection(connection_id), exclusive=False)
+
+            self.push_screen(
+                ConfirmSqlModal("Delete Connection", preview, confirm_label="Delete"),
+                _on_confirm,
+            )
+
+        pending = self._pending_txn_tabs(connection_id)
+        if pending:
+            self._guard_pending_transactions(
+                pending, action_label="Delete", on_proceed=_confirm_delete
+            )
+            return
+        _confirm_delete()
 
     async def delete_connection(self, connection_id: str) -> None:
         profile = self.profiles.get(connection_id)
@@ -1269,12 +1495,12 @@ class CarinaApp(App[None]):
     async def on_sidebar_database_disconnect_requested(
         self, event: Sidebar.DatabaseDisconnectRequested
     ) -> None:
-        await self.disconnect_database(event.connection_id, event.database)
+        self.request_disconnect_database(event.connection_id, event.database)
 
     async def on_sidebar_connection_disconnect_requested(
         self, event: Sidebar.ConnectionDisconnectRequested
     ) -> None:
-        await self.disconnect_connection(event.connection_id)
+        self.request_disconnect_connection(event.connection_id)
 
     async def on_sidebar_connection_delete_requested(
         self, event: Sidebar.ConnectionDeleteRequested

@@ -36,6 +36,9 @@
 | `Alt+F` | Format selection or full SQL editor via `sqlglot` |
 | `Alt+C` | Cancel running query in active query tab |
 | `Alt+L` | Cycle query row fetch limit (`1000` / `5000` / `10000` / unlimited) |
+| `Alt+T` | Toggle auto-commit / manual transaction mode in active query tab |
+| `Alt+M` | Commit open manual transaction in active query tab |
+| `Alt+R` | Roll back open or aborted manual transaction in active query tab |
 | `Alt+D` | Switch database in active PostgreSQL query tab |
 | `Ctrl+O` / `Ctrl+S` | Open / save `.sql` file in active query tab |
 | `[` / `]` (query grid) | Switch previous / next result set |

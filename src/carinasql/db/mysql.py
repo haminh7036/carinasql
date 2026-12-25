@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ssl
+from dataclasses import replace
 from typing import Any
 
 from carinasql.db.base import (
@@ -13,6 +14,7 @@ from carinasql.db.base import (
     ForeignKeyInfo,
     IndexInfo,
     TableObject,
+    TransactionState,
 )
 from carinasql.sql_utils import qualify_table
 
@@ -34,9 +36,26 @@ def _import_pymysql() -> Any:
 class MySQLDriver(DatabaseDriver):
     dialect = "mysql"
 
-    def __init__(self, profile: Any) -> None:
+    def __init__(self, profile: Any, *, tunnel: Any = None) -> None:
         super().__init__(profile)
         self._thread_id: int | None = None
+        if tunnel is not None:
+            self._tunnel = tunnel
+            self._owns_tunnel = False
+
+    def transaction_state(self) -> TransactionState:
+        if not self._conn_is_open():
+            return "idle"
+        server_status = getattr(self._conn, "server_status", None)
+        if server_status is None:
+            return super().transaction_state()
+        # SERVER_STATUS_IN_TRANS bit is 0x0001 in the MySQL protocol.
+        return "active" if (int(server_status) & 1) else "idle"
+
+    def clone_session(self) -> MySQLDriver:
+        driver = MySQLDriver(replace(self.profile), tunnel=self._tunnel)
+        driver.connect()
+        return driver
 
     def _connect_kwargs(
         self,

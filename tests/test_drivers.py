@@ -801,3 +801,167 @@ def test_postgres_and_mysql_read_only_session_setup_and_guards(monkeypatch: Any)
         pass
     assert my_fail_conn.closed is True
     assert my_fail.is_connected() is False
+
+
+def test_postgres_and_mysql_manual_transaction_state_and_clone_session(monkeypatch: Any) -> None:
+    from carinasql.db.base import DatabaseError
+
+    # PostgreSQL: IDLE(0), ACTIVE(1), INTRANS(2), INERROR(3)
+    class _PgInfo:
+        def __init__(self, status: int) -> None:
+            self.transaction_status = status
+
+    class _PgTxnConn(_FakeConn):
+        def __init__(self, cursor: _FakeCursor) -> None:
+            super().__init__(cursor)
+            self.info = _PgInfo(0)
+
+        def commit(self) -> None:
+            super().commit()
+            self.info.transaction_status = 0
+
+        def rollback(self) -> None:
+            super().rollback()
+            self.info.transaction_status = 0
+
+    class _PgTxnCursor(_FakeCursor):
+        def __init__(self, conn: _PgTxnConn) -> None:
+            super().__init__()
+            self._conn = conn
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            if "BAD_SQL" in sql:
+                self._conn.info.transaction_status = 3
+                raise RuntimeError("division by zero")
+            if sql.strip().upper().startswith("UPDATE"):
+                self._conn.info.transaction_status = 2
+
+    pg_conns: list[_PgTxnConn] = []
+
+    def _pg_connect(**kwargs: Any) -> _PgTxnConn:
+        conn = _PgTxnConn(_FakeCursor())
+        conn._cursor = _PgTxnCursor(conn)
+        pg_conns.append(conn)
+        return conn
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = _pg_connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    class _Tunnel:
+        is_running = True
+        local_address = ("127.0.0.1", 49123)
+
+        def close(self) -> None:
+            pass
+
+    tunnel = _Tunnel()
+    pg_drv = PostgresDriver(
+        ConnectionProfile(
+            name="pg",
+            dialect="postgresql",
+            host="db.internal",
+            database="app",
+            username="u",
+            read_only=True,
+            ssl_mode="require",
+        ),
+        tunnel=tunnel,
+    )
+    pg_drv._owns_tunnel = True
+    pg_drv.connect()
+    pg_session = pg_drv.clone_session()
+    assert pg_session is not pg_drv
+    assert pg_session._tunnel is tunnel
+    assert pg_session._owns_tunnel is False
+    assert pg_session.profile.read_only is True
+    assert pg_session.transaction_state() == "idle"
+
+    sess_conn = pg_conns[1]
+    commits_before = sess_conn.commits
+    res = pg_session.execute_query("UPDATE items SET x = 1", autocommit=False)
+    assert res.transaction_state == "active"
+    assert pg_session.transaction_state() == "active"
+    assert sess_conn.commits == commits_before
+
+    try:
+        pg_session.execute_query("SELECT BAD_SQL", autocommit=False)
+        raise AssertionError("Expected DatabaseError")
+    except DatabaseError as exc:
+        assert "aborted" in str(exc).lower()
+        assert "ROLLBACK" in str(exc)
+    assert sess_conn.rollbacks == 0
+    assert pg_session.transaction_state() == "aborted"
+
+    try:
+        pg_session.commit_transaction()
+        raise AssertionError("Expected commit rejection while aborted")
+    except DatabaseError as exc:
+        assert "aborted" in str(exc).lower()
+
+    pg_session.rollback_transaction()
+    assert pg_session.transaction_state() == "idle"
+    assert sess_conn.rollbacks == 1
+
+    # MySQL: server_status & 1 tracks active transaction and clone_session shares tunnel
+    class _MyTxnConn(_FakeConn):
+        def __init__(self, cursor: _FakeCursor) -> None:
+            super().__init__(cursor)
+            self.server_status = 0
+
+        def commit(self) -> None:
+            super().commit()
+            self.server_status = 0
+
+        def rollback(self) -> None:
+            super().rollback()
+            self.server_status = 0
+
+    class _MyTxnCursor(_FakeCursor):
+        def __init__(self, conn: _MyTxnConn) -> None:
+            super().__init__()
+            self._conn = conn
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            if sql.strip().upper().startswith("UPDATE"):
+                self._conn.server_status = 1
+
+    my_conns: list[_MyTxnConn] = []
+
+    def _my_connect(**kwargs: Any) -> _MyTxnConn:
+        conn = _MyTxnConn(_FakeCursor())
+        conn._cursor = _MyTxnCursor(conn)
+        my_conns.append(conn)
+        return conn
+
+    fake_pymysql = types.ModuleType("pymysql")
+    fake_pymysql.connect = _my_connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymysql", fake_pymysql)
+
+    my_drv = MySQLDriver(
+        ConnectionProfile(
+            name="my",
+            dialect="mysql",
+            host="mysql.internal",
+            database="shop",
+            username="root",
+        ),
+        tunnel=tunnel,
+    )
+    my_drv._owns_tunnel = True
+    my_drv.connect()
+    my_session = my_drv.clone_session()
+    assert my_session is not my_drv
+    assert my_session._tunnel is tunnel
+    assert my_session._owns_tunnel is False
+    assert my_session.transaction_state() == "idle"
+
+    res_my = my_session.execute_query("UPDATE orders SET total = 10", autocommit=False)
+    assert res_my.transaction_state == "active"
+    assert my_session.transaction_state() == "active"
+    assert my_conns[1].commits == 0
+    my_session.commit_transaction()
+    assert my_session.transaction_state() == "idle"
+    assert my_conns[1].commits == 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from carinasql.db.base import (
     ForeignKeyInfo,
     IndexInfo,
     TableObject,
+    TransactionState,
 )
 from carinasql.sql_utils import quote_ident
 
@@ -41,6 +43,20 @@ class SQLiteDriver(DatabaseDriver):
         # Commit comment-prefixed DML or WITH ... RETURNING when SQLite opened a write txn.
         if conn.in_transaction:
             conn.commit()
+
+    def transaction_state(self) -> TransactionState:
+        if self._conn is None:
+            return "idle"
+        return "active" if bool(getattr(self._conn, "in_transaction", False)) else "idle"
+
+    def clone_session(self) -> SQLiteDriver:
+        target = self.profile.file_path or ":memory:"
+        if target == ":memory:":
+            # shortcut: :memory: SQLite shares one DB connection; file-backed SQLite isolates sessions.
+            return self
+        driver = SQLiteDriver(replace(self.profile))
+        driver.connect()
+        return driver
 
     def _is_cancel_error(self, exc: Exception) -> bool:
         return super()._is_cancel_error(exc) or (

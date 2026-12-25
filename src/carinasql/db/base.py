@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -12,6 +13,7 @@ from typing import Any, Literal
 
 from carinasql.config import ConnectionProfile
 from carinasql.sql_utils import (
+    LEADING_COMMENTS_RE,
     build_delete_statement,
     build_insert_statement,
     build_row_update_statement,
@@ -22,6 +24,11 @@ from carinasql.sql_utils import (
 )
 
 DEFAULT_QUERY_ROW_LIMIT = 1000
+TransactionState = Literal["idle", "active", "aborted"]
+_TXN_END_RE = re.compile(r"^(?:COMMIT\b|END\b|ROLLBACK\b(?!\s+TO\b))", re.IGNORECASE)
+_ABORTED_TXN_HINT = (
+    "\nTransaction is aborted — run ROLLBACK (Alt+R or Rollback) to recover."
+)
 
 
 class DatabaseError(Exception):
@@ -100,6 +107,7 @@ class QueryResult:
     is_tabular: bool
     result_sets: list[ResultSet] = field(default_factory=list)
     truncated: bool = False
+    transaction_state: TransactionState = "idle"
 
 
 class DatabaseDriver(ABC):
@@ -117,6 +125,7 @@ class DatabaseDriver(ABC):
         self._owns_tunnel = False
         self._effective_host = ""
         self._effective_port = 0
+        self._manual_txn_active = False
 
     def _resolve_connect_target(self, default_port: int) -> tuple[str, int]:
         if self._tunnel is not None and self._tunnel.is_running:
@@ -149,6 +158,7 @@ class DatabaseDriver(ABC):
                 self._owns_tunnel = False
         self._effective_host = ""
         self._effective_port = 0
+        self._manual_txn_active = False
 
     def adopt_tunnel(self, other: DatabaseDriver) -> None:
         """Transfer ownership of a shared SSH tunnel from another driver."""
@@ -170,6 +180,7 @@ class DatabaseDriver(ABC):
                     finally:
                         self._conn = None
             finally:
+                self._manual_txn_active = False
                 self._close_owned_tunnel()
 
     def _conn_is_open(self) -> bool:
@@ -178,6 +189,40 @@ class DatabaseDriver(ABC):
     def is_connected(self) -> bool:
         """Return True if the connection is open."""
         return self._conn_is_open()
+
+    def transaction_state(self) -> TransactionState:
+        """Return the active transaction state ('idle', 'active', or 'aborted')."""
+        if not self._conn_is_open():
+            return "idle"
+        return "active" if self._manual_txn_active else "idle"
+
+    def commit_transaction(self) -> None:
+        """Commit the open manual transaction."""
+        with self._lock:
+            conn = self._require_conn()
+            if self.transaction_state() == "aborted":
+                raise DatabaseError(
+                    "Current transaction is aborted; roll back before committing."
+                )
+            try:
+                conn.commit()
+                self._manual_txn_active = False
+            except Exception as exc:
+                raise DatabaseError(str(exc)) from exc
+
+    def rollback_transaction(self) -> None:
+        """Roll back the open manual transaction."""
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                conn.rollback()
+                self._manual_txn_active = False
+            except Exception as exc:
+                raise DatabaseError(str(exc)) from exc
+
+    def clone_session(self) -> DatabaseDriver:
+        """Open a dedicated session driver for manual transactions when supported."""
+        return self
 
     def _require_conn(self) -> Any:
         if not self._conn_is_open():
@@ -497,6 +542,7 @@ class DatabaseDriver(ABC):
         writer: Callable[[list[str], Iterator[tuple[Any, ...]]], int],
         *,
         batch_size: int = 1000,
+        autocommit: bool = True,
     ) -> int:
         """Stream all rows returned by a single SQL query into writer."""
         batch_size = max(1, batch_size)
@@ -518,25 +564,41 @@ class DatabaseDriver(ABC):
                                 yield tuple(row)
 
                     count = writer(columns, _iter_rows())
-                self._commit_after_select(conn)
+                if autocommit:
+                    self._commit_after_select(conn)
+                else:
+                    self._manual_txn_active = True
                 return count
             except (OSError, DatabaseError):
-                self._rollback_quietly()
+                if autocommit:
+                    self._rollback_quietly()
                 raise
             except Exception as exc:
-                self._rollback_quietly()
+                if autocommit:
+                    self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
+
+    def _update_manual_txn_flag(self, statement: str) -> None:
+        stripped = LEADING_COMMENTS_RE.sub("", statement)
+        if _TXN_END_RE.match(stripped):
+            self._manual_txn_active = False
+        else:
+            self._manual_txn_active = True
 
     def execute_query(
         self,
         sql: str,
         *,
         row_limit: int | None = DEFAULT_QUERY_ROW_LIMIT,
+        autocommit: bool = True,
     ) -> QueryResult:
         """Execute one or more semicolon-separated SQL statements."""
         statements = [stmt for _, _, stmt in split_sql_statements(sql, dialect=self.dialect)]
         if not statements:
-            return QueryResult([], [], 0, 0.0, "Empty query.", False)
+            return QueryResult(
+                [], [], 0, 0.0, "Empty query.", False,
+                transaction_state=self.transaction_state(),
+            )
         effective_limit = row_limit if (row_limit is not None and row_limit > 0) else None
         with self._lock:
             conn = self._require_conn()
@@ -547,7 +609,8 @@ class DatabaseDriver(ABC):
             try:
                 for idx, statement in enumerate(statements, start=1):
                     if self._cancel_requested.is_set():
-                        self._rollback_quietly()
+                        if autocommit:
+                            self._rollback_quietly()
                         raise QueryCancelledError("Query cancelled.")
                     try:
                         with self._cursor(conn) as cur:
@@ -579,25 +642,36 @@ class DatabaseDriver(ABC):
                                     total_affected += int(affected)
                                 if nextset is None or not nextset():
                                     break
+                        if not autocommit:
+                            self._update_manual_txn_flag(statement)
                     except Exception as exc:
-                        self._rollback_quietly()
+                        if autocommit:
+                            self._rollback_quietly()
+                        else:
+                            self._manual_txn_active = True
                         if self._is_cancel_error(exc):
                             raise QueryCancelledError("Query cancelled.") from exc
-                        if len(statements) == 1:
-                            raise DatabaseError(str(exc)) from exc
-                        raise DatabaseError(
-                            f"Statement {idx}/{len(statements)}: {exc}"
-                        ) from exc
+                        msg = (
+                            str(exc)
+                            if len(statements) == 1
+                            else f"Statement {idx}/{len(statements)}: {exc}"
+                        )
+                        if not autocommit and self.transaction_state() == "aborted":
+                            msg += _ABORTED_TXN_HINT
+                        raise DatabaseError(msg) from exc
 
                 if self._cancel_requested.is_set():
-                    self._rollback_quietly()
+                    if autocommit:
+                        self._rollback_quietly()
                     raise QueryCancelledError("Query cancelled.")
 
-                if len(statements) > 1 or not result_sets:
-                    conn.commit()
-                else:
-                    self._commit_after_select(conn)
+                if autocommit:
+                    if len(statements) > 1 or not result_sets:
+                        conn.commit()
+                    else:
+                        self._commit_after_select(conn)
 
+                txn_state = self.transaction_state()
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
                 any_truncated = any(rs.truncated for rs in result_sets)
                 if len(statements) == 1:
@@ -657,6 +731,7 @@ class DatabaseDriver(ABC):
                         is_tabular=True,
                         result_sets=result_sets,
                         truncated=any_truncated,
+                        transaction_state=txn_state,
                     )
                 return QueryResult(
                     columns=[],
@@ -667,11 +742,18 @@ class DatabaseDriver(ABC):
                     is_tabular=False,
                     result_sets=[],
                     truncated=False,
+                    transaction_state=txn_state,
                 )
             except DatabaseError:
                 raise
             except Exception as exc:
-                self._rollback_quietly()
+                if autocommit:
+                    self._rollback_quietly()
+                else:
+                    self._manual_txn_active = True
                 if self._is_cancel_error(exc):
                     raise QueryCancelledError("Query cancelled.") from exc
-                raise DatabaseError(str(exc)) from exc
+                msg = str(exc)
+                if not autocommit and self.transaction_state() == "aborted":
+                    msg += _ABORTED_TXN_HINT
+                raise DatabaseError(msg) from exc
