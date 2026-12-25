@@ -18,7 +18,6 @@ from carinasql.sql_utils import (
     build_row_update_statement,
     build_select_template,
     build_truncate_table_statement,
-    build_update_statement,
     format_cell,
     format_sql,
     format_sql_export_literal,
@@ -42,34 +41,14 @@ def test_qualify_table() -> None:
     assert qualify_table(None, "orders", "sqlite") == '"orders"'
 
 
-def test_build_update_statement_sqlite() -> None:
-    sql, params, preview = build_update_statement(
-        "sqlite", "main", "customers", "name", "O'Brien", {"id": 4}
-    )
-    assert sql == 'UPDATE "main"."customers" SET "name" = ? WHERE "id" = ?'
-    assert params == ["O'Brien", 4]
-    assert preview == 'UPDATE "main"."customers" SET "name" = \'O\'\'Brien\' WHERE "id" = 4;'
-
-
-def test_build_update_statement_postgres_composite_pk_and_null() -> None:
-    sql, params, preview = build_update_statement(
-        "postgresql", "public", "items", "note", None, {"tenant_id": 2, "item_id": 9}
-    )
-    assert (
-        sql
-        == 'UPDATE "public"."items" SET "note" = %s WHERE "tenant_id" = %s AND "item_id" = %s'
-    )
-    assert params == [None, 2, 9]
-    assert "SET \"note\" = NULL" in preview
-    assert '"tenant_id" = 2 AND "item_id" = 9' in preview
-
-
-def test_build_update_statement_requires_pk() -> None:
-    with pytest.raises(ValueError, match="Primary key"):
-        build_update_statement("sqlite", "main", "logs", "msg", "hi", {})
-
-
 def test_build_row_update_statement_multi_column_and_validation() -> None:
+    sq_sql, sq_params, sq_preview = build_row_update_statement(
+        "sqlite", "main", "customers", {"name": "O'Brien"}, {"id": 4}
+    )
+    assert sq_sql == 'UPDATE "main"."customers" SET "name" = ? WHERE "id" = ?'
+    assert sq_params == ["O'Brien", 4]
+    assert sq_preview == 'UPDATE "main"."customers" SET "name" = \'O\'\'Brien\' WHERE "id" = 4;'
+
     sql, params, preview = build_row_update_statement(
         "postgresql",
         "public",

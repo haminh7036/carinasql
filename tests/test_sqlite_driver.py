@@ -59,8 +59,10 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         assert filtered.total_rows > 0
         assert all(r[filtered.columns.index("status")] == "paid" for r in filtered.rows)
 
-        # Update cell & verify
-        updated = driver.update_cell("main", "orders", "notes", "verified note", {"id": 1})
+        # Update cell via staged transaction & verify
+        updated = driver.apply_staged_changes(
+            "main", "orders", [({"notes": "verified note"}, {"id": 1})], []
+        )
         assert updated == 1
         check = driver.execute_query("SELECT notes FROM orders WHERE id = 1")
         assert check.is_tabular
@@ -76,7 +78,7 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         temp_id = driver.execute_query(
             "SELECT id FROM customers WHERE email = 'temp@example.com'"
         ).rows[0][0]
-        deleted = driver.delete_row("main", "customers", {"id": temp_id})
+        deleted = driver.apply_staged_changes("main", "customers", [], [{"id": temp_id}])
         assert deleted == 1
 
         # Comment-prefixed DML with RETURNING commits immediately
@@ -107,7 +109,7 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
         helper_id = driver.execute_query(
             "SELECT id FROM customers WHERE email = 'helper@example.com'"
         ).rows[0][0]
-        assert driver.delete_row("main", "customers", {"id": helper_id}) == 1
+        assert driver.apply_staged_changes("main", "customers", [], [{"id": helper_id}]) == 1
 
         # Multi-statement script executes sequentially and returns final tabular result
         multi = driver.execute_query(

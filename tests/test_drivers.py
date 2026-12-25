@@ -224,7 +224,7 @@ def test_postgres_list_databases_open_database_and_summary(monkeypatch: Any) -> 
 
 def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> None:
     pg_cur = _FakeCursor(
-        rows=[("customer_id", "crm", "customers", "id", "CASCADE", "RESTRICT")]
+        rows=[("orders", "customer_id", "crm", "customers", "id", "CASCADE", "RESTRICT")]
     )
     fake_psycopg = types.ModuleType("psycopg")
     fake_psycopg.connect = lambda **_: _FakeConn(pg_cur)  # type: ignore[attr-defined]
@@ -241,7 +241,7 @@ def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> Non
     assert pg_fks[0].ref_column == "id"
 
     my_cur = _FakeCursor(
-        rows=[("customer_id", "shop_crm", "customers", "id", "CASCADE", "RESTRICT")]
+        rows=[("orders", "customer_id", "shop_crm", "customers", "id", "CASCADE", "RESTRICT")]
     )
     fake_pymysql = types.ModuleType("pymysql")
     fake_pymysql.connect = lambda **_: _FakeConn(my_cur)  # type: ignore[attr-defined]

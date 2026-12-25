@@ -213,25 +213,33 @@ class MySQLDriver(DatabaseDriver):
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
 
-    def list_all_foreign_keys(self, schema: str) -> dict[str, list[ForeignKeyInfo]]:
+    def _query_foreign_keys(
+        self,
+        schema: str,
+        table: str | None = None,
+    ) -> dict[str, list[ForeignKeyInfo]]:
+        sql = (
+            "SELECT kcu.TABLE_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, "
+            "kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, "
+            "rc.UPDATE_RULE, rc.DELETE_RULE "
+            "FROM information_schema.KEY_COLUMN_USAGE kcu "
+            "LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc "
+            "  ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA "
+            "  AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME "
+            "  AND rc.TABLE_NAME = kcu.TABLE_NAME "
+            "WHERE kcu.TABLE_SCHEMA = %s "
+            "  AND kcu.REFERENCED_TABLE_NAME IS NOT NULL "
+        )
+        params: tuple[str, ...] = (schema,)
+        if table is not None:
+            sql += "  AND kcu.TABLE_NAME = %s "
+            params = (schema, table)
+        sql += "ORDER BY kcu.TABLE_NAME, kcu.ORDINAL_POSITION"
         with self._lock:
             conn = self._require_conn()
             try:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT kcu.TABLE_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, "
-                        "kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, "
-                        "rc.UPDATE_RULE, rc.DELETE_RULE "
-                        "FROM information_schema.KEY_COLUMN_USAGE kcu "
-                        "LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc "
-                        "  ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA "
-                        "  AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME "
-                        "  AND rc.TABLE_NAME = kcu.TABLE_NAME "
-                        "WHERE kcu.TABLE_SCHEMA = %s "
-                        "  AND kcu.REFERENCED_TABLE_NAME IS NOT NULL "
-                        "ORDER BY kcu.TABLE_NAME, kcu.ORDINAL_POSITION",
-                        (schema,),
-                    )
+                    cur.execute(sql, params)
                     result: dict[str, list[ForeignKeyInfo]] = {}
                     for (
                         tbl_name,
@@ -257,6 +265,9 @@ class MySQLDriver(DatabaseDriver):
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
+
+    def list_all_foreign_keys(self, schema: str) -> dict[str, list[ForeignKeyInfo]]:
+        return self._query_foreign_keys(schema)
 
     def get_columns(self, schema: str, table: str) -> list[ColumnInfo]:
         with self._lock:
@@ -317,40 +328,7 @@ class MySQLDriver(DatabaseDriver):
                 raise DatabaseError(str(exc)) from exc
 
     def get_foreign_keys(self, schema: str, table: str) -> list[ForeignKeyInfo]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, "
-                        "kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, "
-                        "rc.UPDATE_RULE, rc.DELETE_RULE "
-                        "FROM information_schema.KEY_COLUMN_USAGE kcu "
-                        "LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc "
-                        "  ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA "
-                        "  AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME "
-                        "  AND rc.TABLE_NAME = kcu.TABLE_NAME "
-                        "WHERE kcu.TABLE_SCHEMA = %s AND kcu.TABLE_NAME = %s "
-                        "  AND kcu.REFERENCED_TABLE_NAME IS NOT NULL "
-                        "ORDER BY kcu.ORDINAL_POSITION",
-                        (schema, table),
-                    )
-                    fks = [
-                        ForeignKeyInfo(
-                            column=str(col),
-                            ref_table=str(ref_tbl),
-                            ref_column=str(ref_col),
-                            on_update=str(on_upd or ""),
-                            on_delete=str(on_del or ""),
-                            ref_schema=str(ref_sch or ""),
-                        )
-                        for col, ref_sch, ref_tbl, ref_col, on_upd, on_del in cur.fetchall()
-                    ]
-                self._commit_after_select(conn)
-                return fks
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        return self._query_foreign_keys(schema, table).get(table, [])
 
     def get_ddl(self, schema: str, table: str) -> str:
         with self._lock:

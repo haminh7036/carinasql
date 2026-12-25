@@ -4,19 +4,22 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 
 ## Architecture Map
 
-- `src/carinasql/config.py`: `ConnectionProfile`, `SecretStore` (OS keyring), `ConnectionStore` (mode `0o600`, no plaintext passwords), `write_json_atomic()`, `profile_from_target()`.
-- `src/carinasql/state.py`: `SavedTab`, `WorkspaceState`, `WorkspaceStore`, `HistoryStore` (mode `0o600`).
-- `src/carinasql/sql_complete.py`: `SchemaCatalog`, `CompletionItem`, schema-aware SQL autocomplete engine.
-- `src/carinasql/sql_utils.py`: dialect quoting, parameterized `UPDATE`/`DELETE` builders, DOM ID helper, cell formatting.
-- `src/carinasql/db/base.py`: `DatabaseDriver` ABC, shared lock/transaction/pagination/query/write logic, normalized `DatabaseError`.
-- `src/carinasql/db/{sqlite,postgres,mysql}.py`: dialect-specific connection setup and schema introspection only.
+- `src/carinasql/config.py`: `ConnectionProfile` (including optional SSH fields), `SecretStore` (OS keyring), `ConnectionStore` (mode `0o600`, no plaintext passwords/passphrases), `write_json_atomic()`, `profile_from_target()`.
+- `src/carinasql/ssh.py`: `SshTunnel` (`asyncssh` local port forwarding on a background asyncio thread) and `create_ssh_tunnel()`.
+- `src/carinasql/state.py`: `SavedTab`, `WorkspaceState` (including pane dimensions), `WorkspaceStore`, `HistoryStore` (mode `0o600`).
+- `src/carinasql/sql_complete.py`: `SchemaCatalog`, `ForeignKeyRef`, `CompletionItem`, `sqlglot`-backed SQL autocomplete engine (CTEs, subqueries, multi-line clauses, comment/string suppression, FK `JOIN ... ON`).
+- `src/carinasql/sql_utils.py`: dialect quoting, parameterized `UPDATE`/`DELETE`/`INSERT` and DDL builders, `LEADING_COMMENTS_RE`, `sqlglot_dialect_name()`, `format_sql()`, `build_explain_statement()`, `format_sql_export_literal()`, DOM ID helper, cell formatting.
+- `src/carinasql/db/base.py`: `DatabaseDriver` ABC, `QueryCancelledError`, `ResultSet`, shared lock/transaction/pagination/query/staged-write/export/tunnel lifecycle logic, normalized `DatabaseError`.
+- `src/carinasql/db/{sqlite,postgres,mysql}.py`: dialect-specific connection setup, cancellation, and schema introspection (with shared `_query_foreign_keys()` on PostgreSQL/MySQL).
 - `src/carinasql/db/demo.py`: sample SQLite DB generator for `carinasql --demo`.
 - `src/carinasql/ui/app.tcss`: single source of truth for colors, spacing, borders, and global widget overrides.
-- `src/carinasql/ui/modals.py`: `BaseModal` template and all dialogs.
+- `src/carinasql/ui/modals.py`: `BaseModal` template and all dialogs (including `ExportModal`, `ObjectActionsModal`, `SqlNameModal`).
 - `src/carinasql/ui/sidebar.py`: schema tree (`guide_depth = 2`) and connection actions.
-- `src/carinasql/ui/tabs/{table_tab,query_tab}.py`: independent workspace tab panes.
-- `src/carinasql/ui/helpers.py`: SQL syntax detection and shared `prompt_export_csv()`.
-- `src/carinasql/ui/app.py`: `CarinaApp` shell, workspace tab lifecycle, keybindings.
+- `src/carinasql/ui/sidebar_actions.py`: sidebar object action menu and DDL workflows operating on `CarinaApp`.
+- `src/carinasql/ui/splitter.py`: `PaneSplitter` draggable 1-cell divider for resizing adjacent panes.
+- `src/carinasql/ui/tabs/{table_tab,query_tab}.py`: independent workspace tab panes (staged edits, multi-result sets, cancellation, `EXPLAIN`, format, export).
+- `src/carinasql/ui/helpers.py`: SQL syntax detection, CSV/JSON/SQL `INSERT` export serializers, and shared `prompt_export()`.
+- `src/carinasql/ui/app.py`: `CarinaApp` shell, workspace tab lifecycle, multi-DB driver management, keybindings.
 - `tests/`: unit tests and async Textual Pilot tests.
 
 ## Engineering Rules
@@ -33,7 +36,7 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 
 ## Database & Threading Rules
 
-- Put shared driver logic (`fetch_page`, `update_cell`, `delete_row`, `execute_query`, locking, closing) in `db/base.py`. Keep dialect files limited to connection lifecycle and metadata queries.
+- Put shared driver logic (`fetch_page`, `insert_row`, `apply_staged_changes`, `execute_query`, `execute_ddl`, `export_rows`, locking, closing, tunnel management) in `db/base.py`. Keep dialect files limited to connection lifecycle, cancellation, and metadata queries.
 - Run blocking DB calls off the UI event loop with `asyncio.to_thread`.
 - Guard every driver mutation behind `self._lock`. Roll back on failure so connections do not stay in an aborted transaction state.
 - Inline cell edits and row deletes require primary key values, parameterized SQL from `sql_utils.py`, and user confirmation showing the SQL preview.
@@ -48,7 +51,7 @@ Hard engineering rules for AI coding tools working in CarinaSQL.
 - Always access the outer workspace tabs via `#workspace-tabs` (`self.query_one("#workspace-tabs", TabbedContent)`). Never call bare `query_one(TabbedContent)` because `TableTabPane` contains a nested `TabbedContent`.
 - Inside tab panes, query child widgets by scoped CSS classes (e.g. `.data-grid`, `.filter-input`). Do not introduce dynamic `self._xxx_id = f"{pane_id}-..."` fields unless required by `TabbedContent` pane IDs.
 - Wrap dynamic labels rendered in Rich/Textual widgets (`Tree`, `Static`) with `rich.text.Text(...)` so literal brackets like `[sqlite]` are not parsed as markup.
-- Reuse `prompt_export_csv()` from `ui/helpers.py` for CSV export.
+- Reuse `prompt_export()` and `export_rows()` from `ui/helpers.py` for CSV, JSON, and SQL `INSERT` exports.
 - Keep sidebar buttons and status lines within a 30-column sidebar and single-row toolbars without clipping or wrapping.
 
 ## Anti-AI-Slop Rules

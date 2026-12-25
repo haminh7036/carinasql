@@ -93,18 +93,6 @@ def build_row_update_statement(
     return sql, params, preview
 
 
-def build_update_statement(
-    dialect: str,
-    schema: str | None,
-    table: str,
-    column: str,
-    new_value: Any,
-    pk_values: dict[str, Any],
-) -> tuple[str, list[Any], str]:
-    """Build parameterized UPDATE SQL and a human-readable preview string."""
-    return build_row_update_statement(dialect, schema, table, {column: new_value}, pk_values)
-
-
 def build_delete_statement(
     dialect: str,
     schema: str | None,
@@ -433,7 +421,7 @@ def build_insert_template(
     return f"INSERT INTO {target} ({col_list})\nVALUES ({val_list});"
 
 
-_LEADING_COMMENTS_RE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
+LEADING_COMMENTS_RE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
 _EXPLAIN_START_RE = re.compile(r"^EXPLAIN\b", re.IGNORECASE)
 _SQLGLOT_DIALECTS = {
     "sqlite": "sqlite",
@@ -442,9 +430,14 @@ _SQLGLOT_DIALECTS = {
 }
 
 
+def sqlglot_dialect_name(dialect: str) -> str:
+    """Map a CarinaSQL driver dialect name to the matching sqlglot dialect name."""
+    return _SQLGLOT_DIALECTS.get(dialect, "sqlite")
+
+
 def build_explain_statement(sql: str, dialect: str) -> str:
     """Build a dialect-appropriate EXPLAIN statement without double-wrapping."""
-    body = _LEADING_COMMENTS_RE.sub("", sql).strip()
+    body = LEADING_COMMENTS_RE.sub("", sql).strip()
     while body.endswith(";"):
         body = body[:-1].rstrip()
     if not body or not _has_sql_code(body):
@@ -498,7 +491,7 @@ def format_sql(sql: str, *, dialect: str = "sqlite") -> str:
     import sqlglot
     from sqlglot.errors import SqlglotError
 
-    sg_dialect = _SQLGLOT_DIALECTS.get(dialect, "sqlite")
+    sg_dialect = sqlglot_dialect_name(dialect)
     try:
         statements = sqlglot.transpile(
             sql,

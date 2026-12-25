@@ -18,7 +18,7 @@ from textual.widgets.option_list import Option
 
 from carinasql.config import DEFAULT_PORTS, DEFAULT_SSH_PORT, ConnectionProfile
 from carinasql.db import ColumnInfo, DatabaseError, create_driver
-from carinasql.sql_utils import build_insert_statement, build_update_statement
+from carinasql.sql_utils import build_insert_statement, build_row_update_statement
 from carinasql.ui.helpers import ExportFormat, format_full_cell, raw_cell_text
 
 T = TypeVar("T")
@@ -460,12 +460,11 @@ class EditCellModal(BaseModal[tuple[bool, Any] | None]):
 
     def _refresh_preview(self) -> None:
         val = self._current_new_value()
-        _, _, preview = build_update_statement(
+        _, _, preview = build_row_update_statement(
             self._dialect,
             self._schema,
             self._table,
-            self._column,
-            val,
+            {self._column: val},
             self._pk_values,
         )
         self.query_one("#edit-cell-preview", Static).update(Text(preview))

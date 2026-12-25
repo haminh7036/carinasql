@@ -27,6 +27,7 @@ from carinasql.db import (
 )
 from carinasql.sql_complete import CompletionItem, SchemaCatalog, get_completions
 from carinasql.sql_utils import (
+    LEADING_COMMENTS_RE,
     build_explain_statement,
     format_cell,
     format_sql,
@@ -52,13 +53,12 @@ from carinasql.ui.splitter import PaneSplitter
 _NAV_HIDE_KEYS = frozenset(
     {"left", "right", "home", "end", "up", "down", "pageup", "pagedown", "enter"}
 )
-_LEADING_COMMENTS_RE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
 _DDL_START_RE = re.compile(r"^(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
 
 
 def _contains_ddl(sql: str, dialect: str) -> bool:
     for _, _, stmt in split_sql_statements(sql, dialect=dialect):
-        stripped = _LEADING_COMMENTS_RE.sub("", stmt)
+        stripped = LEADING_COMMENTS_RE.sub("", stmt)
         if _DDL_START_RE.match(stripped):
             return True
     return False

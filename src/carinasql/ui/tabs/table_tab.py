@@ -386,6 +386,15 @@ class TableTabPane(TabPane):
         subtabs.active = self._subtab_id("tab-data")
         self.query_one(".filter-input", Input).focus()
 
+    async def _run_guarded(
+        self,
+        action: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        if self.has_staged_changes():
+            self._guard_staged(action)
+        else:
+            await action()
+
     async def action_sort_current_column(self) -> None:
         if self._in_text_input():
             return
@@ -393,10 +402,7 @@ class TableTabPane(TabPane):
         col_idx = grid.cursor_column
         if 0 <= col_idx < len(self.columns):
             col_name = self.columns[col_idx]
-            if self.has_staged_changes():
-                self._guard_staged(lambda: self._toggle_sort(col_name))
-            else:
-                await self._toggle_sort(col_name)
+            await self._run_guarded(lambda: self._toggle_sort(col_name))
 
     async def _step_page(self, delta: int) -> None:
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
@@ -410,37 +416,25 @@ class TableTabPane(TabPane):
         if self._in_text_input():
             return
         if self.page > 1:
-            if self.has_staged_changes():
-                self._guard_staged(lambda: self._step_page(-1))
-            else:
-                await self._step_page(-1)
+            await self._run_guarded(lambda: self._step_page(-1))
 
     async def action_next_page(self) -> None:
         if self._in_text_input():
             return
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
         if self.page < total_pages:
-            if self.has_staged_changes():
-                self._guard_staged(lambda: self._step_page(1))
-            else:
-                await self._step_page(1)
+            await self._run_guarded(lambda: self._step_page(1))
 
     async def action_reload_table(self) -> None:
         if self._in_text_input():
             return
-        if self.has_staged_changes():
-            self._guard_staged(self.reload_all)
-        else:
-            await self.reload_all()
+        await self._run_guarded(self.reload_all)
 
     async def action_clear_filter(self) -> None:
         if self._in_text_input():
             return
         if self.where_clause:
-            if self.has_staged_changes():
-                self._guard_staged(lambda: self.apply_filter(""))
-            else:
-                await self.apply_filter("")
+            await self._run_guarded(lambda: self.apply_filter(""))
 
     def action_edit_cell(self) -> None:
         if self._in_text_input():
@@ -544,10 +538,7 @@ class TableTabPane(TabPane):
     async def action_cycle_page_size(self) -> None:
         if self._in_text_input():
             return
-        if self.has_staged_changes():
-            self._guard_staged(self._cycle_page_size_now)
-        else:
-            await self._cycle_page_size_now()
+        await self._run_guarded(self._cycle_page_size_now)
 
     def action_delete_row(self) -> None:
         if self._in_text_input():
@@ -1200,37 +1191,22 @@ class TableTabPane(TabPane):
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.has_class("filter-input"):
-            if self.has_staged_changes():
-                self._guard_staged(self._submit_filter_from_input)
-            else:
-                await self._submit_filter_from_input()
+            await self._run_guarded(self._submit_filter_from_input)
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         btn = event.button
         if btn.has_class("btn-apply"):
             value = self.query_one(".filter-input", Input).value
-            if self.has_staged_changes():
-                self._guard_staged(lambda: self.apply_filter(value))
-            else:
-                await self.apply_filter(value)
+            await self._run_guarded(lambda: self.apply_filter(value))
         elif btn.has_class("btn-clear"):
-            if self.has_staged_changes():
-                self._guard_staged(lambda: self.apply_filter(""))
-            else:
-                await self.apply_filter("")
+            await self._run_guarded(lambda: self.apply_filter(""))
         elif btn.has_class("btn-prev"):
             if self.page > 1:
-                if self.has_staged_changes():
-                    self._guard_staged(lambda: self._step_page(-1))
-                else:
-                    await self._step_page(-1)
+                await self._run_guarded(lambda: self._step_page(-1))
         elif btn.has_class("btn-next"):
             total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
             if self.page < total_pages:
-                if self.has_staged_changes():
-                    self._guard_staged(lambda: self._step_page(1))
-                else:
-                    await self._step_page(1)
+                await self._run_guarded(lambda: self._step_page(1))
         elif btn.has_class("btn-insert"):
             self.open_insert_row()
         elif btn.has_class("btn-duplicate"):
@@ -1250,10 +1226,7 @@ class TableTabPane(TabPane):
         if not event.data_table.has_class("data-grid"):
             return
         col_name = str(event.column_key.value)
-        if self.has_staged_changes():
-            self._guard_staged(lambda: self._toggle_sort(col_name))
-        else:
-            await self._toggle_sort(col_name)
+        await self._run_guarded(lambda: self._toggle_sort(col_name))
 
     def on_data_table_cell_selected(self, event: DataTable.CellSelected) -> None:
         if event.data_table.has_class("data-grid"):

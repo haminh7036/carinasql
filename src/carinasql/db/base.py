@@ -15,7 +15,6 @@ from carinasql.sql_utils import (
     build_delete_statement,
     build_insert_statement,
     build_row_update_statement,
-    build_update_statement,
     placeholder_for,
     qualify_table,
     quote_ident,
@@ -350,32 +349,6 @@ class DatabaseDriver(ABC):
         """Insert a single row into a table."""
         sql, params, _ = build_insert_statement(
             self.dialect, self._normalize_schema(schema), table, values
-        )
-        return self._run_write(sql, params)
-
-    def update_cell(
-        self,
-        schema: str,
-        table: str,
-        column: str,
-        new_value: Any,
-        pk_values: dict[str, Any],
-    ) -> int:
-        """Update a single column value identified by primary key values."""
-        sql, params, _ = build_update_statement(
-            self.dialect, self._normalize_schema(schema), table, column, new_value, pk_values
-        )
-        return self._run_write(sql, params)
-
-    def delete_row(
-        self,
-        schema: str,
-        table: str,
-        pk_values: dict[str, Any],
-    ) -> int:
-        """Delete a single row identified by primary key values."""
-        sql, params, _ = build_delete_statement(
-            self.dialect, self._normalize_schema(schema), table, pk_values
         )
         return self._run_write(sql, params)
 

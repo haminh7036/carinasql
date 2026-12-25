@@ -12,7 +12,7 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError, TokenError
 from sqlglot.tokens import Token, TokenType
 
-from carinasql.sql_utils import split_sql_statements
+from carinasql.sql_utils import split_sql_statements, sqlglot_dialect_name
 
 CompletionKind = Literal["keyword", "table", "view", "cte", "column", "schema", "join"]
 
@@ -174,12 +174,6 @@ _NON_IDENT_TYPES = frozenset(
     }
 )
 
-_DIALECT_MAP = {
-    "sqlite": "sqlite",
-    "postgresql": "postgres",
-    "mysql": "mysql",
-}
-
 _IDENT_TEXT_RE = re.compile(r"^[A-Za-z_]\w*$")
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 
@@ -240,7 +234,7 @@ class _StatementContext:
 
 
 def _sqlglot_dialect(dialect: str) -> tuple[str, Dialect]:
-    sg_name = _DIALECT_MAP.get(dialect, "sqlite")
+    sg_name = sqlglot_dialect_name(dialect)
     return sg_name, Dialect.get_or_raise(sg_name)
 
 
@@ -848,6 +842,179 @@ def _cursor_position_info(
     return clamped_col, offset
 
 
+def _extract_dot_context(
+    before_tokens: list[Token],
+    local_len: int,
+) -> tuple[int, str] | None:
+    if (
+        len(before_tokens) >= 2
+        and before_tokens[-1].token_type == TokenType.DOT
+        and before_tokens[-1].end == local_len - 1
+        and _is_ident_token(before_tokens[-2])
+    ):
+        return len(before_tokens) - 2, ""
+    if (
+        len(before_tokens) >= 3
+        and before_tokens[-2].token_type == TokenType.DOT
+        and before_tokens[-1].end == local_len - 1
+        and before_tokens[-2].end + 1 == before_tokens[-1].start
+        and _is_ident_token(before_tokens[-3])
+        and _is_ident_token(before_tokens[-1])
+    ):
+        return len(before_tokens) - 3, before_tokens[-1].text
+    return None
+
+
+def _complete_dot_context(
+    before_tokens: list[Token],
+    dot_qual_idx: int,
+    dot_prefix: str,
+    clamped_col: int,
+    catalog: SchemaCatalog,
+    ctx: _StatementContext,
+    *,
+    explicit: bool,
+    limit: int,
+) -> tuple[int, list[CompletionItem]]:
+    qualifier = before_tokens[dot_qual_idx].text
+    replace_start = clamped_col - len(dot_prefix)
+    prefix_lower = dot_prefix.lower()
+    target = _resolve_qualifier_target(qualifier, catalog, ctx)
+    if target is None:
+        if any(s.lower() == qualifier.lower() for s in catalog.schemas):
+            return replace_start, _dedupe_and_limit(
+                _object_items(catalog, prefix_lower, 0, allow_substring=explicit),
+                limit,
+            )
+        return replace_start, []
+
+    scored: list[tuple[int, CompletionItem]] = []
+    boosted_cols: set[str] = set()
+    if dot_qual_idx >= 1 and before_tokens[dot_qual_idx - 1].token_type == TokenType.ON:
+        on_idx = dot_qual_idx - 1
+        on_depth = _active_depth(before_tokens[:on_idx])
+        joined, earlier = _join_sources_at(ctx.sources, on_idx, on_depth)
+        if joined is not None:
+            for j_col, other_q, other_col in _fk_pairs(joined, earlier, catalog):
+                label = f"{j_col} = {other_q}.{other_col}"
+                rank = _match_rank(label, prefix_lower, allow_substring=explicit)
+                if rank is not None:
+                    scored.append((-1 + rank, CompletionItem(label, "join", detail="FK")))
+    elif (
+        dot_qual_idx >= 4
+        and before_tokens[dot_qual_idx - 1].token_type == TokenType.EQ
+        and before_tokens[dot_qual_idx - 3].token_type == TokenType.DOT
+        and _is_ident_token(before_tokens[dot_qual_idx - 4])
+        and _is_ident_token(before_tokens[dot_qual_idx - 2])
+    ):
+        lhs_q = before_tokens[dot_qual_idx - 4].text
+        lhs_col = before_tokens[dot_qual_idx - 2].text
+        lhs_target = _resolve_qualifier_target(lhs_q, catalog, ctx)
+        if lhs_target is not None:
+            boosted_cols = _matching_fk_columns(lhs_target, lhs_col, target, catalog)
+
+    for col in _columns_for_source(target, catalog, ctx):
+        rank = _match_rank(col, prefix_lower, allow_substring=explicit)
+        if rank is not None:
+            prio = (-1 + rank) if col.lower() in boosted_cols else rank
+            scored.append((prio, CompletionItem(col, "column", detail=target)))
+    return replace_start, _dedupe_and_limit(scored, limit)
+
+
+def _complete_table_context(
+    prefix: str,
+    replace_start: int,
+    catalog: SchemaCatalog,
+    ctx: _StatementContext,
+    *,
+    explicit: bool,
+    limit: int,
+) -> tuple[int, list[CompletionItem]]:
+    if not explicit and len(prefix) < 1:
+        return replace_start, []
+    prefix_lower = prefix.lower()
+    scored = _object_items(catalog, prefix_lower, 0, allow_substring=explicit, ctes=ctx.ctes)
+    for schema in catalog.schemas:
+        rank = _match_rank(schema, prefix_lower, allow_substring=explicit)
+        if rank is not None:
+            scored.append((4 + rank, CompletionItem(schema, "schema")))
+    return replace_start, _dedupe_and_limit(scored, limit)
+
+
+def _complete_join_on_context(
+    context_tokens: list[Token],
+    prefix: str,
+    replace_start: int,
+    catalog: SchemaCatalog,
+    ctx: _StatementContext,
+    *,
+    explicit: bool,
+    limit: int,
+) -> tuple[int, list[CompletionItem]]:
+    prefix_lower = prefix.lower()
+    on_idx = len(context_tokens) - 1
+    on_depth = _active_depth(context_tokens[:on_idx])
+    joined, earlier = _join_sources_at(ctx.sources, on_idx, on_depth)
+    scored: list[tuple[int, CompletionItem]] = []
+    if joined is not None:
+        for j_col, other_q, other_col in _fk_pairs(joined, earlier, catalog):
+            primary = f"{joined.qualifier}.{j_col} = {other_q}.{other_col}"
+            reverse = f"{other_q}.{other_col} = {joined.qualifier}.{j_col}"
+            p_rank = _match_rank(primary, prefix_lower, allow_substring=explicit)
+            if p_rank is not None:
+                scored.append((p_rank, CompletionItem(primary, "join", detail="FK")))
+            r_rank = _match_rank(reverse, prefix_lower, allow_substring=explicit)
+            if r_rank is not None and reverse != primary:
+                scored.append((1 + r_rank, CompletionItem(reverse, "join", detail="FK")))
+    if scored and not prefix and not explicit:
+        return replace_start, _dedupe_and_limit(scored, limit)
+    if not explicit and len(prefix) < 2:
+        return replace_start, _dedupe_and_limit(scored, limit)
+    for src_name in ctx.referenced:
+        for col in _columns_for_source(src_name, catalog, ctx):
+            rank = _match_rank(col, prefix_lower, allow_substring=explicit)
+            if rank is not None:
+                scored.append((3 + rank, CompletionItem(col, "column", detail=src_name)))
+    return replace_start, _dedupe_and_limit(scored, limit)
+
+
+def _complete_general_context(
+    prefix: str,
+    replace_start: int,
+    catalog: SchemaCatalog,
+    ctx: _StatementContext,
+    *,
+    explicit: bool,
+    limit: int,
+) -> tuple[int, list[CompletionItem]]:
+    if not explicit and len(prefix) < 2:
+        return replace_start, []
+    prefix_lower = prefix.lower()
+    scored: list[tuple[int, CompletionItem]] = []
+    ref_set = {name.lower() for name in ctx.referenced}
+    for source_name in ctx.referenced:
+        for col in _columns_for_source(source_name, catalog, ctx):
+            rank = _match_rank(col, prefix_lower, allow_substring=explicit)
+            if rank is not None:
+                scored.append((rank, CompletionItem(col, "column", detail=source_name)))
+    scored.extend(
+        _object_items(catalog, prefix_lower, 2, allow_substring=explicit, ctes=ctx.ctes)
+    )
+    for source in (catalog.tables, catalog.views):
+        for table_name, cols in source.items():
+            if table_name.lower() in ref_set:
+                continue
+            for col in cols:
+                rank = _match_rank(col, prefix_lower, allow_substring=explicit)
+                if rank is not None:
+                    scored.append((4 + rank, CompletionItem(col, "column", detail=table_name)))
+    for kw in SQL_KEYWORDS:
+        rank = _match_rank(kw, prefix_lower, allow_substring=explicit)
+        if rank is not None:
+            scored.append((6 + rank, CompletionItem(kw, "keyword")))
+    return replace_start, _dedupe_and_limit(scored, limit)
+
+
 def get_completions(
     sql: str,
     cursor_row: int,
@@ -873,77 +1040,13 @@ def get_completions(
     ctx = _analyze_statement(stmt_sql, before_tokens, catalog, dialect)
     local_len = len(before_cursor)
 
-    # 1. Dot context: `qual.` or `qual.partial` touching the cursor
-    dot_qual_idx: int | None = None
-    dot_prefix = ""
-    if (
-        len(before_tokens) >= 2
-        and before_tokens[-1].token_type == TokenType.DOT
-        and before_tokens[-1].end == local_len - 1
-        and _is_ident_token(before_tokens[-2])
-    ):
-        dot_qual_idx = len(before_tokens) - 2
-        dot_prefix = ""
-    elif (
-        len(before_tokens) >= 3
-        and before_tokens[-2].token_type == TokenType.DOT
-        and before_tokens[-1].end == local_len - 1
-        and before_tokens[-2].end + 1 == before_tokens[-1].start
-        and _is_ident_token(before_tokens[-3])
-        and _is_ident_token(before_tokens[-1])
-    ):
-        dot_qual_idx = len(before_tokens) - 3
-        dot_prefix = before_tokens[-1].text
+    dot = _extract_dot_context(before_tokens, local_len)
+    if dot is not None:
+        return _complete_dot_context(
+            before_tokens, dot[0], dot[1], clamped_col, catalog, ctx,
+            explicit=explicit, limit=limit,
+        )
 
-    if dot_qual_idx is not None:
-        qualifier = before_tokens[dot_qual_idx].text
-        replace_start = clamped_col - len(dot_prefix)
-        prefix_lower = dot_prefix.lower()
-        target = _resolve_qualifier_target(qualifier, catalog, ctx)
-        if target is not None:
-            scored: list[tuple[int, CompletionItem]] = []
-            boosted_cols: set[str] = set()
-
-            # `JOIN customers c ON c.` -> prioritize FK predicate continuation
-            if dot_qual_idx >= 1 and before_tokens[dot_qual_idx - 1].token_type == TokenType.ON:
-                on_idx = dot_qual_idx - 1
-                on_depth = _active_depth(before_tokens[:on_idx])
-                joined, earlier = _join_sources_at(ctx.sources, on_idx, on_depth)
-                if joined is not None:
-                    for j_col, other_q, other_col in _fk_pairs(joined, earlier, catalog):
-                        label = f"{j_col} = {other_q}.{other_col}"
-                        rank = _match_rank(label, prefix_lower, allow_substring=explicit)
-                        if rank is not None:
-                            scored.append((-1 + rank, CompletionItem(label, "join", detail="FK")))
-            # `ON c.id = o.` -> prioritize FK target column on `o`
-            elif (
-                dot_qual_idx >= 4
-                and before_tokens[dot_qual_idx - 1].token_type == TokenType.EQ
-                and before_tokens[dot_qual_idx - 3].token_type == TokenType.DOT
-                and _is_ident_token(before_tokens[dot_qual_idx - 4])
-                and _is_ident_token(before_tokens[dot_qual_idx - 2])
-            ):
-                lhs_q = before_tokens[dot_qual_idx - 4].text
-                lhs_col = before_tokens[dot_qual_idx - 2].text
-                lhs_target = _resolve_qualifier_target(lhs_q, catalog, ctx)
-                if lhs_target is not None:
-                    boosted_cols = _matching_fk_columns(lhs_target, lhs_col, target, catalog)
-
-            for col in _columns_for_source(target, catalog, ctx):
-                rank = _match_rank(col, prefix_lower, allow_substring=explicit)
-                if rank is not None:
-                    prio = (-1 + rank) if col.lower() in boosted_cols else rank
-                    scored.append((prio, CompletionItem(col, "column", detail=target)))
-            return replace_start, _dedupe_and_limit(scored, limit)
-
-        if any(s.lower() == qualifier.lower() for s in catalog.schemas):
-            return replace_start, _dedupe_and_limit(
-                _object_items(catalog, prefix_lower, 0, allow_substring=explicit),
-                limit,
-            )
-        return replace_start, []
-
-    # 2. Trailing identifier prefix vs empty context
     if (
         before_tokens
         and before_tokens[-1].end == local_len - 1
@@ -957,85 +1060,19 @@ def get_completions(
         context_tokens = before_tokens
 
     replace_start = clamped_col - len(prefix)
-    prefix_lower = prefix.lower()
     prev_tok = context_tokens[-1] if context_tokens else None
-
-    # 3. Table / source context across newlines and comments
     if prev_tok is not None and prev_tok.token_type in _TABLE_TOKEN_TYPES:
-        if not explicit and len(prefix) < 1:
-            return replace_start, []
-        scored = _object_items(
-            catalog,
-            prefix_lower,
-            0,
-            allow_substring=explicit,
-            ctes=ctx.ctes,
+        return _complete_table_context(
+            prefix, replace_start, catalog, ctx, explicit=explicit, limit=limit
         )
-        for schema in catalog.schemas:
-            rank = _match_rank(schema, prefix_lower, allow_substring=explicit)
-            if rank is not None:
-                scored.append((4 + rank, CompletionItem(schema, "schema")))
-        return replace_start, _dedupe_and_limit(scored, limit)
-
-    # 4. JOIN ... ON FK predicate context (auto-triggers even with empty prefix)
     if prev_tok is not None and prev_tok.token_type == TokenType.ON:
-        on_idx = len(context_tokens) - 1
-        on_depth = _active_depth(context_tokens[:on_idx])
-        joined, earlier = _join_sources_at(ctx.sources, on_idx, on_depth)
-        scored = []
-        if joined is not None:
-            for j_col, other_q, other_col in _fk_pairs(joined, earlier, catalog):
-                primary = f"{joined.qualifier}.{j_col} = {other_q}.{other_col}"
-                reverse = f"{other_q}.{other_col} = {joined.qualifier}.{j_col}"
-                p_rank = _match_rank(primary, prefix_lower, allow_substring=explicit)
-                if p_rank is not None:
-                    scored.append((p_rank, CompletionItem(primary, "join", detail="FK")))
-                r_rank = _match_rank(reverse, prefix_lower, allow_substring=explicit)
-                if r_rank is not None and reverse != primary:
-                    scored.append((1 + r_rank, CompletionItem(reverse, "join", detail="FK")))
-        if scored and not prefix and not explicit:
-            return replace_start, _dedupe_and_limit(scored, limit)
-        if not explicit and len(prefix) < 2:
-            return replace_start, _dedupe_and_limit(scored, limit)
-        for src_name in ctx.referenced:
-            for col in _columns_for_source(src_name, catalog, ctx):
-                rank = _match_rank(col, prefix_lower, allow_substring=explicit)
-                if rank is not None:
-                    scored.append((3 + rank, CompletionItem(col, "column", detail=src_name)))
-        return replace_start, _dedupe_and_limit(scored, limit)
-
-    # 5. General context
-    if not explicit and len(prefix) < 2:
-        return replace_start, []
-
-    scored = []
-    ref_set = {name.lower() for name in ctx.referenced}
-
-    for source_name in ctx.referenced:
-        for col in _columns_for_source(source_name, catalog, ctx):
-            rank = _match_rank(col, prefix_lower, allow_substring=explicit)
-            if rank is not None:
-                scored.append((rank, CompletionItem(col, "column", detail=source_name)))
-
-    scored.extend(
-        _object_items(catalog, prefix_lower, 2, allow_substring=explicit, ctes=ctx.ctes)
+        return _complete_join_on_context(
+            context_tokens, prefix, replace_start, catalog, ctx,
+            explicit=explicit, limit=limit,
+        )
+    return _complete_general_context(
+        prefix, replace_start, catalog, ctx, explicit=explicit, limit=limit
     )
-
-    for source in (catalog.tables, catalog.views):
-        for table_name, cols in source.items():
-            if table_name.lower() in ref_set:
-                continue
-            for col in cols:
-                rank = _match_rank(col, prefix_lower, allow_substring=explicit)
-                if rank is not None:
-                    scored.append((4 + rank, CompletionItem(col, "column", detail=table_name)))
-
-    for kw in SQL_KEYWORDS:
-        rank = _match_rank(kw, prefix_lower, allow_substring=explicit)
-        if rank is not None:
-            scored.append((6 + rank, CompletionItem(kw, "keyword")))
-
-    return replace_start, _dedupe_and_limit(scored, limit)
 
 
 def get_filter_completions(
