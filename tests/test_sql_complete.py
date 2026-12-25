@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from carinasql.sql_complete import (
+    ForeignKeyRef,
     SchemaCatalog,
     extract_aliases,
     get_completions,
@@ -19,6 +20,11 @@ def _catalog() -> SchemaCatalog:
         },
         views={"paid_orders": ["id", "customer_id", "total"]},
         schemas=["main"],
+        foreign_keys=[
+            ForeignKeyRef("orders", "customer_id", "customers", "id", "main", "main"),
+            ForeignKeyRef("order_items", "order_id", "orders", "id", "main", "main"),
+            ForeignKeyRef("orders", "status", "customers", "", "main", "main"),
+        ],
     )
 
 
@@ -107,3 +113,131 @@ def test_filter_completions() -> None:
     assert get_filter_completions("country = 'V", 12, cols, explicit=True)[1] == []
     # After closing quote (or escaped '' quote), autocomplete works again
     assert get_filter_completions("name = 'O''Brien' A", 19, cols, explicit=False)[1]
+
+    # Comments suppress autocomplete in WHERE filter input
+    assert get_filter_completions("country = 'VN' -- c", 19, cols, explicit=True)[1] == []
+    assert get_filter_completions("/* c", 4, cols, explicit=True)[1] == []
+
+
+def test_multiline_clauses_and_statement_scoping() -> None:
+    catalog = _catalog()
+    sql = "SELECT *\nFROM\n  o"
+    start, items = get_completions(sql, 2, 3, catalog)
+    assert start == 2
+    assert [item.label for item in items[:2]] == ["order_items", "orders"]
+    assert all(item.kind in ("table", "view", "cte", "schema") for item in items)
+
+    join_sql = "SELECT *\nFROM orders o\nLEFT OUTER JOIN\n  c"
+    start_j, items_j = get_completions(join_sql, 3, 3, catalog)
+    assert start_j == 2
+    assert items_j[0].label == "customers"
+    assert items_j[0].kind == "table"
+
+    # Multi-statement scoping: alias `c` from statement 1 must not leak into statement 2
+    two_stmts = "SELECT c.id FROM customers c;\nSELECT c. FROM orders o"
+    _, leaked = get_completions(two_stmts, 1, len("SELECT c."), catalog)
+    assert leaked == []
+
+
+def test_suppress_comments_and_string_literals() -> None:
+    catalog = _catalog()
+    cases = [
+        ("sqlite", "SELECT * FROM orders -- o", 0),
+        ("sqlite", "SELECT * FROM /* o", 0),
+        ("sqlite", "SELECT * FROM orders WHERE status = 'o", 0),
+        ("sqlite", "SELECT * FROM orders WHERE status = 'ok'", 0),
+        ("postgresql", "SELECT $$orders", 0),
+        ("mysql", "SELECT * FROM orders # o", 0),
+        ("mysql", "SELECT * FROM orders WHERE status = 'it\\'s o", 0),
+    ]
+    for dialect, sql, row in cases:
+        _, items = get_completions(sql, row, len(sql), catalog, dialect=dialect, explicit=True)
+        assert items == [], f"Expected suppression for {dialect}: {sql!r}"
+
+    # After a closed line comment or block comment, autocomplete resumes
+    after_line_comment = "-- comment\nSELECT * FROM o"
+    _, items_after = get_completions(after_line_comment, 1, len("SELECT * FROM o"), catalog)
+    assert [i.label for i in items_after[:2]] == ["order_items", "orders"]
+
+
+def test_ctes_and_subquery_aliases() -> None:
+    catalog = _catalog()
+
+    # Single CTE + column extraction
+    sql = "WITH top_orders AS (SELECT id, total FROM orders) SELECT * FROM to"
+    start, items = get_completions(sql, 0, len(sql), catalog)
+    assert start == len(sql) - 2
+    assert items[0].label == "top_orders"
+    assert items[0].kind == "cte"
+
+    cte_dot = "WITH top_orders AS (SELECT id, total FROM orders) SELECT t. FROM top_orders t"
+    _, dot_items = get_completions(cte_dot, 0, len("WITH top_orders AS (SELECT id, total FROM orders) SELECT t."), catalog)
+    assert [i.label for i in dot_items] == ["id", "total"]
+
+    # Multiple CTEs, explicit column list, RECURSIVE, and SELECT * expansion
+    multi_cte = (
+        "WITH RECURSIVE c1(cid, cname) AS (SELECT id, name FROM customers), "
+        "c2 AS (SELECT * FROM c1) "
+        "SELECT x. FROM c2 x"
+    )
+    _, c2_items = get_completions(multi_cte, 0, multi_cte.index("x.") + 2, catalog)
+    assert [i.label for i in c2_items] == ["cid", "cname"]
+
+    # Incomplete CTE body still suggests CTE name after FROM
+    incomplete = "WITH draft_cte AS (SELECT FROM\nSELECT * FROM dr"
+    _, inc_items = get_completions(incomplete, 1, len("SELECT * FROM dr"), catalog)
+    assert any(i.label == "draft_cte" and i.kind == "cte" for i in inc_items)
+
+    # Derived-table subquery alias
+    sub_sql = "SELECT * FROM (SELECT id, total FROM orders) sub WHERE sub."
+    _, sub_items = get_completions(sub_sql, 0, len(sub_sql), catalog)
+    assert [i.label for i in sub_items] == ["id", "total"]
+
+
+def test_join_on_fk_suggestions() -> None:
+    catalog = _catalog()
+
+    # Empty prefix auto-triggers FK predicate
+    sql1 = "SELECT * FROM orders o JOIN customers c ON "
+    start1, items1 = get_completions(sql1, 0, len(sql1), catalog, explicit=False)
+    assert start1 == len(sql1)
+    assert items1[0].label == "c.id = o.customer_id"
+    assert items1[0].kind == "join"
+    assert items1[0].detail == "FK"
+    assert any(i.label == "o.customer_id = c.id" and i.kind == "join" for i in items1)
+
+    # Reverse join order
+    sql2 = "SELECT * FROM customers c JOIN orders o ON "
+    _, items2 = get_completions(sql2, 0, len(sql2), catalog, explicit=False)
+    assert items2[0].label == "o.customer_id = c.id"
+    assert items2[0].kind == "join"
+
+    # 3-table join chain
+    sql3 = (
+        "SELECT * FROM customers c "
+        "JOIN orders o ON o.customer_id = c.id "
+        "JOIN order_items oi ON "
+    )
+    _, items3 = get_completions(sql3, 0, len(sql3), catalog, explicit=False)
+    assert items3[0].label == "oi.order_id = o.id"
+
+    # `ON c.` puts FK continuation first
+    sql4 = "SELECT * FROM orders o JOIN customers c ON c."
+    _, items4 = get_completions(sql4, 0, len(sql4), catalog, explicit=False)
+    assert items4[0].label == "id = o.customer_id"
+    assert items4[0].kind == "join"
+    assert any(i.label == "name" and i.kind == "column" for i in items4)
+
+    # `ON c.id = o.` puts matching FK column first
+    sql5 = "SELECT * FROM orders o JOIN customers c ON c.id = o."
+    _, items5 = get_completions(sql5, 0, len(sql5), catalog, explicit=False)
+    assert items5[0].label == "customer_id"
+    assert items5[0].kind == "column"
+
+    # Unaliased tables
+    sql6 = "SELECT * FROM orders JOIN customers ON "
+    _, items6 = get_completions(sql6, 0, len(sql6), catalog, explicit=False)
+    assert items6[0].label == "customers.id = orders.customer_id"
+
+    # Empty ref_column FK entry must never produce broken predicates
+    assert all("= ." not in i.label and ". =" not in i.label for i in items1 + items2 + items4)

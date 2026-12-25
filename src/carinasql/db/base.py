@@ -194,6 +194,17 @@ class DatabaseDriver(ABC):
             result[obj.name] = [c.name for c in self.get_columns(schema, obj.name)]
         return result
 
+    def list_all_foreign_keys(self, schema: str) -> dict[str, list[ForeignKeyInfo]]:
+        """Return mapping of table name -> foreign keys for a schema."""
+        result: dict[str, list[ForeignKeyInfo]] = {}
+        for obj in self.list_objects(schema):
+            if obj.object_type != "table":
+                continue
+            fks = self.get_foreign_keys(schema, obj.name)
+            if fks:
+                result[obj.name] = fks
+        return result
+
     def list_databases(self) -> list[str]:
         """Return selectable databases on the server when supported."""
         return []

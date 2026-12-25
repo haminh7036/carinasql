@@ -213,6 +213,55 @@ class PostgresDriver(DatabaseDriver):
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
 
+    def list_all_foreign_keys(self, schema: str) -> dict[str, list[ForeignKeyInfo]]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT tc.table_name, kcu.column_name, ccu.table_schema, "
+                        "ccu.table_name, ccu.column_name, rc.update_rule, rc.delete_rule "
+                        "FROM information_schema.table_constraints tc "
+                        "JOIN information_schema.key_column_usage kcu "
+                        "  ON tc.constraint_name = kcu.constraint_name "
+                        "  AND tc.table_schema = kcu.table_schema "
+                        "JOIN information_schema.referential_constraints rc "
+                        "  ON tc.constraint_name = rc.constraint_name "
+                        "  AND tc.table_schema = rc.constraint_schema "
+                        "JOIN information_schema.constraint_column_usage ccu "
+                        "  ON rc.unique_constraint_name = ccu.constraint_name "
+                        "  AND rc.unique_constraint_schema = ccu.constraint_schema "
+                        "WHERE tc.constraint_type = 'FOREIGN KEY' "
+                        "  AND tc.table_schema = %s "
+                        "ORDER BY tc.table_name, kcu.ordinal_position",
+                        (schema,),
+                    )
+                    result: dict[str, list[ForeignKeyInfo]] = {}
+                    for (
+                        tbl_name,
+                        col,
+                        ref_sch,
+                        ref_tbl,
+                        ref_col,
+                        on_upd,
+                        on_del,
+                    ) in cur.fetchall():
+                        result.setdefault(str(tbl_name), []).append(
+                            ForeignKeyInfo(
+                                column=str(col),
+                                ref_table=str(ref_tbl),
+                                ref_column=str(ref_col),
+                                on_update=str(on_upd),
+                                on_delete=str(on_del),
+                                ref_schema=str(ref_sch),
+                            )
+                        )
+                self._commit_after_select(conn)
+                return result
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
     def get_columns(self, schema: str, table: str) -> list[ColumnInfo]:
         with self._lock:
             conn = self._require_conn()

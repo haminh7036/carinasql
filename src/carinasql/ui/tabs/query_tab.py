@@ -350,6 +350,7 @@ class QueryTabPane(TabPane):
             row,
             col,
             catalog,
+            dialect=self.driver.dialect,
             explicit=explicit,
         )
         if not items:

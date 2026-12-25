@@ -1902,3 +1902,64 @@ async def test_export_modal_full_table_and_query_active_set(tmp_path: Path) -> N
         parsed = json.loads(expected_json_path.read_text(encoding="utf-8"))
         assert len(parsed) == 4
         assert set(parsed[0].keys()) == {"id", "country"}
+
+
+async def test_autocomplete_join_on_multiline_cte_and_suppression(tmp_path: Path) -> None:
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.4)
+        conn_id = next(iter(app.drivers.keys()))
+        catalog = app.catalogs[(conn_id, "")]
+        assert any(
+            fk.table == "orders" and fk.ref_table == "customers"
+            for fk in catalog.foreign_keys
+        )
+
+        q_pane = app.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
+        editor = q_pane.query_one(".query-editor", TextArea)
+        popup = q_pane.query_one(".sql-autocomplete", OptionList)
+        editor.focus()
+
+        # JOIN ... ON auto-suggests FK predicate and Enter inserts it
+        join_sql = "SELECT * FROM orders o JOIN customers c ON "
+        editor.load_text(join_sql)
+        editor.move_cursor((0, len(join_sql) - 1))
+        await pilot.press("space")
+        await pilot.pause(0.1)
+        assert popup.display is True
+        assert "c.id = o.customer_id" in str(popup.get_option_at_index(0).prompt)
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        assert "c.id = o.customer_id" in editor.text
+
+        # Multi-line FROM suggests matching tables
+        editor.load_text("SELECT *\nFROM\n  ")
+        editor.move_cursor((2, 2))
+        await pilot.press("o")
+        await pilot.pause(0.1)
+        assert popup.display is True
+        labels = [str(popup.get_option_at_index(i).prompt) for i in range(popup.option_count)]
+        assert any(lbl.startswith("orders [table]") for lbl in labels)
+        assert any(lbl.startswith("order_items [table]") for lbl in labels)
+
+        # Comment and string suppress popup
+        editor.load_text("SELECT * FROM orders -- ")
+        editor.move_cursor((0, len(editor.text)))
+        await pilot.press("o")
+        await pilot.pause(0.1)
+        assert popup.display is False
+
+        editor.load_text("SELECT * FROM orders WHERE status = '")
+        editor.move_cursor((0, len(editor.text)))
+        await pilot.press("o")
+        await pilot.pause(0.1)
+        assert popup.display is False
+
+        # CTE name suggested after FROM
+        cte_sql = "WITH top_o AS (SELECT id, total FROM orders) SELECT * FROM t"
+        editor.load_text(cte_sql)
+        editor.move_cursor((0, len(cte_sql)))
+        await pilot.press("o")
+        await pilot.pause(0.1)
+        assert popup.display is True
+        assert "top_o [cte]" in str(popup.get_option_at_index(0).prompt)

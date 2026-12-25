@@ -17,7 +17,7 @@ from textual.widgets import Button, Footer, Header, Static, TabbedContent, TabPa
 from carinasql import APP_NAME, __version__
 from carinasql.config import ConnectionProfile, ConnectionStore
 from carinasql.db import DatabaseDriver, DatabaseError, TableObject, create_driver
-from carinasql.sql_complete import SchemaCatalog
+from carinasql.sql_complete import ForeignKeyRef, SchemaCatalog
 from carinasql.sql_utils import (
     build_create_database_statement,
     build_drop_database_statement,
@@ -512,11 +512,17 @@ class CarinaApp(App[None]):
         prev = self.catalogs.get(db_key)
         tables: dict[str, list[str]] = {}
         views: dict[str, list[str]] = {}
+        fk_refs: list[ForeignKeyRef] = []
+        seen_fks: set[tuple[str, str, str, str, str, str]] = set()
         for schema_name, objects in schema_map.items():
             try:
                 all_cols = await asyncio.to_thread(driver.list_all_columns, schema_name)
             except DatabaseError:
                 all_cols = {}
+            try:
+                all_fks = await asyncio.to_thread(driver.list_all_foreign_keys, schema_name)
+            except DatabaseError:
+                all_fks = {}
             for obj in objects:
                 target = tables if obj.object_type == "table" else views
                 if obj.name in all_cols:
@@ -526,6 +532,32 @@ class CarinaApp(App[None]):
                     target[obj.name] = list(prev_source.get(obj.name, []))
                 else:
                     target[obj.name] = []
+            for table_name, fks in all_fks.items():
+                for fk in fks:
+                    if not fk.ref_column:
+                        continue
+                    ref_schema = fk.ref_schema or schema_name
+                    fk_key = (
+                        schema_name,
+                        table_name,
+                        fk.column,
+                        ref_schema,
+                        fk.ref_table,
+                        fk.ref_column,
+                    )
+                    if fk_key in seen_fks:
+                        continue
+                    seen_fks.add(fk_key)
+                    fk_refs.append(
+                        ForeignKeyRef(
+                            table=table_name,
+                            column=fk.column,
+                            ref_table=fk.ref_table,
+                            ref_column=fk.ref_column,
+                            schema=schema_name,
+                            ref_schema=ref_schema,
+                        )
+                    )
         still_active = conn_id in self.drivers and (
             not driver.supports_multi_database or db_key in self.db_drivers
         )
@@ -534,6 +566,7 @@ class CarinaApp(App[None]):
                 tables=tables,
                 views=views,
                 schemas=list(schema_map.keys()),
+                foreign_keys=fk_refs,
             )
 
     def _seed_catalog(
@@ -556,6 +589,7 @@ class CarinaApp(App[None]):
                 if o.object_type == "view"
             },
             schemas=list(schema_map.keys()),
+            foreign_keys=list(prev.foreign_keys) if prev else [],
         )
 
     async def _introspect_driver(

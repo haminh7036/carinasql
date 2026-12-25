@@ -39,6 +39,11 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
             fk.ref_schema == "main" and fk.ref_table == "customers" and fk.column == "customer_id"
             for fk in fks
         )
+        all_fks = driver.list_all_foreign_keys("main")
+        assert "orders" in all_fks
+        assert "order_items" in all_fks
+        assert "v_order_summary" not in all_fks
+        assert any(fk.ref_table == "customers" and fk.ref_column == "id" for fk in all_fks["orders"])
 
         ddl = driver.get_ddl("main", "orders")
         assert "CREATE TABLE" in ddl

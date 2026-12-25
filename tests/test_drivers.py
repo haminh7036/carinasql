@@ -257,6 +257,39 @@ def test_postgres_and_mysql_get_foreign_keys_ref_schema(monkeypatch: Any) -> Non
     assert my_fks[0].ref_table == "customers"
     assert my_fks[0].ref_column == "id"
 
+    # Bulk list_all_foreign_keys issues a single query per schema on PG and MySQL
+    pg_bulk_cur = _FakeCursor(
+        rows=[
+            ("orders", "customer_id", "crm", "customers", "id", "CASCADE", "RESTRICT"),
+            ("order_items", "order_id", "public", "orders", "id", "CASCADE", "CASCADE"),
+        ]
+    )
+    fake_psycopg.connect = lambda **_: _FakeConn(pg_bulk_cur)  # type: ignore[attr-defined]
+    pg_bulk_drv = PostgresDriver(
+        ConnectionProfile(name="pgb", dialect="postgresql", database="app", username="minh")
+    )
+    pg_bulk_drv.connect()
+    pg_all_fks = pg_bulk_drv.list_all_foreign_keys("public")
+    assert len(pg_bulk_cur.executed) == 1
+    assert list(pg_all_fks.keys()) == ["orders", "order_items"]
+    assert pg_all_fks["orders"][0].ref_schema == "crm"
+
+    my_bulk_cur = _FakeCursor(
+        rows=[
+            ("orders", "customer_id", "shop_crm", "customers", "id", "CASCADE", "RESTRICT"),
+            ("order_items", "order_id", "shop", "orders", "id", "CASCADE", "CASCADE"),
+        ]
+    )
+    fake_pymysql.connect = lambda **_: _FakeConn(my_bulk_cur)  # type: ignore[attr-defined]
+    my_bulk_drv = MySQLDriver(
+        ConnectionProfile(name="myb", dialect="mysql", database="shop", username="root")
+    )
+    my_bulk_drv.connect()
+    my_all_fks = my_bulk_drv.list_all_foreign_keys("shop")
+    assert len(my_bulk_cur.executed) == 1
+    assert list(my_all_fks.keys()) == ["orders", "order_items"]
+    assert my_all_fks["order_items"][0].ref_table == "orders"
+
 
 def test_postgres_autocommit_ddl_and_view_ddl(monkeypatch: Any) -> None:
     from carinasql.db.base import DatabaseError

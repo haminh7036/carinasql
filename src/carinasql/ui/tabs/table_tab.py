@@ -329,6 +329,7 @@ class TableTabPane(TabPane):
             inp.value,
             inp.cursor_position,
             col_names,
+            dialect=self.driver.dialect,
             explicit=explicit,
         )
         if not items:
