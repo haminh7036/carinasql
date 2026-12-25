@@ -1,17 +1,26 @@
-"""Shared UI helpers for SQL highlighting detection and CSV export."""
+"""Shared UI helpers for SQL highlighting detection and tabular export."""
 
 from __future__ import annotations
 
 import csv
 import importlib.util
 import json
-from collections.abc import Sequence
+import math
+from collections.abc import Callable, Iterable, Sequence
+from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+
+from carinasql.sql_utils import format_sql_export_literal, qualify_table, quote_ident
 
 if TYPE_CHECKING:
     from textual.widget import Widget
     from textual.widgets import DataTable
+
+    from carinasql.ui.modals import ExportConfig
+
+ExportFormat = Literal["csv", "json", "sql"]
 
 
 def detect_sql_language() -> str | None:
@@ -24,48 +33,164 @@ def detect_sql_language() -> str | None:
     return None
 
 
+def _csv_value(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def _json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime, time)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    if isinstance(value, dict):
+        return {str(k): _json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    return str(value)
+
+
+def _unique_json_keys(columns: Sequence[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    keys: list[str] = []
+    for col in columns:
+        count = seen.get(col, 0) + 1
+        seen[col] = count
+        keys.append(col if count == 1 else f"{col}_{count}")
+    return keys
+
+
 def export_rows_to_csv(
     path: Path,
     columns: Sequence[str],
-    rows: Sequence[Sequence[Any]],
+    rows: Iterable[Sequence[Any]],
 ) -> int:
     """Write tabular results to a UTF-8 CSV file and return row count written."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
     with path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(columns)
         for row in rows:
-            writer.writerow(["" if val is None else val for val in row])
-    return len(rows)
+            writer.writerow([_csv_value(val) for val in row])
+            count += 1
+    return count
 
 
-def prompt_export_csv(
-    widget: Widget,
+def export_rows_to_json(
+    path: Path,
     columns: Sequence[str],
-    rows: Sequence[Sequence[Any]],
-    default_filename: str,
+    rows: Iterable[Sequence[Any]],
+) -> int:
+    """Stream tabular results to a UTF-8 JSON array file and return row count written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keys = _unique_json_keys(columns)
+    count = 0
+    with path.open("w", encoding="utf-8") as fh:
+        fh.write("[")
+        for row in rows:
+            record = {key: _json_value(val) for key, val in zip(keys, row)}
+            serialized = json.dumps(record, ensure_ascii=False, allow_nan=False)
+            if count == 0:
+                fh.write("\n  ")
+            else:
+                fh.write(",\n  ")
+            fh.write(serialized)
+            count += 1
+        if count > 0:
+            fh.write("\n")
+        fh.write("]\n")
+    return count
+
+
+def export_rows_to_sql_insert(
+    path: Path,
+    columns: Sequence[str],
+    rows: Iterable[Sequence[Any]],
+    *,
+    dialect: str,
+    table: str,
+    schema: str | None = None,
+) -> int:
+    """Stream tabular results as dialect-quoted INSERT INTO statements."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = qualify_table(schema, table, dialect)
+    col_list = ", ".join(quote_ident(col, dialect) for col in columns)
+    count = 0
+    with path.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            vals = ", ".join(format_sql_export_literal(val, dialect) for val in row)
+            fh.write(f"INSERT INTO {target} ({col_list}) VALUES ({vals});\n")
+            count += 1
+    return count
+
+
+def export_rows(
+    path: Path,
+    columns: Sequence[str],
+    rows: Iterable[Sequence[Any]],
+    *,
+    fmt: ExportFormat,
+    dialect: str = "sqlite",
+    table: str = "query_result",
+    schema: str | None = None,
+) -> int:
+    """Dispatch export writing to CSV, JSON, or SQL INSERT format."""
+    if fmt == "csv":
+        return export_rows_to_csv(path, columns, rows)
+    if fmt == "json":
+        return export_rows_to_json(path, columns, rows)
+    if fmt == "sql":
+        return export_rows_to_sql_insert(
+            path, columns, rows, dialect=dialect, table=table, schema=schema
+        )
+    raise ValueError(f"Unsupported export format: {fmt!r}")
+
+
+def prompt_export(
+    widget: Widget,
+    *,
+    columns: Sequence[str],
+    default_stem: str,
+    default_table: str,
+    allow_full_table: bool,
+    page_row_count: int,
+    total_row_count: int,
+    on_confirm: Callable[[ExportConfig], None],
+    subtitle: str = "",
 ) -> None:
-    """Open FilePathModal and write rows on confirmation."""
-    from carinasql.ui.modals import FilePathModal
+    """Open ExportModal and invoke on_confirm with the selected ExportConfig."""
+    from carinasql.ui.modals import ExportConfig, ExportModal
 
     if not columns:
         widget.notify("No data loaded to export.", severity="warning")
         return
-    default_path = Path.cwd() / default_filename
 
-    def _on_export(path: Path | None) -> None:
-        if path is None:
-            return
-        try:
-            count = export_rows_to_csv(path, columns, rows)
-        except OSError as exc:
-            widget.notify(f"Export failed: {exc}", severity="error")
-            return
-        widget.notify(f"Exported {count} rows to {path}")
+    def _on_done(config: ExportConfig | None) -> None:
+        if config is not None:
+            on_confirm(config)
 
     widget.app.push_screen(
-        FilePathModal("Export CSV", default_path, confirm_label="Export"),
-        _on_export,
+        ExportModal(
+            default_stem=default_stem,
+            default_table=default_table,
+            allow_full_table=allow_full_table,
+            page_row_count=page_row_count,
+            total_row_count=total_row_count,
+            subtitle=subtitle,
+        ),
+        _on_done,
     )
 
 

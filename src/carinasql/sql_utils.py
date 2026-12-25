@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import date, datetime, time
+from decimal import Decimal
 import hashlib
+import json
+import math
 import re
 from typing import Any, Literal
 
@@ -427,3 +431,88 @@ def build_insert_template(
     col_list = ", ".join(quote_ident(name, dialect) for name, _, _ in columns)
     val_list = ", ".join(_template_placeholder(dtype, nullable) for _, dtype, nullable in columns)
     return f"INSERT INTO {target} ({col_list})\nVALUES ({val_list});"
+
+
+_LEADING_COMMENTS_RE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
+_EXPLAIN_START_RE = re.compile(r"^EXPLAIN\b", re.IGNORECASE)
+_SQLGLOT_DIALECTS = {
+    "sqlite": "sqlite",
+    "postgresql": "postgres",
+    "mysql": "mysql",
+}
+
+
+def build_explain_statement(sql: str, dialect: str) -> str:
+    """Build a dialect-appropriate EXPLAIN statement without double-wrapping."""
+    body = _LEADING_COMMENTS_RE.sub("", sql).strip()
+    while body.endswith(";"):
+        body = body[:-1].rstrip()
+    if not body or not _has_sql_code(body):
+        raise ValueError("Empty query.")
+    if _EXPLAIN_START_RE.match(body):
+        return body
+    prefix = "EXPLAIN QUERY PLAN" if dialect == "sqlite" else "EXPLAIN"
+    return f"{prefix} {body}"
+
+
+def _quote_sql_string(text: str, dialect: str) -> str:
+    if dialect == "mysql":
+        text = (
+            text.replace("\\", "\\\\")
+            .replace("\0", "\\0")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+    return "'" + text.replace("'", "''") + "'"
+
+
+def format_sql_export_literal(value: Any, dialect: str) -> str:
+    """Format a Python value as an executable SQL literal for INSERT exports."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, Decimal):
+        return str(value) if value.is_finite() else _quote_sql_string(str(value), dialect)
+    if isinstance(value, float):
+        return repr(value) if math.isfinite(value) else _quote_sql_string(str(value), dialect)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        hex_str = bytes(value).hex()
+        if dialect == "postgresql":
+            return f"'\\x{hex_str}'::bytea"
+        return f"X'{hex_str}'"
+    if isinstance(value, (dict, list)):
+        return _quote_sql_string(json.dumps(value, ensure_ascii=False), dialect)
+    if isinstance(value, (date, datetime, time)):
+        return _quote_sql_string(value.isoformat(), dialect)
+    return _quote_sql_string(str(value), dialect)
+
+
+def format_sql(sql: str, *, dialect: str = "sqlite") -> str:
+    """Format one or more SQL statements via sqlglot using the target dialect."""
+    stripped = sql.strip()
+    if not stripped:
+        return ""
+    import sqlglot
+    from sqlglot.errors import SqlglotError
+
+    sg_dialect = _SQLGLOT_DIALECTS.get(dialect, "sqlite")
+    try:
+        statements = sqlglot.transpile(
+            sql,
+            read=sg_dialect,
+            write=sg_dialect,
+            pretty=True,
+        )
+    except SqlglotError as exc:
+        raise ValueError(str(exc)) from exc
+
+    non_empty = [stmt.strip() for stmt in statements if stmt and stmt.strip()]
+    if not non_empty:
+        return ""
+    joined = ";\n\n".join(non_empty)
+    if stripped.endswith(";") or len(non_empty) > 1:
+        return joined + ";"
+    return joined

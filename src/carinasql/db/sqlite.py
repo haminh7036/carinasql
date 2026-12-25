@@ -40,6 +40,22 @@ class SQLiteDriver(DatabaseDriver):
         if conn.in_transaction:
             conn.commit()
 
+    def _is_cancel_error(self, exc: Exception) -> bool:
+        return super()._is_cancel_error(exc) or (
+            isinstance(exc, sqlite3.OperationalError) and "interrupted" in str(exc).lower()
+        )
+
+    def cancel_query(self) -> bool:
+        self._cancel_requested.set()
+        conn = self._conn
+        if conn is None:
+            return False
+        try:
+            conn.interrupt()
+            return True
+        except sqlite3.Error:
+            return False
+
     def _valid_column_names(self, cur: Any, schema: str, table: str) -> set[str]:
         q_schema = quote_ident(schema, self.dialect)
         q_table = quote_ident(table, self.dialect)

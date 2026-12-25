@@ -19,7 +19,7 @@ from textual.widgets.option_list import Option
 from carinasql.config import DEFAULT_PORTS, ConnectionProfile
 from carinasql.db import ColumnInfo, DatabaseError, create_driver
 from carinasql.sql_utils import build_insert_statement, build_update_statement
-from carinasql.ui.helpers import format_full_cell, raw_cell_text
+from carinasql.ui.helpers import ExportFormat, format_full_cell, raw_cell_text
 
 T = TypeVar("T")
 
@@ -933,4 +933,132 @@ class SqlNameModal(BaseModal[str | None]):
         if event.button.id == "btn-name-cancel":
             self.dismiss(None)
         elif event.button.id == "btn-name-ok":
+            self._submit()
+
+
+@dataclass(slots=True)
+class ExportConfig:
+    path: Path
+    fmt: ExportFormat
+    scope: Literal["all", "page"]
+    table_name: str
+
+
+class ExportModal(BaseModal[ExportConfig | None]):
+    """Dialog to choose export format, scope, target table, and output path."""
+
+    def __init__(
+        self,
+        *,
+        default_stem: str,
+        default_table: str,
+        allow_full_table: bool = False,
+        page_row_count: int = 0,
+        total_row_count: int = 0,
+        subtitle: str = "",
+    ) -> None:
+        super().__init__("Export Data")
+        self._default_stem = default_stem
+        self._default_table = default_table
+        self._allow_full_table = allow_full_table
+        self._page_row_count = page_row_count
+        self._total_row_count = total_row_count
+        self._subtitle = subtitle
+
+    def compose_body(self) -> ComposeResult:
+        if self._subtitle:
+            yield Static(Text(self._subtitle), classes="modal-meta")
+        yield Label("Format", classes="modal-label")
+        yield Select[str](
+            [
+                ("CSV (.csv)", "csv"),
+                ("JSON (.json)", "json"),
+                ("SQL INSERT (.sql)", "sql"),
+            ],
+            value="csv",
+            allow_blank=False,
+            id="export-format",
+        )
+        if self._allow_full_table:
+            yield Label("Scope", classes="modal-label")
+            yield Select[str](
+                [
+                    (f"All matching rows ({self._total_row_count} rows)", "all"),
+                    (f"Current page only ({self._page_row_count} rows)", "page"),
+                ],
+                value="all",
+                allow_blank=False,
+                id="export-scope",
+            )
+        with Vertical(id="export-table-field", classes="hidden"):
+            yield Label("Target table", classes="modal-label")
+            yield Input(value=self._default_table, id="export-table-input")
+        yield Label("File path", classes="modal-label")
+        yield Input(
+            value=str(Path.cwd() / f"{self._default_stem}.csv"),
+            id="export-path-input",
+        )
+        yield Static("", id="export-status", classes="modal-status")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id="btn-export-cancel")
+        yield Button("Export", id="btn-export-ok", classes="btn-primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#export-path-input", Input).focus()
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "export-format":
+            return
+        fmt = str(event.value)
+        table_field = self.query_one("#export-table-field", Vertical)
+        if fmt == "sql":
+            table_field.remove_class("hidden")
+        else:
+            table_field.add_class("hidden")
+        path_input = self.query_one("#export-path-input", Input)
+        raw = path_input.value.strip()
+        if raw:
+            ext = f".{fmt}"
+            path_obj = Path(raw)
+            if path_obj.suffix.lower() in (".csv", ".json", ".sql"):
+                path_input.value = str(path_obj.with_suffix(ext))
+            else:
+                path_input.value = raw + ext
+
+    def _submit(self) -> None:
+        status = self.query_one("#export-status", Static)
+        fmt_val = str(self.query_one("#export-format", Select).value)
+        fmt: ExportFormat = fmt_val if fmt_val in ("csv", "json", "sql") else "csv"  # type: ignore[assignment]
+        raw_path = self.query_one("#export-path-input", Input).value.strip()
+        if not raw_path:
+            status.update(Text("File path cannot be empty."))
+            status.add_class("error")
+            return
+        table_name = self.query_one("#export-table-input", Input).value.strip()
+        if fmt == "sql" and not table_name:
+            status.update(Text("Target table cannot be empty for SQL export."))
+            status.add_class("error")
+            return
+        scope: Literal["all", "page"] = "page"
+        if self._allow_full_table:
+            scope_val = str(self.query_one("#export-scope", Select).value)
+            scope = "all" if scope_val == "all" else "page"
+        self.dismiss(
+            ExportConfig(
+                path=Path(raw_path).expanduser(),
+                fmt=fmt,
+                scope=scope,
+                table_name=table_name or self._default_table,
+            )
+        )
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id in ("export-path-input", "export-table-input"):
+            self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-export-cancel":
+            self.dismiss(None)
+        elif event.button.id == "btn-export-ok":
             self._submit()

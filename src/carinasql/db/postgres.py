@@ -117,6 +117,27 @@ class PostgresDriver(DatabaseDriver):
     def _conn_is_open(self) -> bool:
         return self._conn is not None and not getattr(self._conn, "closed", False)
 
+    def _is_cancel_error(self, exc: Exception) -> bool:
+        return (
+            super()._is_cancel_error(exc)
+            or type(exc).__name__ == "QueryCanceled"
+            or "canceling statement due to user request" in str(exc).lower()
+        )
+
+    def cancel_query(self) -> bool:
+        self._cancel_requested.set()
+        conn = self._conn
+        if conn is None or getattr(conn, "closed", False):
+            return False
+        try:
+            if hasattr(conn, "cancel_safe"):
+                conn.cancel_safe(timeout=5.0)
+            else:
+                conn.cancel()
+            return True
+        except Exception:
+            return False
+
     def _desc_name(self, desc: Any) -> str:
         return str(desc.name)
 

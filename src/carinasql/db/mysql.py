@@ -35,35 +35,92 @@ def _import_pymysql() -> Any:
 class MySQLDriver(DatabaseDriver):
     dialect = "mysql"
 
+    def __init__(self, profile: Any) -> None:
+        super().__init__(profile)
+        self._thread_id: int | None = None
+
+    def _connect_kwargs(
+        self,
+        *,
+        include_database: bool = True,
+        connect_timeout: int | None = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "host": self.profile.host or "127.0.0.1",
+            "port": self.profile.port or 3306,
+            "user": self.profile.username or None,
+            "password": self.profile.password or "",
+            "database": (self.profile.database or None) if include_database else None,
+            "charset": "utf8mb4",
+            "autocommit": False,
+        }
+        if connect_timeout is not None:
+            kwargs["connect_timeout"] = connect_timeout
+        ssl_mode = (self.profile.ssl_mode or "").lower()
+        if ssl_mode in ("require", "prefer"):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            kwargs["ssl"] = ctx
+        elif ssl_mode == "verify-ca":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            kwargs["ssl"] = ctx
+        elif ssl_mode == "verify-full":
+            kwargs["ssl"] = ssl.create_default_context()
+        return kwargs
+
     def connect(self) -> None:
         pymysql = _import_pymysql()
         with self._lock:
-            kwargs: dict[str, Any] = {
-                "host": self.profile.host or "127.0.0.1",
-                "port": self.profile.port or 3306,
-                "user": self.profile.username or None,
-                "password": self.profile.password or "",
-                "database": self.profile.database or None,
-                "charset": "utf8mb4",
-                "autocommit": False,
-            }
-            ssl_mode = (self.profile.ssl_mode or "").lower()
-            if ssl_mode in ("require", "prefer"):
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                kwargs["ssl"] = ctx
-            elif ssl_mode == "verify-ca":
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_REQUIRED
-                kwargs["ssl"] = ctx
-            elif ssl_mode == "verify-full":
-                kwargs["ssl"] = ssl.create_default_context()
+            kwargs = self._connect_kwargs()
             try:
-                self._conn = pymysql.connect(**kwargs)
+                conn = pymysql.connect(**kwargs)
+                self._conn = conn
+                self._thread_id = int(conn.thread_id()) if hasattr(conn, "thread_id") else None
             except Exception as exc:
                 raise DatabaseError(f"MySQL connection failed: {exc}") from exc
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._thread_id = None
+
+    def _is_cancel_error(self, exc: Exception) -> bool:
+        args = getattr(exc, "args", None)
+        return super()._is_cancel_error(exc) or (bool(args) and args[0] in (1317, 3024, 1028))
+
+    def cancel_query(self) -> bool:
+        self._cancel_requested.set()
+        tid = self._thread_id
+        conn = self._conn
+        if tid is None or conn is None or not bool(getattr(conn, "open", False)):
+            return False
+        aux: Any = None
+        try:
+            pymysql = _import_pymysql()
+            kwargs = self._connect_kwargs(include_database=False, connect_timeout=5)
+            kwargs["autocommit"] = True
+            aux = pymysql.connect(**kwargs)
+            with aux.cursor() as cur:
+                try:
+                    cur.execute(f"KILL QUERY {int(tid)}")
+                except Exception as exc:
+                    args = getattr(exc, "args", None)
+                    # Error 1094 (Unknown thread id) means the target session already ended.
+                    if not (args and args[0] == 1094):
+                        raise
+            return True
+        except Exception:
+            return False
+        finally:
+            if aux is not None:
+                try:
+                    aux.close()
+                except Exception:
+                    pass
 
     def _conn_is_open(self) -> bool:
         return self._conn is not None and bool(getattr(self._conn, "open", False))

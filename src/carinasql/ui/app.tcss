@@ -484,6 +484,42 @@ TableTabPane > .table--cell-deleted {
     padding: 0 1;
 }
 
+.result-bar {
+    height: 2;
+    padding: 0 1;
+    align: left middle;
+    background: $surface;
+    border-bottom: solid $border;
+}
+
+.result-tabs {
+    width: auto;
+    height: 1;
+}
+
+.result-tabs Button,
+.result-tabs Button.-style-default,
+.result-tabs Button.-style-flat {
+    height: 1;
+    min-width: 0;
+    padding: 0 1;
+    margin-right: 1;
+    background: $surface-elevated;
+    color: $text-muted;
+}
+
+.result-tabs .btn-result-active,
+.result-tabs .btn-result-active.-style-default,
+.result-tabs .btn-result-active.-style-flat {
+    background: $accent-soft;
+    color: $text;
+    text-style: bold;
+}
+
+#export-table-field {
+    height: auto;
+}
+
 .query-error,
 .table-error {
     display: none;

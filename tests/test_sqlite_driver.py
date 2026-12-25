@@ -204,3 +204,92 @@ def test_sqlite_driver_full_lifecycle(tmp_path: Path) -> None:
     finally:
         driver.close()
         assert not driver.is_connected()
+
+
+def test_sqlite_multi_result_sets_explain_export_and_cancel(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from carinasql.db import QueryCancelledError
+    from carinasql.sql_utils import build_explain_statement
+
+    db_path = ensure_demo_db(tmp_path / "demo_issue4.db")
+    profile = ConnectionProfile(name="demo", dialect="sqlite", file_path=str(db_path))
+    driver = create_driver(profile)
+    driver.connect()
+    try:
+        # Multi-SELECT script preserves all tabular result sets in order
+        multi = driver.execute_query(
+            "SELECT id, name FROM customers ORDER BY id LIMIT 2; "
+            "UPDATE customers SET country = 'VN' WHERE id = 1; "
+            "SELECT id, status FROM orders ORDER BY id LIMIT 3;"
+        )
+        assert multi.is_tabular
+        assert len(multi.result_sets) == 2
+        assert multi.result_sets[0].columns == ["id", "name"]
+        assert len(multi.result_sets[0].rows) == 2
+        assert multi.result_sets[1].columns == ["id", "status"]
+        assert len(multi.result_sets[1].rows) == 3
+        assert multi.columns == ["id", "name"]
+        assert multi.row_count == 2
+        assert "3 statements, 2 result sets" in multi.message
+
+        # EXPLAIN QUERY PLAN returns tabular plan rows
+        explain_sql = build_explain_statement("SELECT * FROM orders WHERE customer_id = 1;", "sqlite")
+        assert explain_sql == "EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 1"
+        plan = driver.execute_query(explain_sql)
+        assert plan.is_tabular
+        assert len(plan.rows) >= 1
+
+        # export_rows streams all matching rows beyond a small page size
+        collected: list[tuple[object, ...]] = []
+        captured_cols: list[str] = []
+
+        def _writer(cols: list[str], row_iter: object) -> int:
+            captured_cols.extend(cols)
+            for row in row_iter:  # type: ignore[attr-defined]
+                collected.append(row)
+            return len(collected)
+
+        count = driver.export_rows(
+            "main",
+            "orders",
+            _writer,
+            where="status = 'paid'",
+            sort_col="total",
+            sort_dir="DESC",
+            batch_size=2,
+        )
+        expected_paid = driver.execute_query(
+            "SELECT id FROM orders WHERE status = 'paid' ORDER BY total DESC"
+        ).rows
+        assert count == len(expected_paid)
+        assert count > 2
+        id_idx = captured_cols.index("id")
+        assert [(r[id_idx],) for r in collected] == expected_paid
+
+        # cancel_query interrupts a heavy recursive CTE and leaves connection usable
+        heavy_sql = (
+            "WITH RECURSIVE c(x) AS ("
+            "SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000000"
+            ") SELECT COUNT(*) FROM c"
+        )
+        errors: list[BaseException] = []
+
+        def _run() -> None:
+            try:
+                driver.execute_query(heavy_sql)
+            except BaseException as exc:  # pragma: no cover - captured for assertion
+                errors.append(exc)
+
+        worker = threading.Thread(target=_run)
+        worker.start()
+        time.sleep(0.05)
+        assert driver.cancel_query() is True
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], QueryCancelledError)
+        assert driver.execute_query("SELECT 42").rows == [(42,)]
+    finally:
+        driver.close()

@@ -16,6 +16,7 @@ from carinasql.ui.modals import (
     ConfirmSqlModal,
     ConnectionModal,
     EditCellModal,
+    ExportModal,
     FilePathModal,
     InsertRowModal,
     ObjectActionsModal,
@@ -1703,3 +1704,201 @@ async def test_sidebar_actions_mysql_create_and_drop_database(tmp_path: Path) ->
         assert ddl_log[-1] == ("DROP DATABASE `shop`", True)
         assert all(p.schema != "shop" for p in workspace.query(TableTabPane))
         assert _find_tree_node(tree, kind="schema", schema="shop") is None
+
+
+async def test_query_tab_multi_result_sets_explain_and_format(tmp_path: Path) -> None:
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        q_pane = app.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
+        editor = q_pane.query_one(".query-editor", TextArea)
+        grid = q_pane.query_one(".query-grid", DataTable)
+
+        sql = (
+            "SELECT id, name FROM customers ORDER BY id LIMIT 2;\n"
+            "SELECT id, status FROM orders ORDER BY id LIMIT 3;"
+        )
+        editor.load_text(sql)
+        await pilot.press("f5")
+        await pilot.pause(0.3)
+
+        buttons = list(q_pane.query(".btn-result-set"))
+        assert len(buttons) == 2
+        assert str(buttons[0].label) == "Result 1 (2)"
+        assert str(buttons[1].label) == "Result 2 (3)"
+        assert q_pane.columns == ["id", "name"]
+        assert len(q_pane.raw_rows) == 2
+        assert buttons[0].has_class("btn-result-active")
+
+        # Click Result 2 button
+        await pilot.click(buttons[1])
+        await pilot.pause(0.1)
+        assert q_pane.columns == ["id", "status"]
+        assert len(q_pane.raw_rows) == 3
+        assert buttons[1].has_class("btn-result-active")
+
+        # Keyboard [ / ] switches result sets when grid is focused
+        grid.focus()
+        await pilot.pause(0.05)
+        await pilot.press("[")
+        await pilot.pause(0.05)
+        assert q_pane.columns == ["id", "name"]
+        await pilot.press("]")
+        await pilot.pause(0.05)
+        assert q_pane.columns == ["id", "status"]
+
+        # F8 EXPLAIN runs without adding the EXPLAIN statement to history
+        history_before = list(q_pane._history)
+        editor.focus()
+        editor.move_cursor((0, 0))
+        await pilot.press("f8")
+        await pilot.pause(0.3)
+        status_text = str(q_pane.query_one(".query-status").render())
+        assert status_text.startswith("EXPLAIN:")
+        assert len(q_pane.raw_rows) >= 1
+        assert list(q_pane._history) == history_before
+
+        # Alt+F formats full SQL text
+        editor.load_text("select id,name from customers where country='VN' and id>1")
+        await pilot.press("alt+f")
+        await pilot.pause(0.1)
+        assert "SELECT\n" in editor.text
+        assert "\nFROM customers\n" in editor.text
+
+        # Alt+F formats only selected range when selection is active
+        from textual.widgets.text_area import Selection
+
+        editor.load_text("-- keep\nselect a,b from t;")
+        editor.selection = Selection((1, 0), (1, 17))
+        await pilot.press("alt+f")
+        await pilot.pause(0.1)
+        assert editor.text.startswith("-- keep\nSELECT\n")
+
+
+async def test_query_tab_cancel_active_query(tmp_path: Path) -> None:
+    import threading
+
+    from carinasql.db import QueryCancelledError
+
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        q_pane = app.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
+        editor = q_pane.query_one(".query-editor", TextArea)
+        real_exec = q_pane.driver.execute_query
+        real_cancel = q_pane.driver.cancel_query
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def _slow_exec(sql: str):
+            if "SLOW_SENTINEL" in sql:
+                started.set()
+                if cancelled.wait(timeout=5.0):
+                    raise QueryCancelledError("Query cancelled.")
+            return real_exec(sql)
+
+        def _fast_cancel() -> bool:
+            cancelled.set()
+            return True
+
+        q_pane.driver.execute_query = _slow_exec  # type: ignore[method-assign]
+        q_pane.driver.cancel_query = _fast_cancel  # type: ignore[method-assign]
+        try:
+            editor.load_text("SELECT 'SLOW_SENTINEL'")
+            await pilot.press("f5")
+            assert started.wait(timeout=2.0)
+            await pilot.pause(0.1)
+
+            assert q_pane.query_one(".btn-run", Button).has_class("hidden")
+            assert not q_pane.query_one(".btn-cancel", Button).has_class("hidden")
+
+            await pilot.press("alt+c")
+            await pilot.pause(0.3)
+
+            assert cancelled.is_set()
+            assert not q_pane.query_one(".btn-run", Button).has_class("hidden")
+            assert q_pane.query_one(".btn-cancel", Button).has_class("hidden")
+            assert "cancelled" in str(q_pane.query_one(".query-status").render()).lower()
+
+            # Follow-up query works on the same connection
+            editor.load_text("SELECT 99 AS ok")
+            await pilot.press("f5")
+            await pilot.pause(0.3)
+            assert q_pane.raw_rows == [(99,)]
+        finally:
+            q_pane.driver.execute_query = real_exec  # type: ignore[method-assign]
+            q_pane.driver.cancel_query = real_cancel  # type: ignore[method-assign]
+
+
+async def test_export_modal_full_table_and_query_active_set(tmp_path: Path) -> None:
+    import json
+
+    from textual.widgets import Select
+
+    app, _ = _make_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+        conn_id = next(iter(app.drivers.keys()))
+        await app.open_table_tab(conn_id, "main", "orders", "table", page_size=5)
+        await pilot.pause(0.3)
+
+        workspace = app.query_one("#workspace-tabs", TabbedContent)
+        tbl_pane = workspace.query_one(TableTabPane)
+        await tbl_pane.apply_filter("status = 'paid'")
+        await pilot.pause(0.2)
+        assert len(tbl_pane.raw_rows) == 5
+        assert tbl_pane.total_rows > 5
+
+        # Export ALL matching rows as SQL INSERT (syncs extension & shows target table input)
+        sql_path = tmp_path / "orders_paid.csv"
+        tbl_pane.open_export()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ExportModal)
+        assert app.screen.query_one("#export-scope", Select).value == "all"
+        assert app.screen.query_one("#export-table-field").has_class("hidden")
+
+        app.screen.query_one("#export-path-input", Input).value = str(sql_path)
+        app.screen.query_one("#export-format", Select).value = "sql"
+        await pilot.pause(0.1)
+        assert not app.screen.query_one("#export-table-field").has_class("hidden")
+        expected_sql_path = sql_path.with_suffix(".sql")
+        assert app.screen.query_one("#export-path-input", Input).value == str(expected_sql_path)
+        app.screen.query_one("#export-table-input", Input).value = "orders_backup"
+        await pilot.click("#btn-export-ok")
+        await pilot.pause(0.3)
+
+        sql_lines = [
+            line
+            for line in expected_sql_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(sql_lines) == tbl_pane.total_rows
+        assert sql_lines[0].startswith('INSERT INTO "main"."orders_backup"')
+
+        # Export active result set (Result 2) from QueryTabPane as JSON
+        q_pane = workspace.query_one(QueryTabPane)
+        workspace.active = q_pane.pane_id
+        await pilot.pause(0.1)
+        q_pane.query_one(".query-editor", TextArea).load_text(
+            "SELECT id FROM customers LIMIT 2; SELECT id, country FROM customers ORDER BY id LIMIT 4;"
+        )
+        await q_pane.execute_current_query()
+        await pilot.pause(0.2)
+        q_pane.select_result_set(1)
+        await pilot.pause(0.1)
+
+        json_path = tmp_path / "res2.csv"
+        q_pane.open_export()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ExportModal)
+        app.screen.query_one("#export-path-input", Input).value = str(json_path)
+        app.screen.query_one("#export-format", Select).value = "json"
+        await pilot.pause(0.1)
+        expected_json_path = json_path.with_suffix(".json")
+        assert app.screen.query_one("#export-path-input", Input).value == str(expected_json_path)
+        await pilot.click("#btn-export-ok")
+        await pilot.pause(0.3)
+
+        parsed = json.loads(expected_json_path.read_text(encoding="utf-8"))
+        assert len(parsed) == 4
+        assert set(parsed[0].keys()) == {"id", "country"}

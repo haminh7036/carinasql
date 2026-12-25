@@ -5,9 +5,9 @@ from __future__ import annotations
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from carinasql.config import ConnectionProfile
@@ -25,6 +25,10 @@ from carinasql.sql_utils import (
 
 class DatabaseError(Exception):
     """Normalized database error raised by drivers."""
+
+
+class QueryCancelledError(DatabaseError):
+    """Raised when an active query is cancelled by the user."""
 
 
 class DriverNotInstalledError(DatabaseError):
@@ -75,6 +79,15 @@ class PageResult:
 
 
 @dataclass(slots=True)
+class ResultSet:
+    columns: list[str]
+    rows: list[tuple[Any, ...]]
+    row_count: int
+    statement_index: int
+    label: str = ""
+
+
+@dataclass(slots=True)
 class QueryResult:
     columns: list[str]
     rows: list[tuple[Any, ...]]
@@ -82,6 +95,7 @@ class QueryResult:
     elapsed_ms: float
     message: str
     is_tabular: bool
+    result_sets: list[ResultSet] = field(default_factory=list)
 
 
 class DatabaseDriver(ABC):
@@ -94,6 +108,7 @@ class DatabaseDriver(ABC):
         self.profile = profile
         self._conn: Any = None
         self._lock = threading.Lock()
+        self._cancel_requested = threading.Event()
 
     @abstractmethod
     def connect(self) -> None:
@@ -379,6 +394,62 @@ class DatabaseDriver(ABC):
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
 
+    def _is_cancel_error(self, exc: Exception) -> bool:
+        return self._cancel_requested.is_set()
+
+    def cancel_query(self) -> bool:
+        """Request cancellation of the active query without acquiring _lock."""
+        self._cancel_requested.set()
+        return False
+
+    def export_rows(
+        self,
+        schema: str,
+        table: str,
+        writer: Callable[[list[str], Iterator[tuple[Any, ...]]], int],
+        *,
+        where: str = "",
+        sort_col: str | None = None,
+        sort_dir: str = "ASC",
+        batch_size: int = 1000,
+    ) -> int:
+        """Stream all matching rows from a table or view into writer."""
+        batch_size = max(1, batch_size)
+        norm_schema = self._normalize_schema(schema)
+        qualified = qualify_table(norm_schema, table, self.dialect)
+        where_sql = f" WHERE {where.strip()}" if where.strip() else ""
+        order_sql = ""
+
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    if sort_col:
+                        if sort_col not in self._valid_column_names(cur, norm_schema, table):
+                            raise DatabaseError(f"Unknown column for sorting: {sort_col!r}")
+                        direction = "DESC" if sort_dir.upper() == "DESC" else "ASC"
+                        order_sql = f" ORDER BY {quote_ident(sort_col, self.dialect)} {direction}"
+                    cur.execute(f"SELECT * FROM {qualified}{where_sql}{order_sql}")
+                    columns = [self._desc_name(d) for d in (cur.description or [])]
+
+                    def _iter_rows() -> Iterator[tuple[Any, ...]]:
+                        while True:
+                            batch = cur.fetchmany(batch_size)
+                            if not batch:
+                                break
+                            for row in batch:
+                                yield tuple(row)
+
+                    count = writer(columns, _iter_rows())
+                self._commit_after_select(conn)
+                return count
+            except (OSError, DatabaseError):
+                self._rollback_quietly()
+                raise
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
     def execute_query(self, sql: str) -> QueryResult:
         """Execute one or more semicolon-separated SQL statements."""
         statements = [stmt for _, _, stmt in split_sql_statements(sql, dialect=self.dialect)]
@@ -386,65 +457,105 @@ class DatabaseDriver(ABC):
             return QueryResult([], [], 0, 0.0, "Empty query.", False)
         with self._lock:
             conn = self._require_conn()
+            self._cancel_requested.clear()
             start = time.perf_counter()
-            last_columns: list[str] = []
-            last_rows: list[tuple[Any, ...]] = []
-            last_tabular = False
+            result_sets: list[ResultSet] = []
             total_affected = 0
             try:
                 for idx, statement in enumerate(statements, start=1):
+                    if self._cancel_requested.is_set():
+                        self._rollback_quietly()
+                        raise QueryCancelledError("Query cancelled.")
                     try:
                         with self._cursor(conn) as cur:
                             cur.execute(statement)
-                            if cur.description is not None:
-                                last_columns = [self._desc_name(d) for d in cur.description]
-                                last_rows = [tuple(r) for r in cur.fetchall()]
-                                last_tabular = True
-                            else:
-                                affected = cur.rowcount if cur.rowcount >= 0 else 0
-                                total_affected += int(affected)
-                                last_columns = []
-                                last_rows = []
-                                last_tabular = False
+                            nextset = getattr(cur, "nextset", None)
+                            while True:
+                                if cur.description is not None:
+                                    cols = [self._desc_name(d) for d in cur.description]
+                                    rows = [tuple(r) for r in cur.fetchall()]
+                                    result_sets.append(
+                                        ResultSet(
+                                            columns=cols,
+                                            rows=rows,
+                                            row_count=len(rows),
+                                            statement_index=idx,
+                                            label=f"Result {len(result_sets) + 1}",
+                                        )
+                                    )
+                                else:
+                                    affected = cur.rowcount if cur.rowcount >= 0 else 0
+                                    total_affected += int(affected)
+                                if nextset is None or not nextset():
+                                    break
                     except Exception as exc:
                         self._rollback_quietly()
+                        if self._is_cancel_error(exc):
+                            raise QueryCancelledError("Query cancelled.") from exc
                         if len(statements) == 1:
                             raise DatabaseError(str(exc)) from exc
                         raise DatabaseError(
                             f"Statement {idx}/{len(statements)}: {exc}"
                         ) from exc
 
-                if len(statements) > 1 or not last_tabular:
+                if self._cancel_requested.is_set():
+                    self._rollback_quietly()
+                    raise QueryCancelledError("Query cancelled.")
+
+                if len(statements) > 1 or not result_sets:
                     conn.commit()
                 else:
                     self._commit_after_select(conn)
 
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
                 if len(statements) == 1:
-                    if last_tabular:
-                        message = f"{len(last_rows)} rows in {elapsed_ms:.1f} ms"
-                    else:
+                    if not result_sets:
                         message = f"Affected {total_affected} rows in {elapsed_ms:.1f} ms"
-                elif last_tabular:
-                    message = (
-                        f"{len(statements)} statements ({len(last_rows)} rows) "
-                        f"in {elapsed_ms:.1f} ms"
-                    )
+                    elif len(result_sets) == 1:
+                        message = f"{result_sets[0].row_count} rows in {elapsed_ms:.1f} ms"
+                    else:
+                        message = f"{len(result_sets)} result sets in {elapsed_ms:.1f} ms"
                 else:
-                    message = (
-                        f"{len(statements)} statements (affected {total_affected} rows) "
-                        f"in {elapsed_ms:.1f} ms"
+                    if not result_sets:
+                        message = (
+                            f"{len(statements)} statements (affected {total_affected} rows) "
+                            f"in {elapsed_ms:.1f} ms"
+                        )
+                    elif len(result_sets) == 1:
+                        message = (
+                            f"{len(statements)} statements ({result_sets[0].row_count} rows) "
+                            f"in {elapsed_ms:.1f} ms"
+                        )
+                    else:
+                        message = (
+                            f"{len(statements)} statements, {len(result_sets)} result sets "
+                            f"in {elapsed_ms:.1f} ms"
+                        )
+
+                if result_sets:
+                    first = result_sets[0]
+                    return QueryResult(
+                        columns=first.columns,
+                        rows=first.rows,
+                        row_count=first.row_count,
+                        elapsed_ms=elapsed_ms,
+                        message=message,
+                        is_tabular=True,
+                        result_sets=result_sets,
                     )
                 return QueryResult(
-                    columns=last_columns,
-                    rows=last_rows,
-                    row_count=len(last_rows) if last_tabular else total_affected,
+                    columns=[],
+                    rows=[],
+                    row_count=total_affected,
                     elapsed_ms=elapsed_ms,
                     message=message,
-                    is_tabular=last_tabular,
+                    is_tabular=False,
+                    result_sets=[],
                 )
             except DatabaseError:
                 raise
             except Exception as exc:
                 self._rollback_quietly()
+                if self._is_cancel_error(exc):
+                    raise QueryCancelledError("Query cancelled.") from exc
                 raise DatabaseError(str(exc)) from exc

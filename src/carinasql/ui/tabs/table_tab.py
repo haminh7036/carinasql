@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from typing import Any, Literal
 
 from rich.text import Text
@@ -36,10 +36,17 @@ from carinasql.sql_utils import (
 from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
-    prompt_export_csv,
+    export_rows,
+    prompt_export,
     selected_grid_cell,
 )
-from carinasql.ui.modals import CellDetailModal, ConfirmSqlModal, EditCellModal, InsertRowModal
+from carinasql.ui.modals import (
+    CellDetailModal,
+    ConfirmSqlModal,
+    EditCellModal,
+    ExportConfig,
+    InsertRowModal,
+)
 
 PAGE_SIZES = (50, 100, 250, 500)
 _FILTER_NAV_HIDE_KEYS = frozenset({"left", "right", "home", "end"})
@@ -147,7 +154,7 @@ class TableTabPane(TabPane):
         Binding("g", "follow_fk", "FK"),
         Binding("ctrl+s", "save_staged", "Save"),
         Binding("u", "revert_staged", "Revert", show=False),
-        Binding("x", "export_csv", "CSV", show=False),
+        Binding("x", "export_data", "Export", show=False),
         Binding("1", "switch_subtab(0)", "Data", show=False),
         Binding("2", "switch_subtab(1)", "Columns", show=False),
         Binding("3", "switch_subtab(2)", "Indexes", show=False),
@@ -546,10 +553,10 @@ class TableTabPane(TabPane):
             return
         self.toggle_delete_selected_row()
 
-    def action_export_csv(self) -> None:
+    def action_export_data(self) -> None:
         if self._in_text_input():
             return
-        self.open_export_csv()
+        self.open_export()
 
     def select_subtab(self, index: int) -> None:
         if 0 <= index < len(self._SUBTAB_CLASSES):
@@ -1113,8 +1120,58 @@ class TableTabPane(TabPane):
         if cell is not None:
             copy_cell_value(self, cell[1])
 
-    def open_export_csv(self) -> None:
-        prompt_export_csv(self, self.columns, self.raw_rows, f"{self.table_name}.csv")
+    def open_export(self) -> None:
+        prompt_export(
+            self,
+            columns=self.columns,
+            default_stem=self.table_name,
+            default_table=self.table_name,
+            allow_full_table=True,
+            page_row_count=len(self.raw_rows),
+            total_row_count=self.total_rows,
+            on_confirm=lambda cfg: self.run_worker(self._run_export(cfg), exclusive=False),
+        )
+
+    async def _run_export(self, cfg: ExportConfig) -> None:
+        try:
+            if cfg.scope == "page":
+                cols = list(self.columns)
+                rows = list(self.raw_rows)
+                count = await asyncio.to_thread(
+                    export_rows,
+                    cfg.path,
+                    cols,
+                    rows,
+                    fmt=cfg.fmt,
+                    dialect=self.driver.dialect,
+                    table=cfg.table_name,
+                    schema=self.schema,
+                )
+            else:
+                def _write(cols: list[str], row_iter: Iterator[tuple[Any, ...]]) -> int:
+                    return export_rows(
+                        cfg.path,
+                        cols,
+                        row_iter,
+                        fmt=cfg.fmt,
+                        dialect=self.driver.dialect,
+                        table=cfg.table_name,
+                        schema=self.schema,
+                    )
+
+                count = await asyncio.to_thread(
+                    self.driver.export_rows,
+                    self.schema,
+                    self.table_name,
+                    _write,
+                    where=self.where_clause,
+                    sort_col=self.sort_col,
+                    sort_dir=self.sort_dir,
+                )
+        except (DatabaseError, OSError, ValueError) as exc:
+            self.notify(f"Export failed: {exc}", severity="error")
+            return
+        self.notify(f"Exported {count} rows ({cfg.fmt.upper()}) to {cfg.path}")
 
     async def _toggle_sort(self, col_name: str) -> None:
         if not col_name or col_name not in self.columns:
@@ -1186,7 +1243,7 @@ class TableTabPane(TabPane):
         elif btn.has_class("btn-revert"):
             self.revert_staged_changes()
         elif btn.has_class("btn-export"):
-            self.open_export_csv()
+            self.open_export()
 
     async def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
         if not event.data_table.has_class("data-grid"):

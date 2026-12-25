@@ -11,7 +11,9 @@ from carinasql.db.base import (
     ForeignKeyInfo,
     IndexInfo,
     PageResult,
+    QueryCancelledError,
     QueryResult,
+    ResultSet,
     TableObject,
 )
 from carinasql.db.mysql import MySQLDriver
@@ -40,7 +42,9 @@ __all__ = [
     "MySQLDriver",
     "PageResult",
     "PostgresDriver",
+    "QueryCancelledError",
     "QueryResult",
+    "ResultSet",
     "SQLiteDriver",
     "TableObject",
     "create_driver",

@@ -378,3 +378,152 @@ def test_mysql_list_schemas_filters_system_and_keeps_pinned(monkeypatch: Any) ->
     )
     pinned_sys.connect()
     assert pinned_sys.list_schemas() == ["analytics", "mysql", "shop"]
+
+
+def test_postgres_cancel_safe_fallback_and_nextset(monkeypatch: Any) -> None:
+    from carinasql.db.base import QueryCancelledError
+
+    class QueryCanceled(Exception):
+        pass
+
+    class _CancelSafeConn(_FakeConn):
+        def __init__(self, cursor: _FakeCursor) -> None:
+            super().__init__(cursor)
+            self.cancel_safe_calls: list[float] = []
+
+        def cancel_safe(self, *, timeout: float = 30.0) -> None:
+            self.cancel_safe_calls.append(timeout)
+
+    class _LegacyCancelConn(_FakeConn):
+        def __init__(self, cursor: _FakeCursor) -> None:
+            super().__init__(cursor)
+            self.cancel_calls = 0
+
+        def cancel(self) -> None:
+            self.cancel_calls += 1
+
+    class _MultiSetCursor(_FakeCursor):
+        def __init__(self, sets: list[tuple[Any, list[tuple[Any, ...]]]]) -> None:
+            super().__init__()
+            self._sets = sets
+            self._idx = 0
+            self.description, self._rows = sets[0]
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            self._idx = 0
+            self.description, self._rows = self._sets[0]
+
+        def nextset(self) -> bool | None:
+            if self._idx + 1 < len(self._sets):
+                self._idx += 1
+                self.description, self._rows = self._sets[self._idx]
+                return True
+            return None
+
+    # cancel_safe preferred when available + multi-result sets via nextset()
+    ms_cur = _MultiSetCursor(
+        [
+            ([types.SimpleNamespace(name="a")], [(1,), (2,)]),
+            ([types.SimpleNamespace(name="b"), types.SimpleNamespace(name="c")], [(3, 4)]),
+        ]
+    )
+    pg_conn = _CancelSafeConn(ms_cur)
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = lambda **_: pg_conn  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    drv = PostgresDriver(
+        ConnectionProfile(name="pg", dialect="postgresql", database="app", username="minh")
+    )
+    drv.connect()
+    assert drv.cancel_query() is True
+    assert pg_conn.cancel_safe_calls == [5.0]
+
+    res = drv.execute_query("SELECT 1")
+    assert len(res.result_sets) == 2
+    assert res.result_sets[0].columns == ["a"]
+    assert res.result_sets[1].columns == ["b", "c"]
+    assert res.message == "2 result sets in " + res.message.split(" in ", 1)[1]
+
+    # Fallback to cancel() when cancel_safe is absent and rollback on QueryCanceled
+    class _RaisingCursor(_FakeCursor):
+        def execute(self, sql: str, params: Any = None) -> None:
+            raise QueryCanceled("canceling statement due to user request")
+
+    legacy_conn = _LegacyCancelConn(_RaisingCursor())
+    fake_psycopg.connect = lambda **_: legacy_conn  # type: ignore[attr-defined]
+    drv2 = PostgresDriver(
+        ConnectionProfile(name="pg2", dialect="postgresql", database="app", username="minh")
+    )
+    drv2.connect()
+    assert drv2.cancel_query() is True
+    assert legacy_conn.cancel_calls == 1
+    try:
+        drv2.execute_query("SELECT pg_sleep(10)")
+        raise AssertionError("Expected QueryCancelledError")
+    except QueryCancelledError:
+        pass
+    assert legacy_conn.rollbacks == 1
+
+
+def test_mysql_cancel_query_uses_aux_connection_and_handles_1317(monkeypatch: Any) -> None:
+    from carinasql.db.base import QueryCancelledError
+
+    connect_calls: list[dict[str, Any]] = []
+    aux_cur = _FakeCursor()
+    aux_conn = _FakeConn(aux_cur)
+
+    class _MainMySQLConn(_FakeConn):
+        def thread_id(self) -> int:
+            return 777
+
+    main_cur = _FakeCursor()
+    main_conn = _MainMySQLConn(main_cur)
+
+    def _connect(**kwargs: Any) -> _FakeConn:
+        connect_calls.append(kwargs)
+        return main_conn if len(connect_calls) == 1 else aux_conn
+
+    fake_pymysql = types.ModuleType("pymysql")
+    fake_pymysql.connect = _connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymysql", fake_pymysql)
+
+    drv = MySQLDriver(
+        ConnectionProfile(name="my", dialect="mysql", database="shop", username="root")
+    )
+    drv.connect()
+    assert drv.cancel_query() is True
+    assert len(connect_calls) == 2
+    assert connect_calls[1]["database"] is None
+    assert connect_calls[1]["autocommit"] is True
+    assert connect_calls[1]["connect_timeout"] == 5
+    assert aux_cur.executed == [("KILL QUERY 777", None)]
+    assert aux_conn.closed is True
+
+    # Error 1317 maps to QueryCancelledError with rollback
+    class _CancelMySQLCursor(_FakeCursor):
+        def execute(self, sql: str, params: Any = None) -> None:
+            raise RuntimeError(1317, "Query execution was interrupted")
+
+    main_conn._cursor = _CancelMySQLCursor()
+    try:
+        drv.execute_query("SELECT SLEEP(10)")
+        raise AssertionError("Expected QueryCancelledError")
+    except QueryCancelledError:
+        pass
+    assert main_conn.rollbacks == 1
+
+    # Error 1094 on KILL QUERY is ignored cleanly
+    class _GoneThreadCursor(_FakeCursor):
+        def execute(self, sql: str, params: Any = None) -> None:
+            raise RuntimeError(1094, "Unknown thread id: 777")
+
+    aux_conn2 = _FakeConn(_GoneThreadCursor())
+    connect_calls.clear()
+    fake_pymysql.connect = lambda **_: aux_conn2  # type: ignore[attr-defined]
+    assert drv.cancel_query() is True
+    assert aux_conn2.closed is True
+
+    drv.close()
+    assert drv.cancel_query() is False

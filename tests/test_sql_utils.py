@@ -11,6 +11,7 @@ from carinasql.sql_utils import (
     build_delete_statement,
     build_drop_database_statement,
     build_drop_object_statement,
+    build_explain_statement,
     build_insert_statement,
     build_insert_template,
     build_rename_table_statement,
@@ -19,6 +20,8 @@ from carinasql.sql_utils import (
     build_truncate_table_statement,
     build_update_statement,
     format_cell,
+    format_sql,
+    format_sql_export_literal,
     qualify_table,
     quote_ident,
     sanitize_dom_id,
@@ -291,3 +294,69 @@ def test_select_and_insert_templates() -> None:
         'INSERT INTO "public"."items" ("id", "amount", "active", "name", "note")\n'
         "VALUES (0, 0, FALSE, '', NULL);"
     )
+
+
+def test_build_explain_statement() -> None:
+    assert (
+        build_explain_statement("  -- note\nSELECT * FROM orders;  ", "sqlite")
+        == "EXPLAIN QUERY PLAN SELECT * FROM orders"
+    )
+    assert (
+        build_explain_statement("/* hdr */ SELECT 1;;", "postgresql")
+        == "EXPLAIN SELECT 1"
+    )
+    assert build_explain_statement("SELECT 1", "mysql") == "EXPLAIN SELECT 1"
+    assert (
+        build_explain_statement("EXPLAIN ANALYZE SELECT 1;", "postgresql")
+        == "EXPLAIN ANALYZE SELECT 1"
+    )
+    with pytest.raises(ValueError, match="Empty query"):
+        build_explain_statement("  -- comment only\n; ", "sqlite")
+
+
+def test_format_sql_export_literal() -> None:
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    assert format_sql_export_literal(None, "sqlite") == "NULL"
+    assert format_sql_export_literal(True, "sqlite") == "TRUE"
+    assert format_sql_export_literal(False, "postgresql") == "FALSE"
+    assert format_sql_export_literal(42, "mysql") == "42"
+    assert format_sql_export_literal(Decimal("12.34"), "postgresql") == "12.34"
+    assert format_sql_export_literal(3.5, "sqlite") == "3.5"
+    assert format_sql_export_literal(float("nan"), "sqlite") == "'nan'"
+    assert format_sql_export_literal(b"\x0f\xa0", "sqlite") == "X'0fa0'"
+    assert format_sql_export_literal(b"\x0f\xa0", "mysql") == "X'0fa0'"
+    assert format_sql_export_literal(b"\x0f\xa0", "postgresql") == "'\\x0fa0'::bytea"
+    assert format_sql_export_literal({"k": "v"}, "sqlite") == "'{\"k\": \"v\"}'"
+    assert format_sql_export_literal(date(2026, 5, 1), "sqlite") == "'2026-05-01'"
+    assert (
+        format_sql_export_literal(datetime(2026, 5, 1, 10, 20, 30), "postgresql")
+        == "'2026-05-01T10:20:30'"
+    )
+    assert format_sql_export_literal("O'Brien\\n", "sqlite") == "'O''Brien\\n'"
+    assert format_sql_export_literal("a\\b\nc\rd\0'e", "mysql") == "'a\\\\b\\nc\\rd\\0''e'"
+
+
+def test_format_sql_via_sqlglot() -> None:
+    assert format_sql("   ", dialect="sqlite") == ""
+
+    sq = format_sql("select id,name from customers where country='VN' and id>1", dialect="sqlite")
+    assert "SELECT\n" in sq
+    assert "\nFROM customers\n" in sq
+    assert not sq.endswith(";")
+
+    sq_multi = format_sql("select 1; select 2;", dialect="sqlite")
+    assert ";\n\n" in sq_multi
+    assert sq_multi.endswith(";")
+
+    pg = format_sql("with cte as (select a::int as n from t) select n from cte;", dialect="postgresql")
+    assert "WITH cte AS" in pg
+    assert pg.endswith(";")
+
+    my = format_sql("select `a`, `b` from `orders` where `status`='paid';", dialect="mysql")
+    assert "`orders`" in my
+    assert my.endswith(";")
+
+    with pytest.raises(ValueError):
+        format_sql("SELECT FROM WHERE (((", dialect="sqlite")

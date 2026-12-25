@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,17 +18,30 @@ from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, OptionList, Static, TabPane, TextArea
 from textual.widgets.option_list import Option
 
-from carinasql.db import DatabaseDriver, DatabaseError, QueryResult
+from carinasql.db import (
+    DatabaseDriver,
+    DatabaseError,
+    QueryCancelledError,
+    QueryResult,
+    ResultSet,
+)
 from carinasql.sql_complete import CompletionItem, SchemaCatalog, get_completions
-from carinasql.sql_utils import format_cell, split_sql_statements, statement_at_offset
+from carinasql.sql_utils import (
+    build_explain_statement,
+    format_cell,
+    format_sql,
+    split_sql_statements,
+    statement_at_offset,
+)
 from carinasql.state import HistoryStore
 from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
-    prompt_export_csv,
+    export_rows,
+    prompt_export,
     selected_grid_cell,
 )
-from carinasql.ui.modals import CellDetailModal, FilePathModal, QueryHistoryModal
+from carinasql.ui.modals import CellDetailModal, ExportConfig, FilePathModal, QueryHistoryModal
 
 _NAV_HIDE_KEYS = frozenset(
     {"left", "right", "home", "end", "up", "down", "pageup", "pagedown", "enter"}
@@ -149,19 +163,25 @@ class QueryTabPane(TabPane):
     """Workspace tab with its own SQL editor, history, autocomplete, and result grid."""
 
     BINDINGS = [
-        Binding("f5", "run_query", "Run SQL", priority=True),
-        Binding("ctrl+r", "run_query", "Run SQL", show=False, priority=True),
+        Binding("f5", "run_query", "Run", priority=True),
+        Binding("ctrl+r", "run_query", "Run", show=False, priority=True),
         Binding("f9", "run_statement", "Run Stmt", show=False, priority=True),
         Binding("alt+enter", "run_statement", "Run Stmt", show=False, priority=True),
+        Binding("f8", "explain_query", "Explain", show=False, priority=True),
+        Binding("alt+e", "explain_query", "Explain", show=False, priority=True),
+        Binding("alt+f", "format_sql", "Format", show=False, priority=True),
+        Binding("alt+c", "cancel_query", "Cancel", show=False, priority=True),
         Binding("alt+d", "switch_database", "DB", priority=True),
         Binding("ctrl+o", "open_sql_file", "Open SQL", show=False, priority=True),
         Binding("ctrl+s", "save_sql_file", "Save SQL", show=False, priority=True),
         Binding("alt+up", "history_prev", "Prev query", show=False, priority=True),
         Binding("alt+down", "history_next", "Next query", show=False, priority=True),
         Binding("alt+h", "open_history", "History", priority=True),
+        Binding("[", "prev_result_set", "Prev Set", show=False),
+        Binding("]", "next_result_set", "Next Set", show=False),
         Binding("v", "view_cell", "View", show=False),
         Binding("y", "copy_cell", "Copy", show=False),
-        Binding("x", "export_csv", "Export CSV", show=False),
+        Binding("x", "export_data", "Export", show=False),
     ]
 
     def __init__(
@@ -194,6 +214,9 @@ class QueryTabPane(TabPane):
 
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
+        self._result_sets: list[ResultSet] = []
+        self._active_result_index: int = 0
+        self._query_running: bool = False
         self._history: list[str] = (
             history_store.list_for(connection_id) if history_store is not None else []
         )
@@ -214,6 +237,9 @@ class QueryTabPane(TabPane):
             )
             with Horizontal(classes="query-toolbar"):
                 yield Button("Run", classes="btn-run btn-primary")
+                yield Button("Cancel", classes="btn-cancel btn-danger hidden")
+                yield Button("Explain", classes="btn-explain")
+                yield Button("Format", classes="btn-format")
                 yield Button("Open", classes="btn-open-sql")
                 yield Button("Save", classes="btn-save-sql")
                 yield Button("History", classes="btn-history")
@@ -229,8 +255,10 @@ class QueryTabPane(TabPane):
                         self._connection_label_text(),
                         classes="query-conn-label",
                     )
-                yield Static("Ready", classes="query-status")
             yield Static("", classes="query-error")
+            with Horizontal(classes="result-bar"):
+                yield Horizontal(classes="result-tabs hidden")
+                yield Static("Ready", classes="query-status")
             yield DataTable(cursor_type="cell", zebra_stripes=True, classes="query-grid")
             popup = OptionList(classes="sql-autocomplete")
             popup.can_focus = False
@@ -385,16 +413,148 @@ class QueryTabPane(TabPane):
         offset = sum(len(lines[i]) for i in range(min(row, len(lines)))) + col
         return statement_at_offset(text, offset, dialect=self.driver.dialect)
 
-    async def action_run_query(self) -> None:
-        self.hide_completion()
-        await self.execute_current_query()
+    def _set_running(self, running: bool) -> None:
+        self._query_running = running
+        if not self.is_mounted:
+            return
+        run_btn = self.query_one(".btn-run", Button)
+        cancel_btn = self.query_one(".btn-cancel", Button)
+        if running:
+            run_btn.add_class("hidden")
+            cancel_btn.remove_class("hidden")
+        else:
+            cancel_btn.add_class("hidden")
+            run_btn.remove_class("hidden")
+        for selector in (".btn-explain", ".btn-clear"):
+            self.query_one(selector, Button).disabled = running
+        if self.driver.supports_multi_database:
+            self.query_one(".btn-query-db", Button).disabled = running
 
-    async def action_run_statement(self) -> None:
+    def _start_query(
+        self,
+        sql_override: str | None = None,
+        *,
+        record_history: bool = True,
+        status_prefix: str = "",
+    ) -> None:
+        if self._query_running:
+            self.notify("Query is already running. Press Alt+C to cancel.", severity="warning")
+            return
+        self.run_worker(
+            self.execute_current_query(
+                sql_override=sql_override,
+                record_history=record_history,
+                status_prefix=status_prefix,
+            ),
+            exclusive=False,
+        )
+
+    def on_unmount(self) -> None:
+        if self._query_running:
+            threading.Thread(target=self.driver.cancel_query, daemon=True).start()
+
+    def action_run_query(self) -> None:
+        self.hide_completion()
+        self._start_query()
+
+    def action_run_statement(self) -> None:
         self.hide_completion()
         stmt = self.get_statement_at_cursor()
-        await self.execute_current_query(sql_override=stmt)
+        self._start_query(sql_override=stmt)
 
-    async def execute_current_query(self, sql_override: str | None = None) -> None:
+    def action_explain_query(self) -> None:
+        self.hide_completion()
+        stmt = self.get_statement_at_cursor()
+        try:
+            explain_sql = build_explain_statement(stmt, self.driver.dialect)
+        except ValueError as exc:
+            self.query_one(".query-status", Static).update(Text(str(exc)))
+            return
+        self._start_query(
+            sql_override=explain_sql,
+            record_history=False,
+            status_prefix="EXPLAIN",
+        )
+
+    def action_format_sql(self) -> None:
+        self.hide_completion()
+        editor = self.query_one(".query-editor", TextArea)
+        selected = editor.selected_text
+        try:
+            if selected.strip():
+                formatted = format_sql(selected, dialect=self.driver.dialect)
+                start, end = sorted((editor.selection.start, editor.selection.end))
+                editor.replace(formatted, start, end)
+            else:
+                formatted = format_sql(editor.text, dialect=self.driver.dialect)
+                editor.load_text(formatted)
+        except ValueError as exc:
+            self.notify(f"Format failed: {exc}", severity="error")
+            return
+        self._notify_state_changed()
+
+    def action_cancel_query(self) -> None:
+        if not self._query_running:
+            return
+        self.query_one(".query-status", Static).update("Cancelling...")
+        self.run_worker(asyncio.to_thread(self.driver.cancel_query), exclusive=False)
+
+    async def _render_result_tabs(self) -> None:
+        container = self.query_one(".result-tabs", Horizontal)
+        await container.remove_children()
+        if len(self._result_sets) <= 1:
+            container.add_class("hidden")
+            return
+        container.remove_class("hidden")
+        compact = len(self._result_sets) > 4
+        buttons: list[Button] = []
+        for idx, rs in enumerate(self._result_sets):
+            label = f"#{idx + 1} ({rs.row_count})" if compact else f"Result {idx + 1} ({rs.row_count})"
+            classes = "btn-result-set btn-result-active" if idx == self._active_result_index else "btn-result-set"
+            buttons.append(Button(label, name=str(idx), classes=classes))
+        await container.mount(*buttons)
+
+    def select_result_set(self, index: int) -> None:
+        if not (0 <= index < len(self._result_sets)):
+            return
+        self._active_result_index = index
+        rs = self._result_sets[index]
+        self.columns = rs.columns
+        self.raw_rows = rs.rows
+        grid = self.query_one(".query-grid", DataTable)
+        grid.clear(columns=True)
+        for col in rs.columns:
+            grid.add_column(col, key=col)
+        for row_idx, row in enumerate(rs.rows):
+            grid.add_row(*(format_cell(v) for v in row), key=str(row_idx))
+        for btn in self.query(".btn-result-set"):
+            if btn.name == str(index):
+                btn.add_class("btn-result-active")
+            else:
+                btn.remove_class("btn-result-active")
+
+    def action_prev_result_set(self) -> None:
+        if isinstance(self.app.focused, (TextArea, Input)):
+            return
+        if len(self._result_sets) > 1:
+            self.select_result_set((self._active_result_index - 1) % len(self._result_sets))
+
+    def action_next_result_set(self) -> None:
+        if isinstance(self.app.focused, (TextArea, Input)):
+            return
+        if len(self._result_sets) > 1:
+            self.select_result_set((self._active_result_index + 1) % len(self._result_sets))
+
+    async def execute_current_query(
+        self,
+        sql_override: str | None = None,
+        *,
+        record_history: bool = True,
+        status_prefix: str = "",
+    ) -> None:
+        if self._query_running:
+            self.notify("Query is already running. Press Alt+C to cancel.", severity="warning")
+            return
         sql = sql_override.strip() if sql_override is not None else self.get_sql_to_run()
         status = self.query_one(".query-status", Static)
         error_box = self.query_one(".query-error", Static)
@@ -404,38 +564,54 @@ class QueryTabPane(TabPane):
             status.update("Empty query.")
             return
 
-        if self._history_store is not None:
-            self._history = self._history_store.record(self.connection_id, sql)
-        elif not self._history or self._history[-1] != sql:
-            self._history.append(sql)
-        self._history_index = len(self._history)
-        self._notify_state_changed()
+        if record_history:
+            if self._history_store is not None:
+                self._history = self._history_store.record(self.connection_id, sql)
+            elif not self._history or self._history[-1] != sql:
+                self._history.append(sql)
+            self._history_index = len(self._history)
+            self._notify_state_changed()
 
-        status.update("Running...")
+        self._set_running(True)
+        status.update("Running... (Alt+C to cancel)")
         try:
             result: QueryResult = await asyncio.to_thread(self.driver.execute_query, sql)
+        except QueryCancelledError:
+            if self.is_mounted:
+                error_box.update("")
+                error_box.remove_class("visible")
+                status.update("Query cancelled")
+            return
         except DatabaseError as exc:
-            error_box.update(Text(f"Error: {exc}"))
-            error_box.add_class("visible")
-            status.update("Failed")
-            self.columns = []
-            self.raw_rows = []
-            grid.clear(columns=True)
+            if self.is_mounted:
+                error_box.update(Text(f"Error: {exc}"))
+                error_box.add_class("visible")
+                status.update("Failed")
+                self._result_sets = []
+                self._active_result_index = 0
+                await self._render_result_tabs()
+                self.columns = []
+                self.raw_rows = []
+                grid.clear(columns=True)
+            return
+        finally:
+            self._set_running(False)
+
+        if not self.is_mounted:
             return
 
         error_box.update("")
         error_box.remove_class("visible")
-        status.update(Text(result.message))
+        status_text = f"{status_prefix}: {result.message}" if status_prefix else result.message
+        status.update(Text(status_text))
 
-        grid.clear(columns=True)
-        if result.is_tabular:
-            self.columns = result.columns
-            self.raw_rows = result.rows
-            for col in result.columns:
-                grid.add_column(col, key=col)
-            for idx, row in enumerate(result.rows):
-                grid.add_row(*(format_cell(v) for v in row), key=str(idx))
+        self._result_sets = list(result.result_sets)
+        self._active_result_index = 0
+        await self._render_result_tabs()
+        if self._result_sets:
+            self.select_result_set(0)
         else:
+            grid.clear(columns=True)
             self.columns = []
             self.raw_rows = []
 
@@ -541,18 +717,60 @@ class QueryTabPane(TabPane):
             _on_picked,
         )
 
-    def action_export_csv(self) -> None:
+    def action_export_data(self) -> None:
         if isinstance(self.app.focused, (TextArea, Input)):
             return
-        self.open_export_csv()
+        self.open_export()
 
-    def open_export_csv(self) -> None:
-        prompt_export_csv(self, self.columns, self.raw_rows, "query_result.csv")
+    def open_export(self) -> None:
+        subtitle = ""
+        if len(self._result_sets) > 1:
+            subtitle = (
+                f"Active result set: Result {self._active_result_index + 1} "
+                f"({len(self.raw_rows)} rows)"
+            )
+        prompt_export(
+            self,
+            columns=self.columns,
+            default_stem="query_result",
+            default_table="query_result",
+            allow_full_table=False,
+            page_row_count=len(self.raw_rows),
+            total_row_count=len(self.raw_rows),
+            subtitle=subtitle,
+            on_confirm=lambda cfg: self.run_worker(self._run_export(cfg), exclusive=False),
+        )
+
+    async def _run_export(self, cfg: ExportConfig) -> None:
+        cols = list(self.columns)
+        rows = list(self.raw_rows)
+        try:
+            count = await asyncio.to_thread(
+                export_rows,
+                cfg.path,
+                cols,
+                rows,
+                fmt=cfg.fmt,
+                dialect=self.driver.dialect,
+                table=cfg.table_name,
+            )
+        except (OSError, ValueError) as exc:
+            self.notify(f"Export failed: {exc}", severity="error")
+            return
+        self.notify(f"Exported {count} rows ({cfg.fmt.upper()}) to {cfg.path}")
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         btn = event.button
         if btn.has_class("btn-run"):
-            await self.execute_current_query()
+            self._start_query()
+        elif btn.has_class("btn-cancel"):
+            self.action_cancel_query()
+        elif btn.has_class("btn-explain"):
+            self.action_explain_query()
+        elif btn.has_class("btn-format"):
+            self.action_format_sql()
+        elif btn.has_class("btn-result-set") and btn.name is not None:
+            self.select_result_set(int(btn.name))
         elif btn.has_class("btn-open-sql"):
             self.action_open_sql_file()
         elif btn.has_class("btn-save-sql"):
@@ -563,6 +781,9 @@ class QueryTabPane(TabPane):
             self.hide_completion()
             editor = self.query_one(".query-editor", TextArea)
             editor.load_text("")
+            self._result_sets = []
+            self._active_result_index = 0
+            await self._render_result_tabs()
             self.query_one(".query-grid", DataTable).clear(columns=True)
             self.query_one(".query-error", Static).remove_class("visible")
             self.query_one(".query-status", Static).update("Ready")
@@ -571,6 +792,6 @@ class QueryTabPane(TabPane):
             editor.focus()
             self._notify_state_changed()
         elif btn.has_class("btn-export"):
-            self.open_export_csv()
+            self.open_export()
         elif btn.has_class("btn-query-db"):
             self.action_switch_database()
