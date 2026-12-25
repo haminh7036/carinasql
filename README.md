@@ -4,7 +4,7 @@
 
 Terminal SQL database client for SQLite, PostgreSQL, and MySQL.
 
-## Features (v0.1)
+## Features
 
 - Supported databases: SQLite (stdlib `sqlite3`), PostgreSQL (optional `psycopg`), MySQL/MariaDB (optional `pymysql`).
 - Multi-tab workspace: open multiple table/view tabs and multiple SQL editor tabs simultaneously, each keeping independent filter, sort, pagination, editor text, history, and result state.
@@ -17,21 +17,23 @@ Terminal SQL database client for SQLite, PostgreSQL, and MySQL.
 
 ## Installation
 
-Core installation (SQLite included):
+Install from GitHub (SQLite included):
 
 ```bash
-pip install -e .
+pip install "git+https://github.com/haminh7036/carinasql.git"
 ```
 
 With optional PostgreSQL and MySQL drivers:
 
 ```bash
-pip install -e ".[postgres,mysql]"
+pip install "carinasql[postgres,mysql] @ git+https://github.com/haminh7036/carinasql.git"
 ```
 
-For development and tests:
+For local development and tests:
 
 ```bash
+git clone https://github.com/haminh7036/carinasql.git
+cd carinasql
 pip install -e ".[dev,postgres,mysql]"
 ```
 
@@ -68,6 +70,10 @@ The short alias `csql` runs the same entry point.
 | `Alt+Up` / `Alt+Down` | Navigate in-tab query history |
 | `Enter` on cell | Open inline cell editor (tables with primary key) |
 | `Ctrl+Q` | Quit and close active connections |
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and contribution guidelines. Engineering and UI template rules live in [AGENTS.md](AGENTS.md).
 
 ## License
 

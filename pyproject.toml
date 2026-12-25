@@ -43,6 +43,11 @@ dev = [
     "build>=1.2.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/haminh7036/carinasql"
+Repository = "https://github.com/haminh7036/carinasql"
+Issues = "https://github.com/haminh7036/carinasql/issues"
+
 [project.scripts]
 carinasql = "carinasql.cli:main"
 csql = "carinasql.cli:main"

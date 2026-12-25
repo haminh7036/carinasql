@@ -1,0 +1,66 @@
+# AGENTS.md
+
+Hard engineering rules for AI coding tools working in CarinaSQL.
+
+## Architecture Map
+
+- `src/carinasql/config.py`: `ConnectionProfile`, `ConnectionStore` (mode `0o600`), `profile_from_target()`.
+- `src/carinasql/sql_utils.py`: dialect quoting, parameterized `UPDATE`/`DELETE` builders, DOM ID helper, cell formatting.
+- `src/carinasql/db/base.py`: `DatabaseDriver` ABC, shared lock/transaction/pagination/query/write logic, normalized `DatabaseError`.
+- `src/carinasql/db/{sqlite,postgres,mysql}.py`: dialect-specific connection setup and schema introspection only.
+- `src/carinasql/db/demo.py`: sample SQLite DB generator for `carinasql --demo`.
+- `src/carinasql/ui/app.tcss`: single source of truth for colors, spacing, borders, and global widget overrides.
+- `src/carinasql/ui/modals.py`: `BaseModal` template and all dialogs.
+- `src/carinasql/ui/sidebar.py`: schema tree (`guide_depth = 2`) and connection actions.
+- `src/carinasql/ui/tabs/{table_tab,query_tab}.py`: independent workspace tab panes.
+- `src/carinasql/ui/helpers.py`: SQL syntax detection and shared `prompt_export_csv()`.
+- `src/carinasql/ui/app.py`: `CarinaApp` shell, workspace tab lifecycle, keybindings.
+- `tests/`: unit tests and async Textual Pilot tests.
+
+## Engineering Rules
+
+- Make the smallest complete change that solves the task. Delete dead code instead of preserving unused paths.
+- Do not add dependencies when Python stdlib or an installed package covers the need.
+- Do not add speculative abstractions, pass-through wrappers, unused options, or "for later" hooks.
+- Do not add defensive branches for hypothetical edge cases that do not occur in real-world usage.
+- Keep new dependencies compatible with `GPL-3.0-or-later` (no GPLv2-only or proprietary packages).
+- Write code, comments, identifiers, docs, and commit messages in English.
+- Use Python 3.10+ conventions: `from __future__ import annotations`, modern union syntax (`X | None`), typed signatures, `@dataclass(slots=True)` for data models.
+- Never silently swallow errors. Raise or catch `DatabaseError` for DB failures and keep rollback behavior intact.
+- Do not mix unrelated formatting changes with behavioral edits.
+
+## Database & Threading Rules
+
+- Put shared driver logic (`fetch_page`, `update_cell`, `delete_row`, `execute_query`, locking, closing) in `db/base.py`. Keep dialect files limited to connection lifecycle and metadata queries.
+- Run blocking DB calls off the UI event loop with `asyncio.to_thread`.
+- Guard every driver mutation behind `self._lock`. Roll back on failure so connections do not stay in an aborted transaction state.
+- Inline cell edits and row deletes require primary key values, parameterized SQL from `sql_utils.py`, and user confirmation showing the SQL preview.
+- Keep identifier quoting dialect-specific via `quote_ident()` / `qualify_table()`. Validate `sort_col` against real table columns before building `ORDER BY`.
+- On SQLite, commit whenever `conn.in_transaction` is true after statements that can return rows (e.g. comment-prefixed DML, `WITH ... RETURNING`).
+
+## UI Template Rules
+
+- Define colors, borders, and spacing tokens only in `src/carinasql/ui/app.tcss`. Do not scatter hardcoded palette values across Python files.
+- All dialogs must inherit `BaseModal` and keep rounded frames (`border: round`), a divided title bar, and right-aligned flat 1-line buttons.
+- Use `.btn-primary` and `.btn-danger` classes instead of Textual's `variant="primary"` or `variant="error"`.
+- Always access the outer workspace tabs via `#workspace-tabs` (`self.query_one("#workspace-tabs", TabbedContent)`). Never call bare `query_one(TabbedContent)` because `TableTabPane` contains a nested `TabbedContent`.
+- Inside tab panes, query child widgets by scoped CSS classes (e.g. `.data-grid`, `.filter-input`). Do not introduce dynamic `self._xxx_id = f"{pane_id}-..."` fields unless required by `TabbedContent` pane IDs.
+- Wrap dynamic labels rendered in Rich/Textual widgets (`Tree`, `Static`) with `rich.text.Text(...)` so literal brackets like `[sqlite]` are not parsed as markup.
+- Reuse `prompt_export_csv()` from `ui/helpers.py` for CSV export.
+- Keep sidebar buttons and status lines within a 30-column sidebar and single-row toolbars without clipping or wrapping.
+
+## Anti-AI-Slop Rules
+
+- No decorative emoji, Unicode banners, or ASCII art in source code, UI chrome, docs, or commit messages (functional glyphs such as sort arrows and truncation ellipses are allowed).
+- No marketing or promotional adjectives in prose, comments, docstrings, or README. State mechanisms and facts.
+- No narrating comments that restate the code. Comment only non-obvious *why* in one line. Mark intentional trade-offs as `shortcut: <limit>, <when to upgrade>`.
+- Keep zero dead imports, unused fields, unused helpers, or stub functions.
+
+## Verification Gate
+
+- Run `.venv/bin/pytest -v` and confirm 0 failures and 0 warnings before finishing.
+- Add or update a focused regression test for every bug fix and new non-trivial branch, parser, or data-write path.
+- For UI or TCSS changes, inspect rendered output (live terminal or `app.export_screenshot()` rendered via `rsvg-convert`) for clipping, wrapping, alignment, and border consistency.
+- Check `git diff --stat` and `git status -s` to confirm no stray or generated files are left behind.
+- Do not commit or push unless the user asks.
+- State clearly what was not verified (for example, live PostgreSQL/MySQL servers when none are running locally).
