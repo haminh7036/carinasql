@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -18,14 +19,29 @@ from textual.widgets.option_list import Option
 
 from carinasql.db import DatabaseDriver, DatabaseError, QueryResult
 from carinasql.sql_complete import CompletionItem, SchemaCatalog, get_completions
-from carinasql.sql_utils import format_cell, statement_at_offset
+from carinasql.sql_utils import format_cell, split_sql_statements, statement_at_offset
 from carinasql.state import HistoryStore
-from carinasql.ui.helpers import copy_cell_value, detect_sql_language, prompt_export_csv
+from carinasql.ui.helpers import (
+    copy_cell_value,
+    detect_sql_language,
+    prompt_export_csv,
+    selected_grid_cell,
+)
 from carinasql.ui.modals import CellDetailModal, FilePathModal, QueryHistoryModal
 
 _NAV_HIDE_KEYS = frozenset(
     {"left", "right", "home", "end", "up", "down", "pageup", "pagedown", "enter"}
 )
+_LEADING_COMMENTS_RE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
+_DDL_START_RE = re.compile(r"^(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
+
+
+def _contains_ddl(sql: str, dialect: str) -> bool:
+    for _, _, stmt in split_sql_statements(sql, dialect=dialect):
+        stripped = _LEADING_COMMENTS_RE.sub("", stmt)
+        if _DDL_START_RE.match(stripped):
+            return True
+    return False
 
 
 class SqlTextArea(TextArea):
@@ -158,6 +174,7 @@ class QueryTabPane(TabPane):
         history_store: HistoryStore | None = None,
         catalog_provider: Callable[[], SchemaCatalog] | None = None,
         on_state_changed: Callable[[], None] | None = None,
+        on_schema_changed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(title, id=pane_id)
         self.pane_id = pane_id
@@ -168,6 +185,7 @@ class QueryTabPane(TabPane):
         self._history_store = history_store
         self._catalog_provider = catalog_provider
         self._on_state_changed = on_state_changed
+        self._on_schema_changed = on_schema_changed
 
         self.columns: list[str] = []
         self.raw_rows: list[tuple[Any, ...]] = []
@@ -321,7 +339,7 @@ class QueryTabPane(TabPane):
         row, col = editor.cursor_location
         lines = text.splitlines(keepends=True)
         offset = sum(len(lines[i]) for i in range(min(row, len(lines)))) + col
-        return statement_at_offset(text, offset)
+        return statement_at_offset(text, offset, dialect=self.driver.dialect)
 
     async def action_run_query(self) -> None:
         self.hide_completion()
@@ -353,7 +371,7 @@ class QueryTabPane(TabPane):
         try:
             result: QueryResult = await asyncio.to_thread(self.driver.execute_query, sql)
         except DatabaseError as exc:
-            error_box.update(f"Error: {exc}")
+            error_box.update(Text(f"Error: {exc}"))
             error_box.add_class("visible")
             status.update("Failed")
             self.columns = []
@@ -363,7 +381,7 @@ class QueryTabPane(TabPane):
 
         error_box.update("")
         error_box.remove_class("visible")
-        status.update(result.message)
+        status.update(Text(result.message))
 
         grid.clear(columns=True)
         if result.is_tabular:
@@ -376,6 +394,9 @@ class QueryTabPane(TabPane):
         else:
             self.columns = []
             self.raw_rows = []
+
+        if self._on_schema_changed is not None and _contains_ddl(sql, self.driver.dialect):
+            self._on_schema_changed()
 
     def action_history_prev(self) -> None:
         if not self._history:
@@ -415,14 +436,9 @@ class QueryTabPane(TabPane):
         self.app.push_screen(QueryHistoryModal(self._history), _on_picked)
 
     def _selected_cell(self) -> tuple[str, Any] | None:
-        if not self.raw_rows:
-            return None
-        grid = self.query_one(".query-grid", DataTable)
-        row_idx = grid.cursor_row
-        col_idx = grid.cursor_column
-        if row_idx < 0 or row_idx >= len(self.raw_rows) or col_idx < 0 or col_idx >= len(self.columns):
-            return None
-        return self.columns[col_idx], self.raw_rows[row_idx][col_idx]
+        return selected_grid_cell(
+            self.query_one(".query-grid", DataTable), self.columns, self.raw_rows
+        )
 
     def action_view_cell(self) -> None:
         if isinstance(self.app.focused, (TextArea, Input)):

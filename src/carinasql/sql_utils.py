@@ -166,12 +166,13 @@ def _has_sql_code(segment: str) -> bool:
     return False
 
 
-def split_sql_statements(sql: str) -> list[tuple[int, int, str]]:
+def split_sql_statements(sql: str, *, dialect: str = "sqlite") -> list[tuple[int, int, str]]:
     """Split SQL text into (start, end, text) tuples on top-level semicolons."""
     statements: list[tuple[int, int, str]] = []
     n = len(sql)
     stmt_start = 0
     i = 0
+    backslash_escape = dialect == "mysql"
 
     while i < n:
         ch = sql[i]
@@ -186,7 +187,7 @@ def split_sql_statements(sql: str) -> list[tuple[int, int, str]]:
         if ch == "'":
             i += 1
             while i < n:
-                if sql[i] == "\\" and i + 1 < n:
+                if backslash_escape and sql[i] == "\\" and i + 1 < n:
                     i += 2
                     continue
                 if sql[i] == "'":
@@ -245,9 +246,9 @@ def _append_statement(
             out.append((start, end, snippet))
 
 
-def statement_at_offset(sql: str, offset: int) -> str:
+def statement_at_offset(sql: str, offset: int, *, dialect: str = "sqlite") -> str:
     """Return the SQL statement containing character offset (or nearest preceding)."""
-    statements = split_sql_statements(sql)
+    statements = split_sql_statements(sql, dialect=dialect)
     if not statements:
         return ""
     preceding = ""

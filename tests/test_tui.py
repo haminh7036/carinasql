@@ -13,6 +13,7 @@ from carinasql.ui.app import CarinaApp
 from carinasql.ui.modals import (
     CellDetailModal,
     ConfirmSqlModal,
+    ConnectionModal,
     EditCellModal,
     FilePathModal,
     InsertRowModal,
@@ -540,3 +541,108 @@ async def test_quick_jump_disconnect_and_delete_connection(tmp_path: Path) -> No
         assert "pg1" not in app.profiles
         assert "pg1" not in secrets.data
         assert [p.id for p in store.load()] == ["demo1"]
+
+
+async def test_edit_connection_preserves_keyring_password_and_ssl_mode_safe(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "connections.json"
+    secrets = FakeSecretStore()
+    store = ConnectionStore(cfg_path, secrets=secrets)
+    secrets.set_password("pg1", "saved-pw")
+    pg = ConnectionProfile(
+        id="pg1",
+        name="prod-pg",
+        dialect="postgresql",
+        host="db.local",
+        database="app",
+        username="alice",
+        save_password=True,
+        ssl_mode="allow",
+    )
+    store.upsert(pg)
+
+    app = CarinaApp(store=store)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.2)
+        app.action_edit_connection("pg1")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConnectionModal)
+        built = app.screen._build_profile()
+        assert built.password == "saved-pw"
+        assert built.ssl_mode == "allow"
+        app.pop_screen()
+
+        # Unknown ssl_mode falls back cleanly without crashing Select
+        weird = ConnectionProfile(
+            id="pg2",
+            name="weird",
+            dialect="postgresql",
+            host="db.local",
+            database="app",
+            username="alice",
+            ssl_mode="unknown-mode",
+        )
+        app.push_screen(ConnectionModal(weird))
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConnectionModal)
+        assert app.screen._build_profile().ssl_mode == ""
+
+
+async def test_markup_brackets_safe_and_sidebar_keys_and_ddl_refresh(tmp_path: Path) -> None:
+    db_a = ensure_demo_db(tmp_path / "a.db")
+    db_b = ensure_demo_db(tmp_path / "b.db")
+    secrets = FakeSecretStore()
+    store = ConnectionStore(tmp_path / "connections.json", secrets=secrets)
+    store.upsert(ConnectionProfile(id="a", name="conn-a", dialect="sqlite", file_path=str(db_a)))
+    store.upsert(ConnectionProfile(id="b", name="conn-b", dialect="sqlite", file_path=str(db_b)))
+
+    app = CarinaApp(store=store)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.4)
+
+        # Literal [/] must not raise MarkupError in EditCellModal / ConfirmSqlModal / TableTabPane
+        app.push_screen(
+            EditCellModal(
+                dialect="sqlite",
+                schema="main",
+                table="orders",
+                column="notes",
+                data_type="TEXT",
+                nullable=True,
+                current_value="bad [/] tag",
+                pk_values={"id": 1},
+            )
+        )
+        await pilot.pause(0.1)
+        app.pop_screen()
+        app.push_screen(ConfirmSqlModal("Test", "SELECT '[/]';"))
+        await pilot.pause(0.1)
+        app.pop_screen()
+
+        # Run DDL in Query tab -> sidebar auto-refreshes to list audit_tmp
+        await app.open_query_tab("a", initial_sql="CREATE TABLE audit_tmp (id INTEGER PRIMARY KEY);")
+        await pilot.pause(0.2)
+        q_pane = app.query_one(QueryTabPane)
+        await q_pane.execute_current_query()
+        await pilot.pause(0.3)
+        assert any(
+            o.name == "audit_tmp" for o in app.schema_objects["a"]["main"]
+        )
+
+        # Sidebar 'd' disconnects active connection 'a', active ID rolls to 'b'
+        tree = app.query_one("#schema-tree", Tree)
+        tree.focus()
+        tree.move_cursor_to_line(0)
+        await pilot.pause(0.1)
+        await pilot.press("d")
+        await pilot.pause(0.3)
+        assert "a" not in app.drivers
+        assert "b" in app.drivers
+        sidebar = app.query_one("#sidebar")
+        assert sidebar._active_connection_id == "b"
+
+        # Sidebar 'delete' opens ConfirmSqlModal
+        tree.move_cursor_to_line(0)
+        await pilot.pause(0.1)
+        await pilot.press("delete")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, ConfirmSqlModal)

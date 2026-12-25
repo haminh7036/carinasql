@@ -196,8 +196,9 @@ class Sidebar(Widget):
                             ),
                         )
 
-        if snapshots and self._active_connection_id is None:
-            self._active_connection_id = snapshots[0].profile.id
+        connected_ids = [snap.profile.id for snap in snapshots if snap.connected]
+        if self._active_connection_id not in connected_ids:
+            self._active_connection_id = connected_ids[0] if connected_ids else None
 
     def action_edit_highlighted_connection(self) -> None:
         tree = self.query_one("#schema-tree", Tree)

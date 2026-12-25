@@ -7,6 +7,7 @@ import math
 from collections.abc import Callable
 from typing import Any, Literal
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
@@ -23,7 +24,12 @@ from carinasql.db import (
     PageResult,
 )
 from carinasql.sql_utils import build_delete_statement, format_cell
-from carinasql.ui.helpers import copy_cell_value, detect_sql_language, prompt_export_csv
+from carinasql.ui.helpers import (
+    copy_cell_value,
+    detect_sql_language,
+    prompt_export_csv,
+    selected_grid_cell,
+)
 from carinasql.ui.modals import CellDetailModal, ConfirmSqlModal, EditCellModal, InsertRowModal
 
 PAGE_SIZES = (50, 100, 250, 500)
@@ -185,7 +191,7 @@ class TableTabPane(TabPane):
             return
         if self.page > 1:
             self.page -= 1
-            await self.load_page()
+            await self.load_page(recount=False)
             self._notify_state_changed()
 
     async def action_next_page(self) -> None:
@@ -194,7 +200,7 @@ class TableTabPane(TabPane):
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
         if self.page < total_pages:
             self.page += 1
-            await self.load_page()
+            await self.load_page(recount=False)
             self._notify_state_changed()
 
     async def action_reload_table(self) -> None:
@@ -237,7 +243,7 @@ class TableTabPane(TabPane):
         except ValueError:
             self.page_size = PAGE_SIZES[0]
         self.page = 1
-        await self.load_page()
+        await self.load_page(recount=False)
         self._notify_state_changed()
 
     def action_delete_row(self) -> None:
@@ -291,7 +297,7 @@ class TableTabPane(TabPane):
         """Load data page and table metadata concurrently without blocking UI."""
         await asyncio.gather(self.load_page(), self.load_metadata())
 
-    async def load_page(self) -> bool:
+    async def load_page(self, *, recount: bool = True) -> bool:
         error_box = self.query_one(".table-error", Static)
         try:
             result: PageResult = await asyncio.to_thread(
@@ -303,9 +309,10 @@ class TableTabPane(TabPane):
                 self.where_clause,
                 self.sort_col,
                 self.sort_dir,
+                None if recount else self.total_rows,
             )
         except DatabaseError as exc:
-            error_box.update(f"Error: {exc}")
+            error_box.update(Text(f"Error: {exc}"))
             error_box.add_class("visible")
             self.query_one(".page-info", Static).update("Query failed")
             return False
@@ -332,7 +339,10 @@ class TableTabPane(TabPane):
         total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
         sort_suffix = f" | {self.sort_col} {self.sort_dir}" if self.sort_col else ""
         self.query_one(".page-info", Static).update(
-            f"{self.page}/{total_pages} ({self.page_size}/pg) | {self.total_rows} rows | {result.elapsed_ms:.1f}ms{sort_suffix}"
+            Text(
+                f"{self.page}/{total_pages} ({self.page_size}/pg) | "
+                f"{self.total_rows} rows | {result.elapsed_ms:.1f}ms{sort_suffix}"
+            )
         )
         return True
 
@@ -543,14 +553,9 @@ class TableTabPane(TabPane):
         await self.load_page()
 
     def _selected_cell(self) -> tuple[str, Any] | None:
-        if not self.raw_rows:
-            return None
-        grid = self.query_one(".data-grid", DataTable)
-        row_idx = grid.cursor_row
-        col_idx = grid.cursor_column
-        if row_idx < 0 or row_idx >= len(self.raw_rows) or col_idx < 0 or col_idx >= len(self.columns):
-            return None
-        return self.columns[col_idx], self.raw_rows[row_idx][col_idx]
+        return selected_grid_cell(
+            self.query_one(".data-grid", DataTable), self.columns, self.raw_rows
+        )
 
     def open_view_selected_cell(self) -> None:
         cell = self._selected_cell()
@@ -577,7 +582,7 @@ class TableTabPane(TabPane):
             self.sort_col = None
             self.sort_dir = "ASC"
         self.page = 1
-        await self.load_page()
+        await self.load_page(recount=False)
         self._notify_state_changed()
 
     async def apply_filter(self, where_clause: str) -> bool:
@@ -603,13 +608,13 @@ class TableTabPane(TabPane):
         elif btn.has_class("btn-prev"):
             if self.page > 1:
                 self.page -= 1
-                await self.load_page()
+                await self.load_page(recount=False)
                 self._notify_state_changed()
         elif btn.has_class("btn-next"):
             total_pages = max(1, math.ceil(self.total_rows / self.page_size)) if self.total_rows else 1
             if self.page < total_pages:
                 self.page += 1
-                await self.load_page()
+                await self.load_page(recount=False)
                 self._notify_state_changed()
         elif btn.has_class("btn-insert"):
             self.open_insert_row()

@@ -1,0 +1,156 @@
+"""Mocked unit tests for PostgresDriver and MySQLDriver SSL, commits, and bulk metadata."""
+
+from __future__ import annotations
+
+import ssl
+import sys
+import types
+from typing import Any
+
+from carinasql.config import ConnectionProfile
+from carinasql.db.mysql import MySQLDriver
+from carinasql.db.postgres import PostgresDriver
+
+
+class _FakeCursor:
+    def __init__(self, rows: list[tuple[Any, ...]] | None = None, description: Any = None) -> None:
+        self._rows = rows or []
+        self.description = description
+        self.rowcount = len(self._rows)
+        self.executed: list[tuple[str, Any]] = []
+
+    def execute(self, sql: str, params: Any = None) -> None:
+        self.executed.append((sql, params))
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> _FakeCursor:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class _FakeConn:
+    def __init__(self, cursor: _FakeCursor) -> None:
+        self._cursor = cursor
+        self.open = True
+        self.closed = False
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self) -> _FakeCursor:
+        return self._cursor
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.open = False
+        self.closed = True
+
+
+def test_mysql_ssl_modes_and_read_commits(monkeypatch: Any) -> None:
+    captured: list[dict[str, Any]] = []
+    cur = _FakeCursor(rows=[("orders", "id"), ("orders", "total")])
+    fake_conn = _FakeConn(cur)
+
+    fake_pymysql = types.ModuleType("pymysql")
+
+    def _connect(**kwargs: Any) -> _FakeConn:
+        captured.append(kwargs)
+        return fake_conn
+
+    fake_pymysql.connect = _connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymysql", fake_pymysql)
+
+    for mode in ("disable", "require", "verify-ca", "verify-full"):
+        drv = MySQLDriver(
+            ConnectionProfile(
+                name="my",
+                dialect="mysql",
+                host="127.0.0.1",
+                database="app",
+                username="root",
+                ssl_mode=mode,
+            )
+        )
+        drv.connect()
+
+    assert "ssl" not in captured[0]
+
+    req_ctx = captured[1]["ssl"]
+    assert isinstance(req_ctx, ssl.SSLContext)
+    assert req_ctx.verify_mode == ssl.CERT_NONE
+    assert req_ctx.check_hostname is False
+
+    ca_ctx = captured[2]["ssl"]
+    assert isinstance(ca_ctx, ssl.SSLContext)
+    assert ca_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ca_ctx.check_hostname is False
+
+    full_ctx = captured[3]["ssl"]
+    assert isinstance(full_ctx, ssl.SSLContext)
+    assert full_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert full_ctx.check_hostname is True
+
+    drv = MySQLDriver(
+        ConnectionProfile(name="my", dialect="mysql", database="app", username="root")
+    )
+    drv.connect()
+    cols = drv.list_all_columns("app")
+    assert cols == {"orders": ["id", "total"]}
+    assert fake_conn.commits == 1
+
+    # cached_total skips SELECT COUNT(*)
+    cur.executed.clear()
+    cur.description = [("id",), ("total",)]
+    page = drv.fetch_page("app", "orders", page=2, page_size=50, cached_total=123)
+    assert page.total_rows == 123
+    assert all("COUNT(*)" not in sql for sql, _ in cur.executed)
+    assert fake_conn.commits == 2
+
+
+def test_postgres_sslmode_read_commits_and_bulk_columns(monkeypatch: Any) -> None:
+    captured: list[dict[str, Any]] = []
+    cur = _FakeCursor(rows=[("customers", "id"), ("customers", "name")])
+    fake_conn = _FakeConn(cur)
+
+    fake_psycopg = types.ModuleType("psycopg")
+
+    def _connect(**kwargs: Any) -> _FakeConn:
+        captured.append(kwargs)
+        return fake_conn
+
+    fake_psycopg.connect = _connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    drv = PostgresDriver(
+        ConnectionProfile(
+            name="pg",
+            dialect="postgresql",
+            host="db.local",
+            database="app",
+            username="alice",
+            ssl_mode="verify-full",
+        )
+    )
+    drv.connect()
+    assert captured[0]["sslmode"] == "verify-full"
+
+    cols = drv.list_all_columns("public")
+    assert cols == {"customers": ["id", "name"]}
+    assert fake_conn.commits == 1
+
+    drv.list_schemas()
+    assert fake_conn.commits == 2

@@ -169,6 +169,13 @@ class DatabaseDriver(ABC):
     def get_ddl(self, schema: str, table: str) -> str:
         """Return CREATE statement DDL for the given table or view."""
 
+    def list_all_columns(self, schema: str) -> dict[str, list[str]]:
+        """Return mapping of object name -> ordered column names for a schema."""
+        result: dict[str, list[str]] = {}
+        for obj in self.list_objects(schema):
+            result[obj.name] = [c.name for c in self.get_columns(schema, obj.name)]
+        return result
+
     def fetch_page(
         self,
         schema: str,
@@ -178,6 +185,7 @@ class DatabaseDriver(ABC):
         where: str = "",
         sort_col: str | None = None,
         sort_dir: str = "ASC",
+        cached_total: int | None = None,
     ) -> PageResult:
         """Fetch a paginated slice of rows from a table or view."""
         page = max(1, page)
@@ -199,9 +207,12 @@ class DatabaseDriver(ABC):
                         order_sql = f" ORDER BY {quote_ident(sort_col, self.dialect)} {direction}"
 
                     start = time.perf_counter()
-                    cur.execute(f"SELECT COUNT(*) FROM {qualified}{where_sql}")
-                    count_row = cur.fetchone()
-                    total_rows = int(count_row[0]) if count_row else 0
+                    if cached_total is not None:
+                        total_rows = max(0, cached_total)
+                    else:
+                        cur.execute(f"SELECT COUNT(*) FROM {qualified}{where_sql}")
+                        count_row = cur.fetchone()
+                        total_rows = int(count_row[0]) if count_row else 0
 
                     offset = (page - 1) * page_size
                     cur.execute(
@@ -210,6 +221,7 @@ class DatabaseDriver(ABC):
                     )
                     columns = [self._desc_name(d) for d in (cur.description or [])]
                     rows = [tuple(r) for r in cur.fetchall()]
+                    self._commit_after_select(conn)
                     elapsed_ms = (time.perf_counter() - start) * 1000.0
                     return PageResult(
                         columns=columns,
@@ -220,6 +232,7 @@ class DatabaseDriver(ABC):
                         elapsed_ms=elapsed_ms,
                     )
             except DatabaseError:
+                self._rollback_quietly()
                 raise
             except Exception as exc:
                 self._rollback_quietly()
@@ -278,7 +291,7 @@ class DatabaseDriver(ABC):
 
     def execute_query(self, sql: str) -> QueryResult:
         """Execute one or more semicolon-separated SQL statements."""
-        statements = [stmt for _, _, stmt in split_sql_statements(sql)]
+        statements = [stmt for _, _, stmt in split_sql_statements(sql, dialect=self.dialect)]
         if not statements:
             return QueryResult([], [], 0, 0.0, "Empty query.", False)
         with self._lock:

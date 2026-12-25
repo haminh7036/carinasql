@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from textual.widget import Widget
+    from textual.widgets import DataTable
 
 
 def detect_sql_language() -> str | None:
@@ -44,8 +45,8 @@ def prompt_export_csv(
     rows: Sequence[Sequence[Any]],
     default_filename: str,
 ) -> None:
-    """Open ExportCsvModal and write rows on confirmation."""
-    from carinasql.ui.modals import ExportCsvModal
+    """Open FilePathModal and write rows on confirmation."""
+    from carinasql.ui.modals import FilePathModal
 
     if not columns:
         widget.notify("No data loaded to export.", severity="warning")
@@ -62,7 +63,25 @@ def prompt_export_csv(
             return
         widget.notify(f"Exported {count} rows to {path}")
 
-    widget.app.push_screen(ExportCsvModal(default_path), _on_export)
+    widget.app.push_screen(
+        FilePathModal("Export CSV", default_path, confirm_label="Export"),
+        _on_export,
+    )
+
+
+def selected_grid_cell(
+    grid: DataTable,
+    columns: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+) -> tuple[str, Any] | None:
+    """Return (column_name, raw_value) for the currently selected DataTable cell."""
+    if not rows:
+        return None
+    row_idx = grid.cursor_row
+    col_idx = grid.cursor_column
+    if row_idx < 0 or row_idx >= len(rows) or col_idx < 0 or col_idx >= len(columns):
+        return None
+    return columns[col_idx], rows[row_idx][col_idx]
 
 
 def raw_cell_text(value: Any) -> str:

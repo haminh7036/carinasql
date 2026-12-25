@@ -125,3 +125,19 @@ def test_split_sql_statements_and_statement_at_offset() -> None:
     second_idx = script.index("SELECT $$")
     assert statement_at_offset(script, 5) == stmts[0]
     assert statement_at_offset(script, second_idx + 2) == stmts[1]
+
+
+def test_split_sql_statements_backslash_by_dialect() -> None:
+    sql = "SELECT 'C:\\dir\\'; SELECT 2;"
+    assert [s for _, _, s in split_sql_statements(sql, dialect="sqlite")] == [
+        "SELECT 'C:\\dir\\'",
+        "SELECT 2",
+    ]
+    assert [s for _, _, s in split_sql_statements(sql, dialect="postgresql")] == [
+        "SELECT 'C:\\dir\\'",
+        "SELECT 2",
+    ]
+    # In MySQL, \' escapes the closing quote so the semicolon remains inside the literal
+    assert [s for _, _, s in split_sql_statements(sql, dialect="mysql")] == [
+        "SELECT 'C:\\dir\\'; SELECT 2;"
+    ]

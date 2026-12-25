@@ -326,22 +326,25 @@ class CarinaApp(App[None]):
         tables: dict[str, list[str]] = {}
         views: dict[str, list[str]] = {}
         for schema_name, objects in schema_map.items():
+            try:
+                all_cols = await asyncio.to_thread(driver.list_all_columns, schema_name)
+            except DatabaseError:
+                all_cols = {}
             for obj in objects:
                 target = tables if obj.object_type == "table" else views
-                try:
-                    cols = await asyncio.to_thread(driver.get_columns, schema_name, obj.name)
-                    target[obj.name] = [c.name for c in cols]
-                except DatabaseError:
-                    if prev is not None:
-                        prev_source = prev.tables if obj.object_type == "table" else prev.views
-                        target[obj.name] = list(prev_source.get(obj.name, []))
-                    else:
-                        target[obj.name] = []
-        self.catalogs[conn_id] = SchemaCatalog(
-            tables=tables,
-            views=views,
-            schemas=list(schema_map.keys()),
-        )
+                if obj.name in all_cols:
+                    target[obj.name] = all_cols[obj.name]
+                elif prev is not None:
+                    prev_source = prev.tables if obj.object_type == "table" else prev.views
+                    target[obj.name] = list(prev_source.get(obj.name, []))
+                else:
+                    target[obj.name] = []
+        if conn_id in self.drivers:
+            self.catalogs[conn_id] = SchemaCatalog(
+                tables=tables,
+                views=views,
+                schemas=list(schema_map.keys()),
+            )
 
     async def refresh_sidebar(self) -> None:
         snapshots: list[SchemaSnapshot] = []
@@ -384,8 +387,8 @@ class CarinaApp(App[None]):
                 snapshots.append(SchemaSnapshot(profile=profile, schemas={}, connected=False))
 
         self.query_one("#sidebar", Sidebar).populate(snapshots)
-        if catalog_tasks:
-            await asyncio.gather(*catalog_tasks)
+        for task in catalog_tasks:
+            self.run_worker(task, exclusive=False)
 
     def _active_connection_id(self) -> str | None:
         tabs = self._workspace_tabs
@@ -495,6 +498,7 @@ class CarinaApp(App[None]):
             history_store=self.history_store,
             catalog_provider=lambda cid=conn_id: self.catalogs.get(cid, SchemaCatalog({}, {})),
             on_state_changed=self.save_workspace,
+            on_schema_changed=lambda: self.run_worker(self.refresh_sidebar(), exclusive=False),
         )
         tabs = self._workspace_tabs
         await tabs.add_pane(pane)
@@ -534,12 +538,21 @@ class CarinaApp(App[None]):
         profile = self.profiles.get(connection_id)
         if profile is None:
             return
+        self.run_worker(self._open_edit_connection(profile), exclusive=False)
+
+    async def _open_edit_connection(self, profile: ConnectionProfile) -> None:
+        fallback = ""
+        if profile.dialect != "sqlite" and profile.save_password and not profile.password:
+            fallback = await asyncio.to_thread(self.store.load_password, profile) or ""
 
         def _on_saved(updated: ConnectionProfile | None) -> None:
             if updated is not None:
                 self.run_worker(self.connect_profile(updated, persist=True), exclusive=False)
 
-        self.push_screen(ConnectionModal(profile), _on_saved)
+        self.push_screen(
+            ConnectionModal(profile, fallback_password=fallback),
+            _on_saved,
+        )
 
     def action_toggle_sidebar(self) -> None:
         sidebar = self.query_one("#sidebar", Sidebar)

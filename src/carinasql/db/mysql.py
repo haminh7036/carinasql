@@ -48,7 +48,12 @@ class MySQLDriver(DatabaseDriver):
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
                 kwargs["ssl"] = ctx
-            elif ssl_mode in ("verify-ca", "verify-full"):
+            elif ssl_mode == "verify-ca":
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_REQUIRED
+                kwargs["ssl"] = ctx
+            elif ssl_mode == "verify-full":
                 kwargs["ssl"] = ssl.create_default_context()
             try:
                 self._conn = pymysql.connect(**kwargs)
@@ -74,7 +79,9 @@ class MySQLDriver(DatabaseDriver):
             try:
                 with conn.cursor() as cur:
                     cur.execute("SHOW DATABASES")
-                    return [str(r[0]) for r in cur.fetchall()]
+                    rows = [str(r[0]) for r in cur.fetchall()]
+                self._commit_after_select(conn)
+                return rows
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -90,7 +97,7 @@ class MySQLDriver(DatabaseDriver):
                         "ORDER BY TABLE_TYPE, TABLE_NAME",
                         (schema,),
                     )
-                    return [
+                    objs = [
                         TableObject(
                             schema=schema,
                             name=str(name),
@@ -98,6 +105,28 @@ class MySQLDriver(DatabaseDriver):
                         )
                         for name, t_type in cur.fetchall()
                     ]
+                self._commit_after_select(conn)
+                return objs
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def list_all_columns(self, schema: str) -> dict[str, list[str]]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = %s "
+                        "ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                        (schema,),
+                    )
+                    result: dict[str, list[str]] = {}
+                    for table_name, col_name in cur.fetchall():
+                        result.setdefault(str(table_name), []).append(str(col_name))
+                self._commit_after_select(conn)
+                return result
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -114,7 +143,7 @@ class MySQLDriver(DatabaseDriver):
                         "ORDER BY ORDINAL_POSITION",
                         (schema, table),
                     )
-                    return [
+                    cols = [
                         ColumnInfo(
                             name=str(name),
                             data_type=str(ctype),
@@ -124,6 +153,8 @@ class MySQLDriver(DatabaseDriver):
                         )
                         for name, ctype, nullable, default, col_key in cur.fetchall()
                     ]
+                self._commit_after_select(conn)
+                return cols
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -144,7 +175,7 @@ class MySQLDriver(DatabaseDriver):
                         if key_name not in grouped:
                             grouped[key_name] = (non_unique == 0, [])
                         grouped[key_name][1].append((seq_in_index, col_name))
-                    return [
+                    idxs = [
                         IndexInfo(
                             name=name,
                             unique=is_unique,
@@ -152,6 +183,8 @@ class MySQLDriver(DatabaseDriver):
                         )
                         for name, (is_unique, cols) in grouped.items()
                     ]
+                self._commit_after_select(conn)
+                return idxs
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -174,7 +207,7 @@ class MySQLDriver(DatabaseDriver):
                         "ORDER BY kcu.ORDINAL_POSITION",
                         (schema, table),
                     )
-                    return [
+                    fks = [
                         ForeignKeyInfo(
                             column=str(col),
                             ref_table=str(ref_tbl),
@@ -184,6 +217,8 @@ class MySQLDriver(DatabaseDriver):
                         )
                         for col, ref_tbl, ref_col, on_upd, on_del in cur.fetchall()
                     ]
+                self._commit_after_select(conn)
+                return fks
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -196,9 +231,10 @@ class MySQLDriver(DatabaseDriver):
                 with conn.cursor() as cur:
                     cur.execute(f"SHOW CREATE TABLE {qualified}")
                     row = cur.fetchone()
-                    if not row or len(row) < 2:
-                        return f"-- No DDL available for {qualified}"
-                    return str(row[1]).strip() + ";"
+                self._commit_after_select(conn)
+                if not row or len(row) < 2:
+                    return f"-- No DDL available for {qualified}"
+                return str(row[1]).strip() + ";"
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc

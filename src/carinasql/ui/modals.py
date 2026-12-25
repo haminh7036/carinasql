@@ -21,6 +21,8 @@ from carinasql.ui.helpers import format_full_cell, raw_cell_text
 
 T = TypeVar("T")
 
+_SSL_MODES = ("", "disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+
 
 class BaseModal(ModalScreen[T]):
     """Unified rounded modal frame used by all CarinaSQL dialogs."""
@@ -54,9 +56,15 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
 
     dialog_classes = "modal-dialog modal-wide"
 
-    def __init__(self, profile: ConnectionProfile | None = None) -> None:
+    def __init__(
+        self,
+        profile: ConnectionProfile | None = None,
+        *,
+        fallback_password: str = "",
+    ) -> None:
         super().__init__("Edit Connection" if profile else "New Connection")
         self._existing = profile
+        self._fallback_password = fallback_password
 
     def compose_body(self) -> ComposeResult:
         existing = self._existing
@@ -117,16 +125,22 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
                     )
                 with Vertical(classes="modal-col-last"):
                     yield Label("SSL Mode", classes="modal-label")
+                    ssl_val = (
+                        existing.ssl_mode
+                        if existing and existing.ssl_mode in _SSL_MODES
+                        else ""
+                    )
                     yield Select[str](
                         [
                             ("Default", ""),
                             ("disable", "disable"),
+                            ("allow", "allow"),
                             ("prefer", "prefer"),
                             ("require", "require"),
                             ("verify-ca", "verify-ca"),
                             ("verify-full", "verify-full"),
                         ],
-                        value=existing.ssl_mode if existing else "",
+                        value=ssl_val,
                         allow_blank=False,
                         id="conn-ssl-mode",
                     )
@@ -140,10 +154,15 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
                     )
                 with Vertical(classes="modal-col-last"):
                     yield Label("Password", classes="modal-label")
+                    pw_placeholder = (
+                        "leave empty to keep saved"
+                        if (existing and existing.save_password and self._fallback_password)
+                        else "password"
+                    )
                     yield Input(
                         value=existing.password if existing else "",
                         password=True,
-                        placeholder="password",
+                        placeholder=pw_placeholder,
                         id="conn-password",
                     )
             yield Checkbox(
@@ -206,6 +225,8 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
             username = self.query_one("#conn-user", Input).value.strip()
             password = self.query_one("#conn-password", Input).value
             save_password = self.query_one("#conn-save-password", Checkbox).value
+            if not password and save_password and self._fallback_password:
+                password = self._fallback_password
             ssl_mode = str(self.query_one("#conn-ssl-mode", Select).value)
             if not name:
                 name = database or host
@@ -228,7 +249,7 @@ class ConnectionModal(BaseModal[ConnectionProfile | None]):
 
     def _set_status(self, message: str, kind: str = "") -> None:
         status = self.query_one("#conn-status", Static)
-        status.update(message)
+        status.update(Text(message))
         status.remove_class("error")
         status.remove_class("ok")
         if kind:
@@ -297,7 +318,7 @@ class EditCellModal(BaseModal[tuple[bool, Any] | None]):
         is_null = self._current_value is None
         initial_text = "" if is_null else str(self._current_value)
         yield Static(
-            f"Type: {self._data_type} | Nullable: {'YES' if self._nullable else 'NO'}",
+            Text(f"Type: {self._data_type} | Nullable: {'YES' if self._nullable else 'NO'}"),
             classes="modal-meta",
         )
         yield Input(value=initial_text, id="edit-cell-input", disabled=is_null)
@@ -330,7 +351,7 @@ class EditCellModal(BaseModal[tuple[bool, Any] | None]):
             val,
             self._pk_values,
         )
-        self.query_one("#edit-cell-preview", Static).update(preview)
+        self.query_one("#edit-cell-preview", Static).update(Text(preview))
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "edit-cell-input":
@@ -362,7 +383,7 @@ class ConfirmSqlModal(BaseModal[bool]):
         self._confirm_label = confirm_label
 
     def compose_body(self) -> ComposeResult:
-        yield Static(self._sql_preview, classes="modal-preview")
+        yield Static(Text(self._sql_preview), classes="modal-preview")
 
     def compose_buttons(self) -> ComposeResult:
         yield Button("Cancel", id="btn-confirm-cancel")
@@ -412,7 +433,7 @@ class FilePathModal(BaseModal[Path | None]):
             return
         path = Path(raw).expanduser()
         if self._must_exist and not path.is_file():
-            status.update(f"File not found: {path}")
+            status.update(Text(f"File not found: {path}"))
             status.add_class("error")
             return
         self.dismiss(path)
@@ -428,11 +449,99 @@ class FilePathModal(BaseModal[Path | None]):
             self._submit()
 
 
-class ExportCsvModal(FilePathModal):
-    """Dialog asking for a destination CSV file path."""
+class _FilterListModal(BaseModal[T | None]):
+    """Shared live-filter Input + OptionList dialog base class."""
 
-    def __init__(self, default_path: Path) -> None:
-        super().__init__("Export CSV", default_path, confirm_label="Export")
+    dialog_classes = "modal-dialog modal-wide"
+    filter_id: str
+    filter_placeholder: str
+    list_id: str
+    cancel_id: str
+    ok_id: str
+    ok_label: str
+
+    def __init__(self, title: str, items: list[Any]) -> None:
+        super().__init__(title)
+        self._all_items = list(items)
+        self._filtered: list[Any] = list(items)
+
+    def compose_body(self) -> ComposeResult:
+        yield Input(placeholder=self.filter_placeholder, id=self.filter_id)
+        yield OptionList(id=self.list_id)
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Cancel", id=self.cancel_id)
+        yield Button(self.ok_label, id=self.ok_id, classes="btn-primary")
+
+    def on_mount(self) -> None:
+        self._render_options("")
+        self.query_one(f"#{self.filter_id}", Input).focus()
+
+    def _matches(self, item: Any, needle: str) -> bool:
+        raise NotImplementedError
+
+    def _format_option(self, item: Any) -> str:
+        raise NotImplementedError
+
+    def _result_value(self, item: Any) -> T:
+        raise NotImplementedError
+
+    def _render_options(self, query: str) -> None:
+        needle = query.strip().lower()
+        self._filtered = (
+            [item for item in self._all_items if self._matches(item, needle)]
+            if needle
+            else list(self._all_items)
+        )
+        option_list = self.query_one(f"#{self.list_id}", OptionList)
+        option_list.clear_options()
+        for idx, item in enumerate(self._filtered):
+            option_list.add_option(Option(Text(self._format_option(item)), id=str(idx)))
+        if self._filtered:
+            option_list.highlighted = 0
+
+    def _accept_current(self) -> None:
+        if not self._filtered:
+            self.dismiss(None)
+            return
+        option_list = self.query_one(f"#{self.list_id}", OptionList)
+        idx = option_list.highlighted if option_list.highlighted is not None else 0
+        if 0 <= idx < len(self._filtered):
+            self.dismiss(self._result_value(self._filtered[idx]))
+        else:
+            self.dismiss(None)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == self.filter_id:
+            self._render_options(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == self.filter_id:
+            self._accept_current()
+
+    def on_key(self, event: Key) -> None:
+        if self.app.focused is self.query_one(f"#{self.filter_id}", Input) and self._filtered:
+            option_list = self.query_one(f"#{self.list_id}", OptionList)
+            if event.key == "down":
+                event.stop()
+                event.prevent_default()
+                curr = option_list.highlighted if option_list.highlighted is not None else 0
+                option_list.highlighted = (curr + 1) % len(self._filtered)
+            elif event.key == "up":
+                event.stop()
+                event.prevent_default()
+                curr = option_list.highlighted if option_list.highlighted is not None else 0
+                option_list.highlighted = (curr - 1) % len(self._filtered)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id == self.list_id:
+            self._accept_current()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == self.cancel_id:
+            self.dismiss(None)
+        elif event.button.id == self.ok_id:
+            self._accept_current()
 
 
 class CellDetailModal(BaseModal[None]):
@@ -541,7 +650,7 @@ class InsertRowModal(BaseModal[dict[str, Any] | None]):
         _, _, preview = build_insert_statement(
             self._dialect, self._schema, self._table, self._collect_values()
         )
-        self.query_one("#insert-preview", Static).update(preview)
+        self.query_one("#insert-preview", Static).update(Text(preview))
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id and event.input.id.startswith("ins-col-"):
@@ -554,10 +663,15 @@ class InsertRowModal(BaseModal[dict[str, Any] | None]):
             self.dismiss(self._collect_values())
 
 
-class QuickJumpModal(BaseModal[tuple[str, str, str, Literal["table", "view"]] | None]):
+class QuickJumpModal(_FilterListModal[tuple[str, str, str, Literal["table", "view"]]]):
     """Filterable dialog to jump directly to any loaded table or view."""
 
-    dialog_classes = "modal-dialog modal-wide"
+    filter_id = "jump-filter"
+    filter_placeholder = "Filter tables and views..."
+    list_id = "jump-list"
+    cancel_id = "btn-jump-cancel"
+    ok_id = "btn-jump-ok"
+    ok_label = "Open"
 
     def __init__(
         self,
@@ -565,84 +679,20 @@ class QuickJumpModal(BaseModal[tuple[str, str, str, Literal["table", "view"]] | 
         *,
         show_connection: bool = False,
     ) -> None:
-        super().__init__("Jump to Table / View")
-        self._all_items = items
         self._show_connection = show_connection
-        self._filtered: list[tuple[str, str, str, str, Literal["table", "view"]]] = list(items)
+        super().__init__("Jump to Table / View", items)
 
-    def compose_body(self) -> ComposeResult:
-        yield Input(placeholder="Filter tables and views...", id="jump-filter")
-        yield OptionList(id="jump-list")
+    def _matches(self, item: Any, needle: str) -> bool:
+        return needle in item[3].lower() or needle in item[2].lower() or needle in item[1].lower()
 
-    def compose_buttons(self) -> ComposeResult:
-        yield Button("Cancel", id="btn-jump-cancel")
-        yield Button("Open", id="btn-jump-ok", classes="btn-primary")
+    def _format_option(self, item: Any) -> str:
+        _, conn_name, schema, obj_name, obj_type = item
+        scope = f"{conn_name}.{schema}" if self._show_connection else schema
+        return f"{obj_name} [{obj_type}] {scope}"
 
-    def on_mount(self) -> None:
-        self._render_options("")
-        self.query_one("#jump-filter", Input).focus()
-
-    def _render_options(self, query: str) -> None:
-        needle = query.strip().lower()
-        if needle:
-            self._filtered = [
-                item
-                for item in self._all_items
-                if needle in item[3].lower() or needle in item[2].lower() or needle in item[1].lower()
-            ]
-        else:
-            self._filtered = list(self._all_items)
-        option_list = self.query_one("#jump-list", OptionList)
-        option_list.clear_options()
-        for idx, (_, conn_name, schema, obj_name, obj_type) in enumerate(self._filtered):
-            scope = f"{conn_name}.{schema}" if self._show_connection else schema
-            option_list.add_option(Option(Text(f"{obj_name} [{obj_type}] {scope}"), id=str(idx)))
-        if self._filtered:
-            option_list.highlighted = 0
-
-    def _accept_current(self) -> None:
-        if not self._filtered:
-            self.dismiss(None)
-            return
-        option_list = self.query_one("#jump-list", OptionList)
-        idx = option_list.highlighted if option_list.highlighted is not None else 0
-        if 0 <= idx < len(self._filtered):
-            conn_id, _, schema, obj_name, obj_type = self._filtered[idx]
-            self.dismiss((conn_id, schema, obj_name, obj_type))
-        else:
-            self.dismiss(None)
-
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "jump-filter":
-            self._render_options(event.value)
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "jump-filter":
-            self._accept_current()
-
-    def on_key(self, event: Key) -> None:
-        if self.app.focused is self.query_one("#jump-filter", Input) and self._filtered:
-            option_list = self.query_one("#jump-list", OptionList)
-            if event.key == "down":
-                event.stop()
-                event.prevent_default()
-                curr = option_list.highlighted if option_list.highlighted is not None else 0
-                option_list.highlighted = (curr + 1) % len(self._filtered)
-            elif event.key == "up":
-                event.stop()
-                event.prevent_default()
-                curr = option_list.highlighted if option_list.highlighted is not None else 0
-                option_list.highlighted = (curr - 1) % len(self._filtered)
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option_list.id == "jump-list":
-            self._accept_current()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "btn-jump-cancel":
-            self.dismiss(None)
-        elif event.button.id == "btn-jump-ok":
-            self._accept_current()
+    def _result_value(self, item: Any) -> tuple[str, str, str, Literal["table", "view"]]:
+        conn_id, _, schema, obj_name, obj_type = item
+        return (conn_id, schema, obj_name, obj_type)
 
 
 class PasswordPromptModal(BaseModal[tuple[str, bool] | None]):
@@ -696,80 +746,24 @@ def _history_preview(sql: str, max_len: int = 90) -> str:
     return collapsed[: max_len - 3] + "..."
 
 
-class QueryHistoryModal(BaseModal[str | None]):
+class QueryHistoryModal(_FilterListModal[str]):
     """Filterable dialog listing persisted SQL query history (newest first)."""
 
-    dialog_classes = "modal-dialog modal-wide"
+    filter_id = "history-filter"
+    filter_placeholder = "Filter query history..."
+    list_id = "history-list"
+    cancel_id = "btn-history-cancel"
+    ok_id = "btn-history-load"
+    ok_label = "Load"
 
     def __init__(self, entries: list[str]) -> None:
-        super().__init__("Query History")
-        self._all_entries = list(reversed(entries))
-        self._filtered: list[str] = list(self._all_entries)
+        super().__init__("Query History", list(reversed(entries)))
 
-    def compose_body(self) -> ComposeResult:
-        yield Input(placeholder="Filter query history...", id="history-filter")
-        yield OptionList(id="history-list")
+    def _matches(self, item: Any, needle: str) -> bool:
+        return needle in item.lower()
 
-    def compose_buttons(self) -> ComposeResult:
-        yield Button("Cancel", id="btn-history-cancel")
-        yield Button("Load", id="btn-history-load", classes="btn-primary")
+    def _format_option(self, item: Any) -> str:
+        return _history_preview(item)
 
-    def on_mount(self) -> None:
-        self._render_options("")
-        self.query_one("#history-filter", Input).focus()
-
-    def _render_options(self, query: str) -> None:
-        needle = query.strip().lower()
-        if needle:
-            self._filtered = [sql for sql in self._all_entries if needle in sql.lower()]
-        else:
-            self._filtered = list(self._all_entries)
-        option_list = self.query_one("#history-list", OptionList)
-        option_list.clear_options()
-        for idx, sql in enumerate(self._filtered):
-            option_list.add_option(Option(Text(_history_preview(sql)), id=str(idx)))
-        if self._filtered:
-            option_list.highlighted = 0
-
-    def _accept_current(self) -> None:
-        if not self._filtered:
-            self.dismiss(None)
-            return
-        option_list = self.query_one("#history-list", OptionList)
-        idx = option_list.highlighted if option_list.highlighted is not None else 0
-        if 0 <= idx < len(self._filtered):
-            self.dismiss(self._filtered[idx])
-        else:
-            self.dismiss(None)
-
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "history-filter":
-            self._render_options(event.value)
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "history-filter":
-            self._accept_current()
-
-    def on_key(self, event: Key) -> None:
-        if self.app.focused is self.query_one("#history-filter", Input) and self._filtered:
-            option_list = self.query_one("#history-list", OptionList)
-            if event.key == "down":
-                event.stop()
-                event.prevent_default()
-                curr = option_list.highlighted if option_list.highlighted is not None else 0
-                option_list.highlighted = (curr + 1) % len(self._filtered)
-            elif event.key == "up":
-                event.stop()
-                event.prevent_default()
-                curr = option_list.highlighted if option_list.highlighted is not None else 0
-                option_list.highlighted = (curr - 1) % len(self._filtered)
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option_list.id == "history-list":
-            self._accept_current()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "btn-history-cancel":
-            self.dismiss(None)
-        elif event.button.id == "btn-history-load":
-            self._accept_current()
+    def _result_value(self, item: Any) -> str:
+        return item

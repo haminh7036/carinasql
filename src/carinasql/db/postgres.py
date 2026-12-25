@@ -72,7 +72,9 @@ class PostgresDriver(DatabaseDriver):
                         "AND schema_name NOT LIKE 'pg_temp_%' "
                         "ORDER BY schema_name"
                     )
-                    return [str(r[0]) for r in cur.fetchall()]
+                    rows = [str(r[0]) for r in cur.fetchall()]
+                self._commit_after_select(conn)
+                return rows
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -88,7 +90,7 @@ class PostgresDriver(DatabaseDriver):
                         "ORDER BY table_type, table_name",
                         (schema,),
                     )
-                    return [
+                    objs = [
                         TableObject(
                             schema=schema,
                             name=str(name),
@@ -96,6 +98,28 @@ class PostgresDriver(DatabaseDriver):
                         )
                         for name, t_type in cur.fetchall()
                     ]
+                self._commit_after_select(conn)
+                return objs
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def list_all_columns(self, schema: str) -> dict[str, list[str]]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT table_name, column_name FROM information_schema.columns "
+                        "WHERE table_schema = %s "
+                        "ORDER BY table_name, ordinal_position",
+                        (schema,),
+                    )
+                    result: dict[str, list[str]] = {}
+                    for table_name, col_name in cur.fetchall():
+                        result.setdefault(str(table_name), []).append(str(col_name))
+                self._commit_after_select(conn)
+                return result
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -123,7 +147,7 @@ class PostgresDriver(DatabaseDriver):
                         "ORDER BY ordinal_position",
                         (schema, table),
                     )
-                    return [
+                    cols = [
                         ColumnInfo(
                             name=str(name),
                             data_type=str(dtype),
@@ -133,6 +157,8 @@ class PostgresDriver(DatabaseDriver):
                         )
                         for name, dtype, nullable, default in cur.fetchall()
                     ]
+                self._commit_after_select(conn)
+                return cols
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -155,7 +181,7 @@ class PostgresDriver(DatabaseDriver):
                         "ORDER BY i.relname",
                         (schema, table),
                     )
-                    return [
+                    idxs = [
                         IndexInfo(
                             name=str(name),
                             unique=bool(is_unique),
@@ -163,6 +189,8 @@ class PostgresDriver(DatabaseDriver):
                         )
                         for name, is_unique, cols in cur.fetchall()
                     ]
+                self._commit_after_select(conn)
+                return idxs
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
@@ -190,7 +218,7 @@ class PostgresDriver(DatabaseDriver):
                         "ORDER BY kcu.ordinal_position",
                         (schema, table),
                     )
-                    return [
+                    fks = [
                         ForeignKeyInfo(
                             column=str(col),
                             ref_table=str(ref_tbl),
@@ -200,6 +228,8 @@ class PostgresDriver(DatabaseDriver):
                         )
                         for col, ref_tbl, ref_col, on_upd, on_del in cur.fetchall()
                     ]
+                self._commit_after_select(conn)
+                return fks
             except Exception as exc:
                 self._rollback_quietly()
                 raise DatabaseError(str(exc)) from exc
