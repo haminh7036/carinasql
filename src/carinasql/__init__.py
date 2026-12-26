@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """CarinaSQL: Terminal SQL database client for SQLite, PostgreSQL, and MySQL."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 APP_NAME = "CarinaSQL"
 APP_COPYRIGHT = "Copyright (C) 2026 Minh Ha"
 APP_LICENSE_SPDX = "GPL-3.0-or-later"

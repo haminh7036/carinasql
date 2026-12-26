@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "carinasql"
-version = "0.1.0"
+version = "0.1.1"
 description = "Terminal SQL database client for SQLite, PostgreSQL, and MySQL."
 readme = "README.md"
 license = "GPL-3.0-or-later"
