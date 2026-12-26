@@ -41,3 +41,30 @@ AI-assisted pull requests are welcome. Point your tool at [AGENTS.md](AGENTS.md)
 - Make sure every line belongs to the task and is code you are comfortable maintaining.
 - Clean out unused imports, dead code, decorative emoji, and unrelated formatting changes.
 - Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/lint_conventions.py`, and `.venv/bin/pytest -v` and mention anything you could not test locally (for example, a live PostgreSQL or MySQL server).
+
+## Releases (ZeroVer)
+
+CarinaSQL uses **ZeroVer** (`0.<minor>.<patch>`): the major version always remains `0`. Git tags use the format `v0.<minor>.<patch>`.
+
+The release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)) runs only on `v*.*.*` tag pushes and manual `workflow_dispatch` (with `dry_run: true` by default). It does not run on `master` pushes or pull requests.
+
+To cut a release:
+
+1. Update `version` in `pyproject.toml` and `__version__` in `src/carinasql/__init__.py` to the same `0.<minor>.<patch>` value.
+2. Add a `## [<version>] - YYYY-MM-DD` section to [CHANGELOG.md](CHANGELOG.md).
+3. Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/lint_conventions.py`, and `.venv/bin/pytest -v`.
+4. Commit the version bump, then tag and push:
+   ```bash
+   git tag v0.x.y
+   git push origin master v0.x.y
+   ```
+
+The pipeline runs `verify` (ZeroVer/tag check, `ruff`, `lint_conventions.py`, `pytest`), `build` (wheel, sdist, PyInstaller Linux `x86_64` tarball, smoke test, `SHA256SUMS`), `validate-aur` (`PKGBUILD` + `.SRCINFO` + `makepkg` + `pacman -U` inside `archlinux:base-devel`), `publish-release` (GitHub Release with changelog notes and assets), and `publish-aur` (`carinasql-bin`).
+
+### GitHub Secrets for AUR Publishing
+
+- `AUR_SSH_PRIVATE_KEY`: unencrypted Ed25519 private key whose public key is added to the AUR account. If unset, `publish-aur` logs a message and skips without failing the GitHub Release.
+- `AUR_USERNAME` (optional): git commit author name for AUR pushes (defaults to `minhha7036`).
+- `AUR_EMAIL` (optional): git commit author email for AUR pushes (defaults to `minhha7036@gmail.com`).
+
+Before publishing the first release, ensure the SSH key has permission to push to `ssh://aur@aur.archlinux.org/carinasql-bin.git`. AUR creates the package base on the first valid push containing `PKGBUILD` and `.SRCINFO`.

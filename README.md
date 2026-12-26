@@ -17,7 +17,17 @@ See [FEATURES.md](FEATURES.md) for the full feature list.
 
 ## Installation
 
-Install from GitHub (SQLite included):
+Arch Linux (AUR, prebuilt binary):
+
+```bash
+yay -S carinasql-bin
+# or
+paru -S carinasql-bin
+```
+
+Linux `x86_64` standalone binary (SQLite, PostgreSQL, MySQL, SSH, and `tree-sitter-sql` bundled): download `carinasql-<version>-linux-x86_64.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/haminh7036/carinasql/releases), verify the checksum, and extract `carinasql` onto your `PATH`.
+
+Install from GitHub with `pip` (SQLite included):
 
 ```bash
 pip install "git+https://github.com/haminh7036/carinasql.git"

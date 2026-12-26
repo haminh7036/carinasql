@@ -1,0 +1,302 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run verify, build, and Arch makepkg validation without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -e ".[dev,postgres,mysql]"
+
+      - name: Verify ZeroVer version and tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="$(python scripts/release.py verify-version --tag "$REF_NAME")"
+          else
+            VERSION="$(python scripts/release.py verify-version)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run ruff
+        run: ruff check src tests scripts
+
+      - name: Run convention lint
+        run: python scripts/lint_conventions.py
+
+      - name: Run pytest
+        run: pytest -v
+
+  build:
+    needs: verify
+    runs-on: ubuntu-24.04
+    outputs:
+      tarball_sha256: ${{ steps.checksums.outputs.tarball_sha256 }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install build dependencies
+        run: pip install ".[postgres,mysql]" build pyinstaller
+
+      - name: Build Python wheel and sdist
+        run: python -m build
+
+      - name: Build standalone Linux x86_64 binary
+        run: pyinstaller --clean --noconfirm packaging/pyinstaller/carinasql.spec
+
+      - name: Package tarball and smoke-test binary
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          UNPACK="$(mktemp -d)"
+          trap 'rm -rf "$STAGE" "$UNPACK"' EXIT
+
+          install -m755 dist/carinasql "$STAGE/carinasql"
+          install -m644 LICENSE "$STAGE/LICENSE"
+          TARBALL="dist/carinasql-${VERSION}-linux-x86_64.tar.gz"
+          tar -C "$STAGE" -czf "$TARBALL" carinasql LICENSE
+
+          # Keep only release artifacts in dist/.
+          rm -f dist/carinasql
+
+          tar -C "$UNPACK" -xzf "$TARBALL"
+          python scripts/release.py smoke-test-binary \
+            --binary "$UNPACK/carinasql" \
+            --expected-version "$VERSION"
+
+      - name: Generate SHA256SUMS
+        id: checksums
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum \
+            "carinasql-${VERSION}-py3-none-any.whl" \
+            "carinasql-${VERSION}.tar.gz" \
+            "carinasql-${VERSION}-linux-x86_64.tar.gz" \
+            > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          TAR_SHA="$(sha256sum "carinasql-${VERSION}-linux-x86_64.tar.gz" | awk '{print $1}')"
+          echo "tarball_sha256=${TAR_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  validate-aur:
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Render PKGBUILD
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARBALL_SHA256: ${{ needs.build.outputs.tarball_sha256 }}
+        run: |
+          mkdir -p aur-out
+          python scripts/release.py render-pkgbuild \
+            --version "$VERSION" \
+            --sha256 "$TARBALL_SHA256" \
+            --template packaging/aur/PKGBUILD.tmpl \
+            --output aur-out/PKGBUILD
+
+      - name: Validate PKGBUILD and .SRCINFO in Arch Linux container
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e VERSION="$VERSION" \
+            -v "${GITHUB_WORKSPACE}/aur-out:/aur" \
+            -v "${GITHUB_WORKSPACE}/dist:/dist:ro" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              useradd -m builder
+              mkdir -p /home/builder/pkg
+              cp /aur/PKGBUILD /home/builder/pkg/PKGBUILD
+              cp "/dist/carinasql-${VERSION}-linux-x86_64.tar.gz" /home/builder/pkg/
+              chown -R builder:builder /home/builder/pkg
+
+              su - builder -c "cd /home/builder/pkg && makepkg --printsrcinfo > .SRCINFO && makepkg --noconfirm"
+              cp /home/builder/pkg/.SRCINFO /aur/.SRCINFO
+
+              pacman -U --noconfirm /home/builder/pkg/carinasql-bin-*.pkg.tar.zst
+              test "$(/usr/bin/carinasql --version)" = "CarinaSQL ${VERSION}"
+              test "$(/usr/bin/csql --version)" = "CarinaSQL ${VERSION}"
+              /usr/bin/carinasql --help | grep -q "usage: carinasql"
+              test -f /usr/share/licenses/carinasql-bin/LICENSE
+            '
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: aur-pkg
+          path: |
+            aur-out/PKGBUILD
+            aur-out/.SRCINFO
+          if-no-files-found: error
+
+  publish-release:
+    needs: [verify, build, validate-aur]
+    if: github.event_name == 'push' || inputs.dry_run == false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python scripts/release.py extract-notes "$VERSION" \
+            --changelog CHANGELOG.md \
+            --output release-notes.md
+
+          ASSETS=(
+            "dist/carinasql-${VERSION}-py3-none-any.whl"
+            "dist/carinasql-${VERSION}.tar.gz"
+            "dist/carinasql-${VERSION}-linux-x86_64.tar.gz"
+            "dist/SHA256SUMS"
+          )
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
+            if [ -s release-notes.md ]; then
+              gh release edit "$TAG" --repo "$REPO" --notes-file release-notes.md
+            fi
+          elif [ -s release-notes.md ]; then
+            gh release create "$TAG" --repo "$REPO" \
+              --title "CarinaSQL ${TAG}" \
+              --notes-file release-notes.md \
+              "${ASSETS[@]}"
+          else
+            gh release create "$TAG" --repo "$REPO" \
+              --title "CarinaSQL ${TAG}" \
+              --generate-notes \
+              "${ASSETS[@]}"
+          fi
+
+  publish-aur:
+    needs: [verify, build, validate-aur, publish-release]
+    if: github.event_name == 'push' || inputs.dry_run == false
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: aur-pkg
+          path: aur-pkg
+
+      - name: Publish carinasql-bin to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARBALL_SHA256: ${{ needs.build.outputs.tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY not configured; skipping AUR publish."
+            exit 0
+          fi
+
+          # Verify the live GitHub Release tarball matches the PKGBUILD checksum.
+          URL="https://github.com/${REPO}/releases/download/${TAG}/carinasql-${VERSION}-linux-x86_64.tar.gz"
+          LIVE_SHA="$(curl -fsSL "$URL" | sha256sum | awk '{print $1}')"
+          if [ "$LIVE_SHA" != "$TARBALL_SHA256" ]; then
+            echo "Live tarball SHA256 (${LIVE_SHA}) does not match expected (${TARBALL_SHA256})." >&2
+            exit 1
+          fi
+
+          install -d -m700 "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_aur"
+          chmod 600 "$HOME/.ssh/id_aur"
+
+          ssh-keyscan -t ed25519 aur.archlinux.org > "$HOME/.ssh/known_hosts"
+          EXPECTED_FP="SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4"
+          if ! ssh-keygen -lf "$HOME/.ssh/known_hosts" | grep -qF "$EXPECTED_FP"; then
+            echo "AUR SSH host key fingerprint mismatch." >&2
+            exit 1
+          fi
+
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+
+          AUR_DIR="$(mktemp -d)"
+          trap 'rm -rf "$AUR_DIR" "$HOME/.ssh/id_aur"' EXIT
+
+          git clone ssh://aur@aur.archlinux.org/carinasql-bin.git "$AUR_DIR"
+          cp aur-pkg/PKGBUILD "$AUR_DIR/PKGBUILD"
+          cp aur-pkg/.SRCINFO "$AUR_DIR/.SRCINFO"
+
+          cd "$AUR_DIR"
+          git config user.name "${AUR_USERNAME:-minhha7036}"
+          git config user.email "${AUR_EMAIL:-minhha7036@gmail.com}"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR repository already up to date for ${VERSION}."
+            exit 0
+          fi
+          git commit -m "Update carinasql-bin to ${VERSION}"
+          git push origin HEAD:master

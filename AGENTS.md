@@ -41,6 +41,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for cross-cutting lifecycles and invarian
 - Use Python 3.10+ conventions: `from __future__ import annotations`, modern union syntax (`X | None`), typed signatures, `@dataclass(slots=True)` for data models.
 - Never silently swallow errors. Raise or catch `DatabaseError` for DB failures and keep rollback behavior intact.
 - Do not mix unrelated formatting changes with behavioral edits.
+- Follow ZeroVer (`0.<minor>.<patch>`): keep major version at `0` in `pyproject.toml` and `src/carinasql/__init__.py`, and tag releases as `v0.<minor>.<patch>` (`scripts/lint_conventions.py` and `scripts/release.py verify-version` enforce this).
 
 ## Database & Threading
 

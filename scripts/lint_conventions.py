@@ -15,6 +15,8 @@ DOC_PATH_RE = re.compile(r"`(src/carinasql/[A-Za-z0-9_./{},-]+?)(?:::([A-Za-z_][
 BRACE_RE = re.compile(r"\{([^{}]+)\}")
 ARCH_BULLET_RE = re.compile(r"^-\s+`(src/carinasql/[A-Za-z0-9_./-]+\.py)`:")
 FUNC_TOKEN_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)\(\)`")
+ZEROVER_RE = re.compile(r"^0\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+PYPROJECT_VERSION_RE = re.compile(r'(?m)^version\s*=\s*"([^"]+)"\s*$')
 FORBIDDEN_VARIANTS = frozenset({"primary", "error"})
 
 
@@ -302,10 +304,73 @@ def check_architecture_map_coverage(root: Path, agents_path: Path, text: str) ->
     return issues
 
 
+def check_version_consistency(root: Path) -> list[str]:
+    pyproject = root / "pyproject.toml"
+    init_py = root / "src" / "carinasql" / "__init__.py"
+    if not pyproject.is_file() or not init_py.is_file():
+        return []
+
+    issues: list[str] = []
+    pyproject_ver: str | None = None
+    in_project = False
+    for line in pyproject.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_project = stripped == "[project]"
+            continue
+        if in_project:
+            match = PYPROJECT_VERSION_RE.match(stripped)
+            if match:
+                pyproject_ver = match.group(1)
+                break
+
+    init_ver: str | None = None
+    tree = ast.parse(init_py.read_text(encoding="utf-8"), filename=str(init_py))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "__version__"
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                ):
+                    init_ver = node.value.value
+                    break
+
+    if pyproject_ver is None:
+        issues.append(_fmt(root, pyproject, 1, "version-missing", "missing [project].version"))
+    if init_ver is None:
+        issues.append(_fmt(root, init_py, 1, "version-missing", "missing __version__ literal"))
+    if pyproject_ver is not None and init_ver is not None and pyproject_ver != init_ver:
+        issues.append(
+            _fmt(
+                root,
+                init_py,
+                1,
+                "version-mismatch",
+                f"__version__ ({init_ver!r}) does not match pyproject.toml ({pyproject_ver!r})",
+            )
+        )
+    if pyproject_ver is not None and not ZEROVER_RE.match(pyproject_ver):
+        issues.append(
+            _fmt(
+                root,
+                pyproject,
+                1,
+                "zerover-policy",
+                f"version {pyproject_ver!r} violates ZeroVer (expected 0.<minor>.<patch>)",
+            )
+        )
+    return issues
+
+
 def main(root: Path | None = None) -> int:
     repo_root = (root or Path(__file__).resolve().parent.parent).resolve()
     symbol_cache: dict[Path, tuple[set[str], dict[str, set[str]], set[str]]] = {}
     issues: list[str] = []
+
+    issues.extend(check_version_consistency(repo_root))
 
     src_files = sorted((repo_root / "src").rglob("*.py"))
     test_files = sorted((repo_root / "tests").rglob("*.py"))

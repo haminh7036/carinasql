@@ -124,5 +124,34 @@ def test_check_architecture_map_coverage(tmp_path: Path) -> None:
     assert "src/carinasql/orphan.py" in issues[0]
 
 
+def test_check_version_consistency(tmp_path: Path) -> None:
+    assert lint_conventions.check_version_consistency(tmp_path) == []
+
+    init_py = tmp_path / "src" / "carinasql" / "__init__.py"
+    init_py.parent.mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "carinasql"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    init_py.write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+    assert lint_conventions.check_version_consistency(tmp_path) == []
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "carinasql"\nversion = "1.0.0"\n',
+        encoding="utf-8",
+    )
+    init_py.write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    bad_major = lint_conventions.check_version_consistency(tmp_path)
+    assert any("zerover-policy" in item for item in bad_major)
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "carinasql"\nversion = "0.2.0"\n',
+        encoding="utf-8",
+    )
+    init_py.write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+    mismatch = lint_conventions.check_version_consistency(tmp_path)
+    assert any("version-mismatch" in item for item in mismatch)
+
+
 def test_lint_conventions_passes_on_repository_root() -> None:
     assert lint_conventions.main(REPO_ROOT) == 0
