@@ -4,6 +4,8 @@
 
 Terminal SQL database client for SQLite, PostgreSQL, and MySQL.
 
+<p align="center"><img src="assets/demo.gif" alt="CarinaSQL demo" width="880"></p>
+
 ## Features
 
 - SQLite, PostgreSQL (with concurrent multi-database browsing), and MySQL/MariaDB support.
