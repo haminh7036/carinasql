@@ -180,6 +180,7 @@ jobs:
           path: |
             aur-out/PKGBUILD
             aur-out/.SRCINFO
+          include-hidden-files: true
           if-no-files-found: error
 
   publish-release:
