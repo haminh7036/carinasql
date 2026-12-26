@@ -342,6 +342,7 @@ async def test_export_modal_sanitizes_path_rejects_dir_overwrite_confirm_and_060
 
         # Rejects directory path
         app.screen.query_one("#export-path-input", Input).value = str(tmp_path)
+        await pilot.pause(0.1)
         await pilot.click("#btn-export-ok")
         await pilot.pause(0.1)
         assert isinstance(app.screen, ExportModal)

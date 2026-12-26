@@ -271,6 +271,7 @@ async def test_sidebar_actions_rename_truncate_drop_table_and_view(tmp_path: Pat
         # Empty name rejected
         name_inp = app.screen.query_one("#sql-name-input", Input)
         name_inp.value = "   "
+        await pilot.pause(0.1)
         await pilot.click("#btn-name-ok")
         await pilot.pause(0.1)
         assert "empty" in str(app.screen.query_one("#sql-name-status").render()).lower()
