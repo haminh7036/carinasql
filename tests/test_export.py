@@ -84,7 +84,7 @@ def test_export_rows_to_sql_insert_and_sqlite_roundtrip(tmp_path: Path) -> None:
     )
     pg_text = pg_out.read_text(encoding="utf-8")
     assert 'INSERT INTO "public"."items" ("id", "name", "price", "active", "payload", "note")' in pg_text
-    assert "'\\xdead'::bytea" in pg_text
+    assert "E'\\\\xdead'::bytea" in pg_text
 
     my_out = tmp_path / "my.sql"
     export_rows_to_sql_insert(
@@ -114,3 +114,28 @@ def test_export_rows_to_sql_insert_and_sqlite_roundtrip(tmp_path: Path) -> None:
         ]
     finally:
         conn.close()
+
+
+def test_csv_import_skips_leading_blank_and_preserves_enum_array(tmp_path: Path) -> None:
+    from carinasql.csv_import import coerce_csv_value, iter_csv_import_rows
+    from carinasql.db import ColumnInfo
+
+    csv_path = tmp_path / "blank_lead.csv"
+    csv_path.write_text("\n\nname,kind\nalpha,internal\n", encoding="utf-8")
+    col_name = ColumnInfo("name", "text", True, None, False)
+    col_kind = ColumnInfo("kind", "enum('internal','public')", True, None, False)
+    col_arr = ColumnInfo("tags", "integer[]", True, None, False)
+    col_set = ColumnInfo("flags", "set('a','b')", True, None, False)
+    rows = list(
+        iter_csv_import_rows(
+            csv_path,
+            delimiter=",",
+            has_header=True,
+            column_mapping=[(0, col_name), (1, col_kind)],
+        )
+    )
+    assert rows == [(1, ("alpha", "internal"))]
+
+    assert coerce_csv_value("internal", col_kind, empty_as_null=True) == "internal"
+    assert coerce_csv_value("{1,2,3}", col_arr, empty_as_null=True) == "{1,2,3}"
+    assert coerce_csv_value("a,b", col_set, empty_as_null=True) == "a,b"

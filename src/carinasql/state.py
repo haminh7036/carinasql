@@ -10,8 +10,9 @@ from typing import Literal
 from carinasql.config import write_json_atomic
 
 DEFAULT_SIDEBAR_WIDTH = 30
-MIN_SIDEBAR_WIDTH = 20
+MIN_SIDEBAR_WIDTH = 26
 MAX_SIDEBAR_WIDTH = 60
+MAX_HISTORY_ENTRY_CHARS = 65536
 DEFAULT_QUERY_EDITOR_PERCENT = 40
 MIN_QUERY_EDITOR_PERCENT = 20
 MAX_QUERY_EDITOR_PERCENT = 80
@@ -185,7 +186,7 @@ class HistoryStore:
 
     def record(self, connection_id: str, sql: str) -> list[str]:
         cleaned = sql.strip()
-        if not cleaned:
+        if not cleaned or len(cleaned) > MAX_HISTORY_ENTRY_CHARS:
             return self.list_for(connection_id)
         data = self._load_all()
         entries = [item for item in data.get(connection_id, []) if item != cleaned]

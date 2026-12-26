@@ -7,41 +7,46 @@ import re
 
 import pytest
 
-from carinasql.sql_utils import (
+from carinasql.sql_ddl import (
     ColumnDef,
     ForeignKeyDef,
     IndexDef,
+    _validate_column_expr,
     build_add_column_statement,
     build_add_foreign_key_statement,
-    build_batch_insert_statement,
     build_cancel_session_statement,
     build_create_database_statement,
     build_create_index_statement,
     build_create_table_statements,
-    build_delete_statement,
     build_drop_column_statement,
     build_drop_database_statement,
     build_drop_foreign_key_statement,
     build_drop_index_statement,
     build_drop_object_statement,
-    build_explain_statement,
-    build_insert_statement,
     build_insert_template,
     build_rename_column_statement,
     build_rename_table_statement,
-    build_row_update_statement,
     build_select_template,
     build_truncate_table_statement,
-    format_cell,
+)
+from carinasql.sql_script import (
+    build_explain_statement,
     format_sql,
-    format_sql_export_literal,
     iter_sql_statements,
-    qualify_table,
-    quote_ident,
-    sanitize_dom_id,
     split_sql_statements,
     statement_at_offset,
+    validate_where_clause,
 )
+from carinasql.sql_utils import (
+    build_batch_insert_statement,
+    build_delete_statement,
+    build_insert_statement,
+    build_row_update_statement,
+    format_sql_export_literal,
+    qualify_table,
+    quote_ident,
+)
+from carinasql.ui.helpers import format_cell, sanitize_dom_id
 
 
 def test_quote_ident_by_dialect() -> None:
@@ -155,14 +160,14 @@ def test_split_sql_statements_and_statement_at_offset() -> None:
         "SELECT $$hello;world$$;\n"
         "   -- trailing comment only\n"
     )
-    stmts = [text for _, _, text in split_sql_statements(script)]
+    stmts = [text for _, _, text in split_sql_statements(script, dialect="postgresql")]
     assert len(stmts) == 2
     assert stmts[0].startswith("-- leading comment;\nINSERT INTO t VALUES")
     assert stmts[1].startswith("/* block ; comment */\nSELECT $$hello;world$$")
 
     second_idx = script.index("SELECT $$")
-    assert statement_at_offset(script, 5) == stmts[0]
-    assert statement_at_offset(script, second_idx + 2) == stmts[1]
+    assert statement_at_offset(script, 5, dialect="postgresql") == stmts[0]
+    assert statement_at_offset(script, second_idx + 2, dialect="postgresql") == stmts[1]
 
 
 def test_split_sql_statements_backslash_by_dialect() -> None:
@@ -321,7 +326,7 @@ def test_format_sql_export_literal() -> None:
     assert format_sql_export_literal(float("nan"), "sqlite") == "'nan'"
     assert format_sql_export_literal(b"\x0f\xa0", "sqlite") == "X'0fa0'"
     assert format_sql_export_literal(b"\x0f\xa0", "mysql") == "X'0fa0'"
-    assert format_sql_export_literal(b"\x0f\xa0", "postgresql") == "'\\x0fa0'::bytea"
+    assert format_sql_export_literal(b"\x0f\xa0", "postgresql") == "E'\\\\x0fa0'::bytea"
     assert format_sql_export_literal({"k": "v"}, "sqlite") == "'{\"k\": \"v\"}'"
     assert format_sql_export_literal(date(2026, 5, 1), "sqlite") == "'2026-05-01'"
     assert (
@@ -481,7 +486,7 @@ def test_table_designer_ddl_builders_across_dialects() -> None:
     assert 'PRIMARY KEY ("id", "tenant_id")' in sq_stmts[0]
     assert (
         'CONSTRAINT "fk_users_tenant" FOREIGN KEY ("tenant_id") '
-        'REFERENCES "core"."tenants" ("id") ON UPDATE CASCADE ON DELETE RESTRICT'
+        'REFERENCES "tenants" ("id") ON UPDATE CASCADE ON DELETE RESTRICT'
     ) in sq_stmts[0]
     assert sq_stmts[1] == 'CREATE UNIQUE INDEX "main"."idx_users_email" ON "users" ("email")'
     assert sq_preview.endswith(";")
@@ -566,3 +571,88 @@ def test_table_designer_ddl_builders_across_dialects() -> None:
     assert build_create_index_statement("sqlite", "main", "users", idxs[0])[0].startswith(
         "CREATE UNIQUE INDEX"
     )
+
+
+def test_security_hardening_where_ident_expr_and_cell_escaping() -> None:
+    from carinasql.ui.helpers import format_cell
+
+    # WHERE clause accepts %, quotes, and trailing -- comment, rejects stacked ';'
+    assert validate_where_clause("name LIKE '%An%'", "postgresql") == "name LIKE '%An%'"
+    assert validate_where_clause("id % 2 = 0 -- odd check", "mysql") == "id % 2 = 0 -- odd check"
+    with pytest.raises(ValueError, match="multiple statements"):
+        validate_where_clause("id = 1; DROP TABLE users", "postgresql")
+
+    # Executable DML escapes literal % in PG/MySQL identifiers while keeping preview readable
+    exec_sql, params, preview_sql = build_row_update_statement(
+        "postgresql",
+        "public",
+        "metrics",
+        {"margin%s": 42},
+        {"id": 1},
+    )
+    assert '"margin%%s"' in exec_sql
+    assert '"margin%s"' in preview_sql
+    assert params == [42, 1]
+
+    # quote_ident rejects NUL bytes
+    with pytest.raises(ValueError, match="NUL"):
+        quote_ident("bad\x00col", "sqlite")
+
+    # _validate_column_expr rejects injection tokens and unbalanced quotes/parens
+    for bad in ("TEXT; DROP TABLE x", "TEXT -- cmt", "TEXT /* cmt */", "TEXT\x00", "('unclosed", "VARCHAR(10"):
+        with pytest.raises(ValueError):
+            _validate_column_expr(bad, "type", "postgresql")
+    with pytest.raises(ValueError):
+        _validate_column_expr("0 # mysql comment", "default", "mysql")
+
+    # format_cell strips ANSI escape sequences and C0/C1 control characters
+    cleaned = format_cell("ok\x1b[31mRED\x1b[0m\x07\x85end")
+    assert "\x1b" not in cleaned
+    assert "\x07" not in cleaned
+    assert "\x85" not in cleaned
+    assert cleaned == "ok RED  end"
+
+    # Export literals escape MySQL \x1a, PG E'...', and SQLite NUL
+    assert "\\Z" in format_sql_export_literal("a\x1ab", "mysql")
+    assert format_sql_export_literal("a\\b\nc'd", "postgresql").startswith("E'")
+    sqlite_nul = format_sql_export_literal("a\x00b", "sqlite")
+    assert sqlite_nul.startswith("CAST(X'") and sqlite_nul.endswith("' AS TEXT)")
+
+
+def test_dialect_aware_sql_splitter_edge_cases() -> None:
+    # SQLite CREATE TRIGGER containing CASE ... END; ... END; stays a single statement
+    trig_sql = (
+        "CREATE TRIGGER trg_u AFTER INSERT ON items BEGIN "
+        "UPDATE items SET tag = CASE WHEN NEW.x > 0 THEN 'p' ELSE 'n' END; "
+        "END;\nSELECT 1;"
+    )
+    stmts = [s for _, _, s in split_sql_statements(trig_sql, dialect="sqlite")]
+    assert len(stmts) == 2
+    assert stmts[0].startswith("CREATE TRIGGER trg_u") and stmts[0].endswith("END")
+    assert stmts[1] == "SELECT 1"
+    assert list(iter_sql_statements(io.StringIO(trig_sql), dialect="sqlite", chunk_size=11)) == stmts
+
+    from carinasql.sql_script import strip_leading_comments
+
+    # MySQL # comments and /*!40101 ... */ conditional comments
+    my_sql = "# leading comment\n/*!40101 SET NAMES utf8mb4 */;\nSELECT 2 # tail;\nSELECT 3;"
+    my_stmts = [s for _, _, s in split_sql_statements(my_sql, dialect="mysql")]
+    assert my_stmts == [
+        "# leading comment\n/*!40101 SET NAMES utf8mb4 */",
+        "SELECT 2 # tail;\nSELECT 3",
+    ]
+    assert strip_leading_comments(my_stmts[0], dialect="mysql") == "/*!40101 SET NAMES utf8mb4 */"
+    assert list(iter_sql_statements(io.StringIO(my_sql), dialect="mysql", chunk_size=9)) == [
+        strip_leading_comments(s, dialect="mysql") for s in my_stmts
+    ]
+
+    # PostgreSQL E'a\';b' and $tag$...$tag$ dollar quoting
+    pg_sql = "SELECT E'a\\';b'; SELECT $fn$a;b$fn$;"
+    pg_stmts = [s for _, _, s in split_sql_statements(pg_sql, dialect="postgresql")]
+    assert pg_stmts == ["SELECT E'a\\';b'", "SELECT $fn$a;b$fn$"]
+    assert list(iter_sql_statements(io.StringIO(pg_sql), dialect="postgresql", chunk_size=7)) == pg_stmts
+
+    # SQLite and MySQL do not treat $...$ as dollar-quoting
+    sq_dollar = "SELECT $a; SELECT $b;"
+    assert len(split_sql_statements(sq_dollar, dialect="sqlite")) == 2
+    assert len(split_sql_statements(sq_dollar, dialect="mysql")) == 2

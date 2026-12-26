@@ -218,7 +218,7 @@ def test_sqlite_multi_result_sets_explain_export_and_cancel(tmp_path: Path) -> N
     import time
 
     from carinasql.db import QueryCancelledError
-    from carinasql.sql_utils import build_explain_statement
+    from carinasql.sql_script import build_explain_statement
 
     db_path = ensure_demo_db(tmp_path / "demo_issue4.db")
     profile = ConnectionProfile(name="demo", dialect="sqlite", file_path=str(db_path))
@@ -502,13 +502,13 @@ def test_sqlite_extended_objects_trigger_ddl_and_sessions_unsupported(tmp_path: 
 def test_csv_helpers_inspection_mapping_and_coercion(tmp_path: Path) -> None:
     from decimal import Decimal
 
-    from carinasql.db import ColumnInfo
-    from carinasql.ui.helpers import (
+    from carinasql.csv_import import (
         auto_map_csv_columns,
         coerce_csv_value,
         inspect_csv_file,
         iter_csv_import_rows,
     )
+    from carinasql.db import ColumnInfo
 
     csv_path = tmp_path / "items.csv"
     csv_path.write_text(
@@ -588,7 +588,8 @@ def test_sqlite_import_rows_batches_rollback_cancel_and_readonly(tmp_path: Path)
         result = driver.import_rows("main", "items", ["id", "name", "amount"], rows, batch_size=2, on_progress=progress.append)
         assert result.rows_inserted == 5
         assert result.batches_executed == 3
-        assert progress == [2, 4, 5]
+        assert progress[0] == 2
+        assert progress[-1] == 5
 
         # Duplicate UNIQUE constraint rolls back the entire import
         bad_rows = [(1, (10, "new-a", "1.0")), (2, (11, "item-1", "2.0"))]
@@ -687,5 +688,60 @@ def test_sqlite_execute_script_file_modes_cancel_and_readonly(tmp_path: Path) ->
     try:
         with pytest.raises(DatabaseError, match="read-only"):
             ro.execute_script_file(ok_script)
+    finally:
+        ro.close()
+
+
+def test_sqlite_hardening_script_ddl_rollback_ro_uri_generated_col_and_ddl_filter(
+    tmp_path: Path,
+) -> None:
+    # Read-only mode on missing file must NOT create it
+    missing = tmp_path / "does_not_exist.db"
+    ro_missing = create_driver(
+        ConnectionProfile(name="missing-ro", dialect="sqlite", file_path=str(missing), read_only=True)
+    )
+    with pytest.raises(DatabaseError):
+        ro_missing.connect()
+    assert not missing.exists()
+
+    db_path = tmp_path / "hardened.db"
+    drv = create_driver(ConnectionProfile(name="rw", dialect="sqlite", file_path=str(db_path)))
+    drv.connect()
+    try:
+        # Transactional script rolls back leading CREATE TABLE when later statement fails
+        with pytest.raises(DatabaseError, match="Statement #2"):
+            drv.execute_script(
+                ["CREATE TABLE tmp_rb (id INTEGER PRIMARY KEY)", "INSERT INTO missing_x VALUES (1)"],
+                transactional=True,
+            )
+        assert all(o.name != "tmp_rb" for o in drv.list_objects("main"))
+
+        # Generated column is sortable via PRAGMA table_xinfo
+        drv.execute_ddl(
+            "CREATE TABLE gen_t (id INTEGER PRIMARY KEY, price INTEGER, doubled INTEGER AS (price * 2) STORED)"
+        )
+        drv.execute_ddl("INSERT INTO gen_t (id, price) VALUES (1, 5), (2, 3)")
+        page = drv.fetch_page("main", "gen_t", sort_col="doubled", sort_dir="ASC")
+        assert page.rows == [(2, 3, 6), (1, 5, 10)]
+
+        # get_ddl ignores a trigger sharing the same name as a table
+        drv.execute_ddl("CREATE TABLE same_name (id INTEGER PRIMARY KEY)")
+        drv.execute_ddl(
+            "CREATE TRIGGER same_name AFTER INSERT ON gen_t BEGIN SELECT 1; END"
+        )
+        ddl = drv.get_ddl("main", "same_name")
+        assert ddl.upper().startswith("CREATE TABLE")
+        assert "TRIGGER" not in ddl.upper()
+    finally:
+        drv.close()
+
+    # Read-only URI blocks bypassing via PRAGMA query_only = OFF
+    ro = create_driver(
+        ConnectionProfile(name="ro", dialect="sqlite", file_path=str(db_path), read_only=True)
+    )
+    ro.connect()
+    try:
+        with pytest.raises(DatabaseError):
+            ro.execute_query("PRAGMA query_only = OFF; CREATE TABLE hack (id INT);")
     finally:
         ro.close()

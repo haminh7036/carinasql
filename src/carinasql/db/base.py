@@ -15,23 +15,26 @@ from pathlib import Path
 from typing import Any, Literal
 
 from carinasql.config import ConnectionProfile
+from carinasql.sql_script import (
+    DDL_STATEMENT_RE,
+    iter_sql_statements,
+    split_sql_statements,
+    strip_leading_comments,
+    validate_where_clause,
+)
 from carinasql.sql_utils import (
-    LEADING_COMMENTS_RE,
     build_batch_insert_statement,
     build_delete_statement,
     build_insert_statement,
     build_row_update_statement,
-    iter_sql_statements,
-    placeholder_for,
     qualify_table,
     quote_ident,
-    split_sql_statements,
 )
 
 DEFAULT_QUERY_ROW_LIMIT = 1000
 TransactionState = Literal["idle", "active", "aborted"]
 _TXN_END_RE = re.compile(r"^(?:COMMIT\b|END\b|ROLLBACK\b(?!\s+TO\b))", re.IGNORECASE)
-_SCRIPT_DDL_RE = re.compile(r"^(?:CREATE|ALTER|DROP|TRUNCATE|RENAME)\b", re.IGNORECASE)
+_NO_EXPLICIT_BEGIN_RE = re.compile(r"^(?:BEGIN\b|PRAGMA\b|VACUUM\b)", re.IGNORECASE)
 _ABORTED_TXN_HINT = (
     "\nTransaction is aborted — run ROLLBACK (Alt+R or Rollback) to recover."
 )
@@ -302,6 +305,35 @@ class DatabaseDriver(ABC):
         finally:
             cur.close()
 
+    @contextmanager
+    def _stream_cursor(
+        self,
+        conn: Any,
+        *,
+        sql: str = "",
+        batch_size: int = 1000,
+    ) -> Iterator[Any]:
+        with self._cursor(conn) as cur:
+            yield cur
+
+    @contextmanager
+    def _locked_read(self) -> Iterator[Any]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with self._cursor(conn) as cur:
+                    yield cur
+                self._commit_after_select(conn)
+            except DatabaseError:
+                self._rollback_quietly()
+                raise
+            except Exception as exc:
+                self._rollback_quietly()
+                raise DatabaseError(str(exc)) from exc
+
+    def _begin_transaction(self, conn: Any) -> None:
+        return None
+
     def _normalize_schema(self, schema: str) -> str:
         return schema
 
@@ -402,12 +434,15 @@ class DatabaseDriver(ABC):
         cached_total: int | None = None,
     ) -> PageResult:
         """Fetch a paginated slice of rows from a table or view."""
-        page = max(1, page)
-        page_size = max(1, page_size)
+        page = max(1, int(page))
+        page_size = max(1, int(page_size))
         norm_schema = self._normalize_schema(schema)
         qualified = qualify_table(norm_schema, table, self.dialect)
-        where_sql = f" WHERE {where.strip()}" if where.strip() else ""
-        ph = placeholder_for(self.dialect)
+        try:
+            cleaned_where = validate_where_clause(where, self.dialect)
+        except ValueError as exc:
+            raise DatabaseError(str(exc)) from exc
+        where_sql = f" WHERE ({cleaned_where}\n)" if cleaned_where else ""
         order_sql = ""
 
         with self._lock:
@@ -429,9 +464,10 @@ class DatabaseDriver(ABC):
                         total_rows = int(count_row[0]) if count_row else 0
 
                     offset = (page - 1) * page_size
+                    # Interpolate validated ints directly so '%' in WHERE/identifiers is not parsed.
                     cur.execute(
-                        f"SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT {ph} OFFSET {ph}",
-                        (page_size, offset),
+                        f"SELECT * FROM {qualified}{where_sql}{order_sql} "
+                        f"LIMIT {page_size} OFFSET {offset}"
                     )
                     columns = [self._desc_name(d) for d in (cur.description or [])]
                     rows = [tuple(r) for r in cur.fetchall()]
@@ -574,19 +610,25 @@ class DatabaseDriver(ABC):
         batch_size = max(1, batch_size)
         norm_schema = self._normalize_schema(schema)
         qualified = qualify_table(norm_schema, table, self.dialect)
-        where_sql = f" WHERE {where.strip()}" if where.strip() else ""
+        try:
+            cleaned_where = validate_where_clause(where, self.dialect)
+        except ValueError as exc:
+            raise DatabaseError(str(exc)) from exc
+        where_sql = f" WHERE ({cleaned_where}\n)" if cleaned_where else ""
         order_sql = ""
 
         with self._lock:
             conn = self._require_conn()
             try:
-                with self._cursor(conn) as cur:
-                    if sort_col:
-                        if sort_col not in self._valid_column_names(cur, norm_schema, table):
+                if sort_col:
+                    with self._cursor(conn) as meta_cur:
+                        if sort_col not in self._valid_column_names(meta_cur, norm_schema, table):
                             raise DatabaseError(f"Unknown column for sorting: {sort_col!r}")
-                        direction = "DESC" if sort_dir.upper() == "DESC" else "ASC"
-                        order_sql = f" ORDER BY {quote_ident(sort_col, self.dialect)} {direction}"
-                    cur.execute(f"SELECT * FROM {qualified}{where_sql}{order_sql}")
+                    direction = "DESC" if sort_dir.upper() == "DESC" else "ASC"
+                    order_sql = f" ORDER BY {quote_ident(sort_col, self.dialect)} {direction}"
+                select_sql = f"SELECT * FROM {qualified}{where_sql}{order_sql}"
+                with self._stream_cursor(conn, sql=select_sql, batch_size=batch_size) as cur:
+                    cur.execute(select_sql)
                     columns = [self._desc_name(d) for d in (cur.description or [])]
 
                     def _iter_rows() -> Iterator[tuple[Any, ...]]:
@@ -617,10 +659,13 @@ class DatabaseDriver(ABC):
     ) -> int:
         """Stream all rows returned by a single SQL query into writer."""
         batch_size = max(1, batch_size)
+        self._cancel_requested.clear()
         with self._lock:
             conn = self._require_conn()
             try:
-                with self._cursor(conn) as cur:
+                if self._cancel_requested.is_set():
+                    raise QueryCancelledError("Export cancelled.")
+                with self._stream_cursor(conn, sql=sql, batch_size=batch_size) as cur:
                     cur.execute(sql)
                     if cur.description is None:
                         raise DatabaseError("Query did not return tabular rows.")
@@ -628,6 +673,8 @@ class DatabaseDriver(ABC):
 
                     def _iter_rows() -> Iterator[tuple[Any, ...]]:
                         while True:
+                            if self._cancel_requested.is_set():
+                                raise QueryCancelledError("Export cancelled.")
                             batch = cur.fetchmany(batch_size)
                             if not batch:
                                 break
@@ -640,6 +687,10 @@ class DatabaseDriver(ABC):
                 else:
                     self._manual_txn_active = True
                 return count
+            except QueryCancelledError:
+                if autocommit:
+                    self._rollback_quietly()
+                raise
             except (OSError, DatabaseError):
                 if autocommit:
                     self._rollback_quietly()
@@ -647,14 +698,44 @@ class DatabaseDriver(ABC):
             except Exception as exc:
                 if autocommit:
                     self._rollback_quietly()
+                if self._is_cancel_error(exc):
+                    raise QueryCancelledError("Export cancelled.") from exc
                 raise DatabaseError(str(exc)) from exc
 
     def _update_manual_txn_flag(self, statement: str) -> None:
-        stripped = LEADING_COMMENTS_RE.sub("", statement)
+        stripped = strip_leading_comments(statement, dialect=self.dialect)
         if _TXN_END_RE.match(stripped):
             self._manual_txn_active = False
         else:
             self._manual_txn_active = True
+
+    @staticmethod
+    def _format_query_message(
+        stmt_count: int,
+        result_sets: list[ResultSet],
+        total_affected: int,
+        elapsed_ms: float,
+        effective_limit: int | None,
+    ) -> str:
+        any_truncated = any(rs.truncated for rs in result_sets)
+        if not result_sets:
+            if stmt_count == 1:
+                return f"Affected {total_affected} rows in {elapsed_ms:.1f} ms"
+            return f"{stmt_count} statements (affected {total_affected} rows) in {elapsed_ms:.1f} ms"
+        if len(result_sets) == 1:
+            first = result_sets[0]
+            rows_label = (
+                f"{first.row_count}+ rows (limit {effective_limit})"
+                if first.truncated and effective_limit is not None
+                else f"{first.row_count} rows"
+            )
+            if stmt_count == 1:
+                return f"{rows_label} in {elapsed_ms:.1f} ms"
+            return f"{stmt_count} statements ({rows_label}) in {elapsed_ms:.1f} ms"
+        lim_suffix = f" (lim {effective_limit})" if any_truncated and effective_limit else ""
+        if stmt_count == 1:
+            return f"{len(result_sets)} result sets{lim_suffix} in {elapsed_ms:.1f} ms"
+        return f"{stmt_count} stmts, {len(result_sets)} sets{lim_suffix} in {elapsed_ms:.1f} ms"
 
     def execute_query(
         self,
@@ -671,9 +752,9 @@ class DatabaseDriver(ABC):
                 transaction_state=self.transaction_state(),
             )
         effective_limit = row_limit if (row_limit is not None and row_limit > 0) else None
+        self._cancel_requested.clear()
         with self._lock:
             conn = self._require_conn()
-            self._cancel_requested.clear()
             start = time.perf_counter()
             result_sets: list[ResultSet] = []
             total_affected = 0
@@ -745,51 +826,9 @@ class DatabaseDriver(ABC):
                 txn_state = self.transaction_state()
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
                 any_truncated = any(rs.truncated for rs in result_sets)
-                if len(statements) == 1:
-                    if not result_sets:
-                        message = f"Affected {total_affected} rows in {elapsed_ms:.1f} ms"
-                    elif len(result_sets) == 1:
-                        first = result_sets[0]
-                        if first.truncated and effective_limit is not None:
-                            message = (
-                                f"{first.row_count}+ rows (limit {effective_limit}) "
-                                f"in {elapsed_ms:.1f} ms"
-                            )
-                        else:
-                            message = f"{first.row_count} rows in {elapsed_ms:.1f} ms"
-                    else:
-                        suffix = (
-                            f" (lim {effective_limit})"
-                            if any_truncated and effective_limit is not None
-                            else ""
-                        )
-                        message = f"{len(result_sets)} result sets{suffix} in {elapsed_ms:.1f} ms"
-                else:
-                    if not result_sets:
-                        message = (
-                            f"{len(statements)} statements (affected {total_affected} rows) "
-                            f"in {elapsed_ms:.1f} ms"
-                        )
-                    elif len(result_sets) == 1:
-                        first = result_sets[0]
-                        count_label = (
-                            f"{first.row_count}+ rows (limit {effective_limit})"
-                            if first.truncated and effective_limit is not None
-                            else f"{first.row_count} rows"
-                        )
-                        message = (
-                            f"{len(statements)} statements ({count_label}) in {elapsed_ms:.1f} ms"
-                        )
-                    else:
-                        suffix = (
-                            f" (lim {effective_limit})"
-                            if any_truncated and effective_limit is not None
-                            else ""
-                        )
-                        message = (
-                            f"{len(statements)} stmts, {len(result_sets)} sets"
-                            f"{suffix} in {elapsed_ms:.1f} ms"
-                        )
+                message = self._format_query_message(
+                    len(statements), result_sets, total_affected, elapsed_ms, effective_limit
+                )
 
                 if result_sets:
                     first = result_sets[0]
@@ -848,18 +887,20 @@ class DatabaseDriver(ABC):
             self.dialect, self._normalize_schema(schema), table, columns
         )
 
+        self._cancel_requested.clear()
         with self._lock:
             conn = self._require_conn()
-            self._cancel_requested.clear()
             start = time.perf_counter()
             rows_inserted = 0
             batches_executed = 0
             batch_params: list[tuple[Any, ...]] = []
             start_row = 0
             end_row = 0
+            last_emit = 0.0
 
             def _flush_batch() -> None:
                 nonlocal rows_inserted, batches_executed, batch_params, start_row, end_row
+                nonlocal last_emit
                 if not batch_params:
                     return
                 if self._cancel_requested.is_set():
@@ -887,7 +928,10 @@ class DatabaseDriver(ABC):
                 start_row = 0
                 end_row = 0
                 if on_progress is not None:
-                    on_progress(rows_inserted)
+                    now = time.monotonic()
+                    if batches_executed == 1 or now - last_emit >= 0.1:
+                        last_emit = now
+                        on_progress(rows_inserted)
 
             try:
                 for row_num, params in rows:
@@ -902,6 +946,8 @@ class DatabaseDriver(ABC):
                     self._rollback_quietly()
                     raise QueryCancelledError("CSV import cancelled.")
                 conn.commit()
+                if on_progress is not None and rows_inserted > 0:
+                    on_progress(rows_inserted)
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
                 return ImportResult(
                     rows_inserted=rows_inserted,
@@ -931,14 +977,15 @@ class DatabaseDriver(ABC):
     ) -> ScriptResult:
         """Execute a stream of SQL statements sequentially without buffering result rows."""
         self._require_writable()
+        self._cancel_requested.clear()
         with self._lock:
             conn = self._require_conn()
-            self._cancel_requested.clear()
             start = time.perf_counter()
             executed = 0
             total_affected = 0
             has_ddl = False
             current_idx = 0
+            txn_started = False
             try:
                 for idx, statement in enumerate(statements, start=1):
                     current_idx = idx
@@ -946,8 +993,12 @@ class DatabaseDriver(ABC):
                         if transactional:
                             self._rollback_quietly()
                         raise QueryCancelledError(f"Script cancelled before statement #{idx}.")
-                    stripped = LEADING_COMMENTS_RE.sub("", statement)
-                    if _SCRIPT_DDL_RE.match(stripped):
+                    stripped = strip_leading_comments(statement, dialect=self.dialect)
+                    if transactional and not txn_started:
+                        if not _NO_EXPLICIT_BEGIN_RE.match(stripped):
+                            self._begin_transaction(conn)
+                        txn_started = True
+                    if DDL_STATEMENT_RE.match(stripped):
                         has_ddl = True
                     try:
                         with self._cursor(conn) as cur:
@@ -1022,9 +1073,13 @@ class DatabaseDriver(ABC):
     ) -> ScriptResult:
         """Stream and execute SQL statements from a file with throttled byte progress."""
         self._require_writable()
-        total_bytes = path.stat().st_size
+        try:
+            total_bytes = path.stat().st_size
+            raw_fh = path.open("rb")
+        except OSError as exc:
+            raise DatabaseError(str(exc)) from exc
         last_emit = 0.0
-        with path.open("rb") as raw_fh, io.TextIOWrapper(raw_fh, encoding="utf-8-sig") as text_fh:
+        with raw_fh, io.TextIOWrapper(raw_fh, encoding="utf-8-sig") as text_fh:
             wrapped: Callable[[int, int], None] | None = None
             if on_progress is not None:
 

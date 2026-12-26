@@ -61,7 +61,14 @@ class SshTunnel:
 
     @property
     def is_running(self) -> bool:
-        return self._listener is not None and self._local_port > 0
+        if self._listener is None or self._local_port <= 0:
+            return False
+        if self._thread is None or not self._thread.is_alive():
+            return False
+        is_closed = getattr(self._conn, "is_closed", None)
+        if callable(is_closed) and bool(is_closed()):
+            return False
+        return True
 
     def start(self) -> tuple[str, int]:
         """Start the SSH tunnel and return the bound (local_host, local_port)."""
@@ -121,14 +128,17 @@ class SshTunnel:
                 timeout=self.connect_timeout,
             )
             try:
-                listener = await conn.forward_local_port(
-                    "127.0.0.1",
-                    0,
-                    self.remote_host,
-                    self.remote_port,
+                listener = await asyncio.wait_for(
+                    conn.forward_local_port(
+                        "127.0.0.1",
+                        0,
+                        self.remote_host,
+                        self.remote_port,
+                    ),
+                    timeout=self.connect_timeout,
                 )
                 bound_port = int(listener.get_port())
-            except Exception:
+            except BaseException:
                 conn.close()
                 try:
                     await asyncio.wait_for(conn.wait_closed(), timeout=2.0)
@@ -137,17 +147,39 @@ class SshTunnel:
                 raise
             return conn, listener, bound_port
 
+        future = asyncio.run_coroutine_threadsafe(_open(), loop)
         try:
-            future = asyncio.run_coroutine_threadsafe(_open(), loop)
             conn, listener, bound_port = future.result(timeout=self.connect_timeout + 5.0)
         except Exception as exc:
+            future.cancel()
             self.close()
             raise DatabaseError(f"SSH tunnel failed: {exc}") from exc
+        finally:
+            self.ssh_passphrase = ""
 
+        closed_concurrently = False
         with self._lock:
-            self._conn = conn
-            self._listener = listener
-            self._local_port = bound_port
+            if self._loop is not loop:
+                closed_concurrently = True
+            else:
+                self._conn = conn
+                self._listener = listener
+                self._local_port = bound_port
+        if closed_concurrently:
+            async def _cleanup_late() -> None:
+                listener.close()
+                conn.close()
+                try:
+                    await asyncio.wait_for(conn.wait_closed(), timeout=2.0)
+                except Exception:
+                    pass
+
+            if not loop.is_closed() and loop.is_running():
+                try:
+                    asyncio.run_coroutine_threadsafe(_cleanup_late(), loop).result(timeout=3.0)
+                except Exception:
+                    pass
+            raise DatabaseError("SSH tunnel was closed while starting.")
         return self.local_address
 
     def close(self) -> None:

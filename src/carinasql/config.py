@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -27,20 +28,19 @@ DEFAULT_SSH_PORT = 22
 
 
 def write_json_atomic(path: Path, data: object) -> None:
-    """Write JSON atomically with mode 0o600."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write JSON atomically with mode 0o600 using a unique sibling temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     payload = json.dumps(data, indent=2) + "\n"
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(raw_tmp)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
+        os.replace(tmp_path, path)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         raise
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, path)
 
 
 class SecretStore:
@@ -49,20 +49,20 @@ class SecretStore:
     def get_password(self, profile_id: str) -> str | None:
         try:
             return keyring.get_password(KEYRING_SERVICE, profile_id)
-        except (KeyringError, RuntimeError):
+        except (KeyringError, RuntimeError, OSError):
             return None
 
     def set_password(self, profile_id: str, password: str) -> bool:
         try:
             keyring.set_password(KEYRING_SERVICE, profile_id, password)
             return True
-        except (KeyringError, RuntimeError):
+        except (KeyringError, RuntimeError, OSError):
             return False
 
     def delete_password(self, profile_id: str) -> None:
         try:
             keyring.delete_password(KEYRING_SERVICE, profile_id)
-        except (PasswordDeleteError, KeyringError, RuntimeError):
+        except (PasswordDeleteError, KeyringError, RuntimeError, OSError):
             pass
 
 
@@ -77,7 +77,7 @@ class ConnectionProfile:
     port: int = 0
     database: str = ""
     username: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
     file_path: str = ""
     ssl_mode: str = ""
     save_password: bool = False
@@ -86,13 +86,13 @@ class ConnectionProfile:
     ssh_port: int = DEFAULT_SSH_PORT
     ssh_user: str = ""
     ssh_key_path: str = ""
-    ssh_passphrase: str = ""
+    ssh_passphrase: str = field(default="", repr=False)
     save_ssh_passphrase: bool = False
     read_only: bool = False
     environment: Environment = ""
 
     def __post_init__(self) -> None:
-        if not self.port and self.dialect in DEFAULT_PORTS:
+        if self.port <= 0 and self.dialect in DEFAULT_PORTS:
             self.port = DEFAULT_PORTS[self.dialect]
         if self.ssh_port <= 0:
             self.ssh_port = DEFAULT_SSH_PORT
@@ -121,7 +121,10 @@ class ConnectionProfile:
         if dialect not in ("sqlite", "postgresql", "mysql"):
             raise ValueError(f"Unsupported dialect: {dialect!r}")
         raw_port = data.get("port", 0)
-        port = int(raw_port) if raw_port else 0
+        try:
+            port = int(raw_port) if raw_port else 0  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            port = 0
         raw_ssh_port = data.get("ssh_port", DEFAULT_SSH_PORT)
         try:
             ssh_port = int(raw_ssh_port) if raw_ssh_port else DEFAULT_SSH_PORT  # type: ignore[arg-type]
@@ -248,15 +251,15 @@ def profile_from_target(target: str) -> ConnectionProfile:
             scheme = scheme.split("+", 1)[0]
 
         if scheme == "sqlite":
-            if parsed.netloc in ("", None) and parsed.path == "/:memory:":
+            if parsed.netloc == ":memory:" or (
+                parsed.netloc in ("", None) and parsed.path in ("", "/:memory:")
+            ):
                 file_path = ":memory:"
-            elif parsed.netloc and parsed.path:
-                # e.g. sqlite://relative/path.db
-                file_path = f"{parsed.netloc}{parsed.path}"
+            elif parsed.netloc:
+                # e.g. sqlite://demo.db or sqlite://relative/path.db
+                file_path = unquote(f"{parsed.netloc}{parsed.path}")
             else:
-                raw_path = unquote(parsed.path)
-                # sqlite:///abs/path.db -> /abs/path.db
-                file_path = raw_path if raw_path else ":memory:"
+                file_path = unquote(parsed.path) or ":memory:"
             name = ":memory:" if file_path == ":memory:" else Path(file_path).name or "sqlite"
             return ConnectionProfile(name=name, dialect="sqlite", file_path=file_path)
 

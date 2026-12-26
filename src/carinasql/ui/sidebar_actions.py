@@ -6,8 +6,8 @@ import asyncio
 from typing import TYPE_CHECKING, Literal
 
 from carinasql.config import ConnectionProfile
-from carinasql.db import DatabaseError, ImportResult
-from carinasql.sql_utils import (
+from carinasql.db import DatabaseDriver, DatabaseError, ImportResult
+from carinasql.sql_ddl import (
     build_create_database_statement,
     build_drop_database_statement,
     build_drop_object_statement,
@@ -15,9 +15,9 @@ from carinasql.sql_utils import (
     build_rename_table_statement,
     build_select_template,
     build_truncate_table_statement,
-    qualify_table,
-    quote_ident,
 )
+from carinasql.sql_utils import qualify_table, quote_ident
+from carinasql.ui.connection_manager import close_unique_drivers
 from carinasql.ui.modals import (
     ActionOption,
     ConfirmSqlModal,
@@ -334,15 +334,22 @@ def _dispatch_sidebar_action(app: CarinaApp, target: SidebarTarget, action_id: s
         app.request_delete_connection(target.connection_id)
 
 
+def _require_driver(app: CarinaApp, target: SidebarTarget) -> DatabaseDriver | None:
+    driver = app._get_driver(target.connection_id, target.database)
+    if driver is None:
+        app.notify("Database connection is not open.", severity="error")
+        return None
+    return driver
+
+
 async def _generate_object_sql(
     app: CarinaApp,
     target: SidebarTarget,
     *,
     mode: Literal["select", "insert"],
 ) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         cols = await asyncio.to_thread(driver.get_columns, target.schema, target.name)
@@ -368,9 +375,8 @@ async def _generate_object_sql(
 
 
 async def _open_csv_import(app: CarinaApp, target: SidebarTarget) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         cols = await asyncio.to_thread(driver.get_columns, target.schema, target.name)
@@ -391,15 +397,24 @@ async def _open_csv_import(app: CarinaApp, target: SidebarTarget) -> None:
             f"in {result.elapsed_ms:.1f} ms."
         )
 
-    app.push_screen(
-        CsvImportModal(
-            driver=driver,
-            schema=target.schema,
-            table=target.name,
-            columns=cols,
-        ),
-        _on_done,
+    def _open_modal() -> None:
+        app.push_screen(
+            CsvImportModal(
+                driver=driver,
+                schema=target.schema,
+                table=target.name,
+                columns=cols,
+            ),
+            _on_done,
+        )
+
+    open_pane = app._find_open_table_pane(
+        target.connection_id, target.database, target.schema, target.name
     )
+    if open_pane is not None and open_pane.has_staged_changes():
+        app._guard_staged_tabs([open_pane], action_label="Import", on_proceed=_open_modal)
+        return
+    _open_modal()
 
 
 async def _open_run_sql_script(app: CarinaApp, target: SidebarTarget) -> None:
@@ -417,9 +432,8 @@ async def _open_run_sql_script(app: CarinaApp, target: SidebarTarget) -> None:
 
 
 async def _open_create_table(app: CarinaApp, target: SidebarTarget) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
 
     def _on_design(result: TableDesignResult | None) -> None:
@@ -455,9 +469,8 @@ async def _execute_create_table(
     target: SidebarTarget,
     result: TableDesignResult,
 ) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         await asyncio.to_thread(
@@ -475,9 +488,8 @@ async def _execute_create_table(
 
 
 async def _open_alter_table(app: CarinaApp, target: SidebarTarget) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         cols, idxs, fks = await asyncio.gather(
@@ -494,8 +506,21 @@ async def _open_alter_table(app: CarinaApp, target: SidebarTarget) -> None:
             return
 
         def _on_confirm(confirmed: bool | None) -> None:
-            if confirmed:
-                app.run_worker(_execute_alter_table(app, target, result), exclusive=False)
+            if not confirmed:
+                return
+            open_pane = app._find_open_table_pane(
+                target.connection_id, target.database, target.schema, target.name
+            )
+            if open_pane is not None and open_pane.has_staged_changes():
+                app._guard_staged_tabs(
+                    [open_pane],
+                    action_label="Alter",
+                    on_proceed=lambda: app.run_worker(
+                        _execute_alter_table(app, target, result), exclusive=False
+                    ),
+                )
+                return
+            app.run_worker(_execute_alter_table(app, target, result), exclusive=False)
 
         app.push_screen(
             ConfirmSqlModal(
@@ -526,15 +551,24 @@ async def _execute_alter_table(
     target: SidebarTarget,
     result: TableDesignResult,
 ) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         await asyncio.to_thread(
             driver.execute_script, result.statements, transactional=True
         )
     except DatabaseError as exc:
+        if driver.dialect == "mysql" and len(result.statements) > 1:
+            # MySQL implicitly commits each DDL statement, so earlier ops may have applied.
+            open_pane = app._find_open_table_pane(
+                target.connection_id, target.database, target.schema, target.name
+            )
+            if open_pane is not None:
+                await open_pane.reload_all()
+            await app.refresh_sidebar(
+                focus_key=("object", target.connection_id, target.database, target.schema, target.name)
+            )
         app.notify(f"Alter table failed: {exc}", severity="error")
         return
     open_pane = app._find_open_table_pane(
@@ -542,10 +576,9 @@ async def _execute_alter_table(
     )
     if open_pane is not None:
         if open_pane.sort_col is not None:
-            if open_pane.sort_col in result.dropped_columns:
-                open_pane.sort_col = None
-            elif open_pane.sort_col in result.renamed_columns:
-                open_pane.sort_col = result.renamed_columns[open_pane.sort_col]
+            mapped = result.renamed_columns.get(open_pane.sort_col, open_pane.sort_col)
+            open_pane.sort_col = None if mapped in result.dropped_columns else mapped
+            app.save_workspace()
         await open_pane.reload_all()
     await app.refresh_sidebar(
         focus_key=("object", target.connection_id, target.database, target.schema, target.name)
@@ -556,9 +589,8 @@ async def _execute_alter_table(
 
 
 def _prompt_rename_table(app: CarinaApp, target: SidebarTarget) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
 
     def _on_name(new_name: str | None) -> None:
@@ -569,11 +601,25 @@ def _prompt_rename_table(app: CarinaApp, target: SidebarTarget) -> None:
         )
 
         def _on_confirm(confirmed: bool | None) -> None:
-            if confirmed:
-                app.run_worker(
-                    _execute_rename_table(app, target, new_name, sql),
-                    exclusive=False,
+            if not confirmed:
+                return
+            open_pane = app._find_open_table_pane(
+                target.connection_id, target.database, target.schema, target.name
+            )
+            if open_pane is not None and open_pane.has_staged_changes():
+                app._guard_staged_tabs(
+                    [open_pane],
+                    action_label="Rename",
+                    on_proceed=lambda: app.run_worker(
+                        _execute_rename_table(app, target, new_name, sql),
+                        exclusive=False,
+                    ),
                 )
+                return
+            app.run_worker(
+                _execute_rename_table(app, target, new_name, sql),
+                exclusive=False,
+            )
 
         app.push_screen(
             ConfirmSqlModal(
@@ -607,9 +653,8 @@ async def _execute_rename_table(
     new_name: str,
     sql: str,
 ) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         await asyncio.to_thread(driver.execute_ddl, sql)
@@ -630,15 +675,27 @@ async def _execute_rename_table(
 
 
 def _prompt_truncate_table(app: CarinaApp, target: SidebarTarget) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     sql, preview = build_truncate_table_statement(driver.dialect, target.schema, target.name)
 
     def _on_confirm(confirmed: bool | None) -> None:
-        if confirmed:
-            app.run_worker(_execute_truncate_table(app, target, sql), exclusive=False)
+        if not confirmed:
+            return
+        open_pane = app._find_open_table_pane(
+            target.connection_id, target.database, target.schema, target.name
+        )
+        if open_pane is not None and open_pane.has_staged_changes():
+            app._guard_staged_tabs(
+                [open_pane],
+                action_label="Truncate",
+                on_proceed=lambda: app.run_worker(
+                    _execute_truncate_table(app, target, sql), exclusive=False
+                ),
+            )
+            return
+        app.run_worker(_execute_truncate_table(app, target, sql), exclusive=False)
 
     app.push_screen(
         ConfirmSqlModal(
@@ -656,9 +713,8 @@ async def _execute_truncate_table(
     target: SidebarTarget,
     sql: str,
 ) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         await asyncio.to_thread(driver.execute_ddl, sql)
@@ -679,9 +735,8 @@ async def _execute_truncate_table(
 
 
 def _prompt_drop_object(app: CarinaApp, target: SidebarTarget) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     sql, preview = build_drop_object_statement(
         driver.dialect, target.schema, target.name, target.object_type
@@ -689,8 +744,21 @@ def _prompt_drop_object(app: CarinaApp, target: SidebarTarget) -> None:
     kind_title = "View" if target.object_type == "view" else "Table"
 
     def _on_confirm(confirmed: bool | None) -> None:
-        if confirmed:
-            app.run_worker(_execute_drop_object(app, target, sql), exclusive=False)
+        if not confirmed:
+            return
+        open_pane = app._find_open_table_pane(
+            target.connection_id, target.database, target.schema, target.name
+        )
+        if open_pane is not None and open_pane.has_staged_changes():
+            app._guard_staged_tabs(
+                [open_pane],
+                action_label="Drop",
+                on_proceed=lambda: app.run_worker(
+                    _execute_drop_object(app, target, sql), exclusive=False
+                ),
+            )
+            return
+        app.run_worker(_execute_drop_object(app, target, sql), exclusive=False)
 
     app.push_screen(
         ConfirmSqlModal(
@@ -708,9 +776,8 @@ async def _execute_drop_object(
     target: SidebarTarget,
     sql: str,
 ) -> None:
-    driver = app._get_driver(target.connection_id, target.database)
+    driver = _require_driver(app, target)
     if driver is None:
-        app.notify("Database connection is not open.", severity="error")
         return
     try:
         await asyncio.to_thread(driver.execute_ddl, sql)
@@ -821,8 +888,6 @@ async def _execute_drop_database(
     db_name: str,
     sql: str,
 ) -> None:
-    from carinasql.ui.app import _close_unique_drivers
-
     primary = app.drivers.get(connection_id)
     if primary is None or primary.dialect not in ("postgresql", "mysql"):
         return
@@ -855,21 +920,15 @@ async def _execute_drop_database(
                     )
                     return
                 app.db_drivers[(connection_id, fallback_db)] = fallback_drv
-                app.drivers[connection_id] = fallback_drv
                 exec_driver = fallback_drv
+            app._cancel_running_tabs(connection_id, database=db_name)
+            await app._close_tabs_matching(connection_id, database=db_name)
             old_sessions = app._detach_tab_sessions(connection_id, database=db_name)
             if old_sessions:
-                await asyncio.to_thread(_close_unique_drivers, old_sessions)
-            old_drv = app.db_drivers.pop(key, None)
-            if app.drivers.get(connection_id) is old_drv:
-                app.drivers[connection_id] = exec_driver
-            await app._close_tabs_matching(connection_id, database=db_name)
+                await asyncio.to_thread(close_unique_drivers, old_sessions)
+            old_drv = app.conn_mgr.adopt_and_remove_database(connection_id, db_name)
             if old_drv is not None:
-                exec_driver.adopt_tunnel(old_drv)
-                await asyncio.to_thread(_close_unique_drivers, [old_drv])
-            app.catalogs.pop(key, None)
-            app.schema_objects.pop(key, None)
-            app.extended_objects.pop(key, None)
+                await asyncio.to_thread(close_unique_drivers, [old_drv])
         else:
             exec_driver = primary
         try:

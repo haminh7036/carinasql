@@ -26,16 +26,36 @@ class SQLiteDriver(DatabaseDriver):
     def connect(self) -> None:
         with self._lock:
             target = self.profile.file_path or ":memory:"
-            if target != ":memory:":
-                target = str(Path(target).expanduser())
+            conn: sqlite3.Connection | None = None
             try:
-                conn = sqlite3.connect(target, check_same_thread=False)
+                if target != ":memory:":
+                    resolved = Path(target).expanduser()
+                    if self.profile.read_only:
+                        conn = sqlite3.connect(
+                            f"{resolved.resolve().as_uri()}?mode=ro",
+                            uri=True,
+                            check_same_thread=False,
+                        )
+                    else:
+                        conn = sqlite3.connect(str(resolved), check_same_thread=False)
+                else:
+                    conn = sqlite3.connect(target, check_same_thread=False)
+                conn.execute("PRAGMA trusted_schema = OFF")
                 conn.execute("PRAGMA foreign_keys = ON")
                 if self.profile.read_only:
                     conn.execute("PRAGMA query_only = ON")
                 self._conn = conn
             except sqlite3.Error as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
                 raise DatabaseError(f"SQLite connection failed: {exc}") from exc
+
+    def _begin_transaction(self, conn: Any) -> None:
+        if not getattr(conn, "in_transaction", False):
+            conn.execute("BEGIN")
 
     def _normalize_schema(self, schema: str) -> str:
         return schema or "main"
@@ -78,8 +98,9 @@ class SQLiteDriver(DatabaseDriver):
     def _valid_column_names(self, cur: Any, schema: str, table: str) -> set[str]:
         q_schema = quote_ident(schema, self.dialect)
         q_table = quote_ident(table, self.dialect)
-        rows = cur.execute(f"PRAGMA {q_schema}.table_info({q_table})").fetchall()
-        return {str(r[1]) for r in rows}
+        rows = cur.execute(f"PRAGMA {q_schema}.table_xinfo({q_table})").fetchall()
+        # Exclude internal hidden columns (1); retain normal (0) and generated columns (2/3).
+        return {str(r[1]) for r in rows if int(r[6]) != 1}
 
     def list_schemas(self) -> list[str]:
         with self._lock:
@@ -187,7 +208,8 @@ class SQLiteDriver(DatabaseDriver):
             q_schema = quote_ident(norm_schema, self.dialect)
             try:
                 row = conn.execute(
-                    f"SELECT sql FROM {q_schema}.sqlite_master WHERE name = ?",
+                    f"SELECT sql FROM {q_schema}.sqlite_master "
+                    "WHERE type IN ('table', 'view') AND name = ?",
                     (table,),
                 ).fetchone()
                 if not row or not row[0]:

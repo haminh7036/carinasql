@@ -1300,3 +1300,84 @@ def test_postgres_and_mysql_import_rows_and_execute_script() -> None:
             raise AssertionError("Expected read-only DatabaseError")
         except DatabaseError as exc:
             assert "read-only" in str(exc).lower()
+
+
+def test_postgres_pg_constraint_fk_ref_schema_ddl_and_stream_cursor() -> None:
+    created_names: list[str | None] = []
+
+    class _PgCursor(_FakeCursor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._rows_out: list[tuple[Any, ...]] = []
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            super().execute(sql, params)
+            if "FROM pg_catalog.pg_constraint" in sql:
+                self._rows_out = [
+                    ("orders", "tenant_id", "core", "tenants", "id", "NO ACTION", "RESTRICT", "fk_orders_tenant"),
+                    ("orders", "org_id", "core", "tenants", "org_id", "NO ACTION", "RESTRICT", "fk_orders_tenant"),
+                ]
+            elif "information_schema.columns" in sql:
+                self._rows_out = [("tenant_id", "integer", "NO", None)]
+            else:
+                self._rows_out = []
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows_out)
+
+    class _NamedConn(_FakeConn):
+        def cursor(self, *args: Any, **kwargs: Any) -> _PgCursor:
+            created_names.append(kwargs.get("name"))
+            return self._cursor  # type: ignore[return-value]
+
+    cur = _PgCursor()
+    conn = _NamedConn(cur)
+    drv = PostgresDriver(ConnectionProfile(name="pg", dialect="postgresql", database="shop"))
+    drv._conn = conn
+
+    fks = drv.get_foreign_keys("public", "orders")
+    assert len(fks) == 2
+    assert fks[0].ref_schema == "core"
+    assert fks[1].column == "org_id"
+    assert any("pg_catalog.pg_constraint" in sql for sql, _ in cur.executed)
+
+    ddl = drv.get_ddl("public", "orders")
+    assert '"core"."tenants"' in ddl
+
+    with drv._stream_cursor(conn, sql="/* note */ SELECT 1") as _:
+        pass
+    assert any(name is not None and name.startswith("carina_") for name in created_names)
+
+
+def test_mysql_expression_index_and_ssh_cancel_snapshot(monkeypatch: Any) -> None:
+    class _MyIdxCursor(_FakeCursor):
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            # SHOW INDEX tuple with NULL column_name (index 4) and expression at index 13
+            return [
+                ("orders", 1, "idx_lower_email", 1, None, "A", 0, None, None, "YES", "BTREE", "", "", "lower(`email`)", "YES"),
+            ]
+
+    drv = MySQLDriver(ConnectionProfile(name="my", dialect="mysql", database="shop"))
+    drv._conn = _FakeConn(_MyIdxCursor())
+    idxs = drv.get_indexes("shop", "orders")
+    assert len(idxs) == 1
+    assert idxs[0].name == "idx_lower_email"
+    assert idxs[0].columns == ["lower(`email`)"]
+
+    # cancel_query returns False when SSH profile has no active forwarded port
+    ssh_drv = MySQLDriver(
+        ConnectionProfile(
+            name="my-ssh",
+            dialect="mysql",
+            host="db.internal",
+            database="shop",
+            ssh_enabled=True,
+            ssh_host="bastion.local",
+        )
+    )
+    ssh_conn = _FakeConn(_FakeCursor())
+    ssh_conn.open = True  # type: ignore[attr-defined]
+    ssh_drv._conn = ssh_conn
+    ssh_drv._thread_id = 42
+    ssh_drv._effective_port = 0
+    assert ssh_drv.cancel_query() is False

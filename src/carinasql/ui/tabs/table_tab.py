@@ -12,6 +12,7 @@ from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
+from textual.content import Content
 from textual.events import Key
 from textual.widget import Widget
 from textual.widgets import (
@@ -24,7 +25,6 @@ from textual.widgets import (
     TabPane,
     TextArea,
 )
-from textual.widgets.option_list import Option
 
 from carinasql.db import (
     ColumnInfo,
@@ -35,11 +35,9 @@ from carinasql.db import (
     IndexInfo,
     PageResult,
 )
-from carinasql.sql_complete import CompletionItem, get_filter_completions
 from carinasql.sql_utils import (
     build_delete_statement,
     build_row_update_statement,
-    format_cell,
     format_sql_export_literal,
     quote_ident,
 )
@@ -47,6 +45,7 @@ from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
     export_rows,
+    format_cell,
     format_env_tags,
     prompt_export,
     selected_grid_cell,
@@ -59,6 +58,7 @@ from carinasql.ui.modals import (
     ExportConfig,
     InsertRowModal,
 )
+from carinasql.ui.tabs.autocomplete import AutocompletePopup
 
 PAGE_SIZES = (50, 100, 250, 500)
 _FILTER_NAV_HIDE_KEYS = frozenset({"left", "right", "home", "end"})
@@ -200,10 +200,11 @@ class TableTabPane(TabPane):
         sort_dir: str = "ASC",
         page: int = 1,
         initial_subtab: int = 0,
+        focus_on_mount: bool = False,
         on_state_changed: Callable[[], None] | None = None,
         on_open_table: Callable[[str, str, str, str, str], None] | None = None,
     ) -> None:
-        super().__init__(title, id=pane_id)
+        super().__init__(Content(title), id=pane_id)
         self.pane_id = pane_id
         self.connection_id = connection_id
         self.database = database
@@ -216,6 +217,7 @@ class TableTabPane(TabPane):
         self._initial_subtab = (
             initial_subtab if 0 <= initial_subtab < len(self._SUBTAB_CLASSES) else 0
         )
+        self._pending_focus = focus_on_mount
 
         self.page = max(1, page)
         self.page_size = page_size
@@ -230,8 +232,7 @@ class TableTabPane(TabPane):
         self.foreign_keys_meta: list[ForeignKeyInfo] = []
         self._staged_updates: dict[tuple[int, str], Any] = {}
         self._staged_deletes: set[int] = set()
-        self._filter_completions: list[CompletionItem] = []
-        self._filter_replace_start: int = 0
+        self._filter_popup = AutocompletePopup(self, ".filter-autocomplete")
 
     def compose(self) -> ComposeResult:
         sql_lang = detect_sql_language()
@@ -298,10 +299,41 @@ class TableTabPane(TabPane):
         for suffix, selector in self._SUBTAB_CLASSES:
             if active == self._subtab_id(suffix):
                 return self.query_one(selector, Widget)
-        return self.query_one(".data-grid", DataTable)
+        _, fallback_selector = self._SUBTAB_CLASSES[self._initial_subtab]
+        return self.query_one(fallback_selector, Widget)
 
     def focus_primary(self) -> None:
-        self._active_subtab_widget().focus()
+        if not self.is_mounted:
+            return
+        widget = self._active_subtab_widget()
+        if widget.is_mounted and widget.display:
+            self.screen.set_focus(widget)
+            self._pending_focus = False
+
+    def _try_apply_pending_focus(self) -> None:
+        if not (self._pending_focus and self.is_mounted):
+            return
+        if self.app.screen is not self.app.screen_stack[0]:
+            return
+        try:
+            ws_tabs = self.app.query_one("#workspace-tabs", TabbedContent)
+        except Exception:
+            return
+        if ws_tabs.active != self.pane_id:
+            return
+        widget = self._active_subtab_widget()
+        if widget.is_mounted and widget.display:
+            self.screen.set_focus(widget)
+            self._pending_focus = False
+
+    def on_show(self) -> None:
+        self._try_apply_pending_focus()
+
+    def on_tabbed_content_tab_activated(
+        self, event: TabbedContent.TabActivated
+    ) -> None:
+        if event.tabbed_content.has_class("table-subtabs"):
+            self._try_apply_pending_focus()
 
     def focus_regions(self) -> list[Widget]:
         subtabs = self.query_one(".table-subtabs", TabbedContent)
@@ -316,28 +348,17 @@ class TableTabPane(TabPane):
         return isinstance(self.app.focused, Input)
 
     def filter_completion_active(self) -> bool:
-        try:
-            popup = self.query_one(".filter-autocomplete", OptionList)
-        except Exception:
-            return False
-        return bool(self._filter_completions) and popup.display
+        return self._filter_popup.is_active()
 
     def hide_filter_completion(self) -> None:
-        self._filter_completions = []
-        try:
-            popup = self.query_one(".filter-autocomplete", OptionList)
-        except Exception:
-            return
-        popup.display = False
+        self._filter_popup.hide()
 
     def move_filter_completion(self, delta: int) -> None:
-        if not self._filter_completions:
-            return
-        popup = self.query_one(".filter-autocomplete", OptionList)
-        current = popup.highlighted if popup.highlighted is not None else 0
-        popup.highlighted = (current + delta) % len(self._filter_completions)
+        self._filter_popup.move(delta)
 
     def trigger_filter_completion(self, *, explicit: bool) -> None:
+        from carinasql.sql_complete import get_filter_completions
+
         col_names = self.columns or [c.name for c in self.columns_meta]
         inp = self.query_one(".filter-input", FilterInput)
         replace_start, items = get_filter_completions(
@@ -347,48 +368,28 @@ class TableTabPane(TabPane):
             dialect=self.driver.dialect,
             explicit=explicit,
         )
-        if not items:
-            self.hide_filter_completion()
-            return
-
-        self._filter_replace_start = replace_start
-        self._filter_completions = items
-        popup = self.query_one(".filter-autocomplete", OptionList)
-        popup.clear_options()
-        for idx, item in enumerate(items):
-            popup.add_option(Option(Text(f"{item.label} [{item.kind}]"), id=str(idx)))
-        popup.highlighted = 0
-
         container = self.query_one(f"#{self.pane_id}-tab-data", TabPane).content_region
-        popup_width = 42
-        abs_x = max(
-            0,
-            min(
-                inp.content_region.x + min(inp.cursor_position, inp.content_region.width),
-                max(0, self.app.size.width - popup_width),
-            ),
+        anchor_x = inp.content_region.x + min(inp.cursor_position, inp.content_region.width)
+        self._filter_popup.show(
+            replace_start,
+            items,
+            container=container,
+            anchor_x=anchor_x,
+            anchor_y=inp.region.y + inp.region.height,
         )
-        abs_y = inp.region.y + inp.region.height
-        popup.styles.offset = (abs_x - container.x, max(0, abs_y - container.y))
-        popup.display = True
 
     def accept_filter_completion(self) -> None:
-        if not self._filter_completions:
-            return
-        popup = self.query_one(".filter-autocomplete", OptionList)
-        idx = popup.highlighted if popup.highlighted is not None else 0
-        if not (0 <= idx < len(self._filter_completions)):
-            self.hide_filter_completion()
-            return
-        item = self._filter_completions[idx]
         inp = self.query_one(".filter-input", FilterInput)
-        cursor_pos = inp.cursor_position
-        prefix = inp.value[: self._filter_replace_start]
-        suffix = inp.value[cursor_pos:]
-        inp.value = prefix + item.label + suffix
-        inp.cursor_position = len(prefix) + len(item.label)
-        self.hide_filter_completion()
-        inp.focus()
+
+        def _apply(item, replace_start: int) -> None:
+            cursor_pos = inp.cursor_position
+            prefix = inp.value[:replace_start]
+            suffix = inp.value[cursor_pos:]
+            inp.value = prefix + item.label + suffix
+            inp.cursor_position = len(prefix) + len(item.label)
+            inp.focus()
+
+        self._filter_popup.take_selected(_apply)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.has_class("filter-autocomplete"):
@@ -527,6 +528,12 @@ class TableTabPane(TabPane):
                     severity="warning",
                 )
                 return
+        if isinstance(value, str) and ("\x00" in value or "\n" in value or "\r" in value):
+            self.notify(
+                "FK value contains control characters or newlines; filter manually.",
+                severity="warning",
+            )
+            return
         where = f"{quote_ident(ref_col, self.driver.dialect)} = {format_sql_export_literal(value, self.driver.dialect)}"
         self._on_open_table(self.connection_id, self.database, ref_schema, fk.ref_table, where)
 
@@ -615,7 +622,7 @@ class TableTabPane(TabPane):
             badge.remove_class("hidden")
             for _, css_cls in tags:
                 badge.add_class(css_cls)
-        if self.driver.profile.read_only:
+        if self.driver.profile.read_only or self.object_type == "view":
             for selector in (
                 ".btn-insert",
                 ".btn-duplicate",
@@ -624,9 +631,8 @@ class TableTabPane(TabPane):
                 ".btn-import",
             ):
                 self.query_one(selector, Button).disabled = True
-        elif self.object_type == "view":
-            self.query_one(".btn-import", Button).disabled = True
         await self.reload_all()
+        self._try_apply_pending_focus()
 
     async def reload_all(self) -> None:
         """Load data page and table metadata concurrently without blocking UI."""
@@ -668,7 +674,7 @@ class TableTabPane(TabPane):
             if self.sort_col == col:
                 arrow = "▲" if self.sort_dir == "ASC" else "▼"
                 label = f"{col} {arrow}"
-            grid.add_column(label, key=col)
+            grid.add_column(Text(label), key=col)
         for idx, row in enumerate(result.rows):
             cells = [
                 self._format_grid_cell(idx, col, val, col_idx)
@@ -711,10 +717,10 @@ class TableTabPane(TabPane):
         grid.add_columns("Column", "Type", "Nullable", "Default", "PK")
         for c in cols:
             grid.add_row(
-                c.name,
-                c.data_type,
+                Text(c.name),
+                Text(c.data_type),
                 "YES" if c.nullable else "NO",
-                "" if c.default is None else c.default,
+                Text("" if c.default is None else c.default),
                 "PK" if c.is_primary_key else "",
             )
 
@@ -723,7 +729,11 @@ class TableTabPane(TabPane):
         grid.clear(columns=True)
         grid.add_columns("Index", "Unique", "Columns")
         for ix in idxs:
-            grid.add_row(ix.name, "YES" if ix.unique else "NO", ", ".join(ix.columns))
+            grid.add_row(
+                Text(ix.name),
+                "YES" if ix.unique else "NO",
+                Text(", ".join(ix.columns)),
+            )
 
     def _render_fks(self, fks: list[ForeignKeyInfo]) -> None:
         grid = self.query_one(".fk-grid", DataTable)
@@ -735,7 +745,13 @@ class TableTabPane(TabPane):
                 if fk.ref_schema and fk.ref_schema != self.schema
                 else fk.ref_table
             )
-            grid.add_row(fk.column, ref_label, fk.ref_column, fk.on_update, fk.on_delete)
+            grid.add_row(
+                Text(fk.column),
+                Text(ref_label),
+                Text(fk.ref_column),
+                Text(fk.on_update),
+                Text(fk.on_delete),
+            )
 
     def _pk_columns(self) -> list[str]:
         return [c.name for c in self.columns_meta if c.is_primary_key]
@@ -842,6 +858,12 @@ class TableTabPane(TabPane):
         for col_idx in range(len(self.columns)):
             self._refresh_grid_cell(row_idx, col_idx)
 
+    def _discard_staged_and_refresh(self) -> None:
+        affected_rows = {row_idx for row_idx, _ in self._staged_updates} | set(self._staged_deletes)
+        self._clear_staged_state()
+        for row_idx in sorted(affected_rows):
+            self._refresh_grid_row(row_idx)
+
     def _guard_staged(self, action: Callable[[], Coroutine[Any, Any, None]]) -> None:
         if not self.has_staged_changes():
             self.run_worker(action(), exclusive=False)
@@ -850,7 +872,7 @@ class TableTabPane(TabPane):
         def _on_confirm(confirmed: bool | None) -> None:
             if not confirmed:
                 return
-            self._clear_staged_state()
+            self._discard_staged_and_refresh()
             self.run_worker(action(), exclusive=False)
 
         self.app.push_screen(
@@ -894,6 +916,12 @@ class TableTabPane(TabPane):
         col_name = self.columns[col_idx]
         col_info = next((c for c in self.columns_meta if c.name == col_name), None)
         current_value = self._effective_cell_value(row_idx, col_name)
+        if isinstance(current_value, (bytes, bytearray, memoryview)):
+            self.notify(
+                "Binary cells cannot be edited inline; use SQL.",
+                severity="warning",
+            )
+            return
 
         def _on_edit_done(result: tuple[bool, Any] | None) -> None:
             if result is None:
@@ -1033,10 +1061,7 @@ class TableTabPane(TabPane):
         if not self.has_staged_changes():
             self.notify("No staged changes to revert.")
             return
-        affected_rows = {row_idx for row_idx, _ in self._staged_updates} | set(self._staged_deletes)
-        self._clear_staged_state()
-        for row_idx in sorted(affected_rows):
-            self._refresh_grid_row(row_idx)
+        self._discard_staged_and_refresh()
         self.notify("Reverted staged changes.")
 
     def _open_insert_row_now(self) -> None:
@@ -1054,15 +1079,20 @@ class TableTabPane(TabPane):
             _on_submit,
         )
 
-    def open_insert_row(self) -> None:
+    def _ensure_writable_table(self) -> bool:
         if self.driver.profile.read_only:
             self.notify("Connection is read-only.", severity="warning")
-            return
+            return False
         if self.object_type == "view":
             self.notify("Views are read-only.", severity="warning")
-            return
+            return False
         if not self.columns_meta:
             self.notify("Column metadata not loaded yet.", severity="warning")
+            return False
+        return True
+
+    def open_insert_row(self) -> None:
+        if not self._ensure_writable_table():
             return
         if self.has_staged_changes():
             async def _open() -> None:
@@ -1090,26 +1120,16 @@ class TableTabPane(TabPane):
         )
 
     def open_duplicate_selected_row(self) -> None:
-        if self.driver.profile.read_only:
-            self.notify("Connection is read-only.", severity="warning")
-            return
-        if self.object_type == "view":
-            self.notify("Views are read-only.", severity="warning")
-            return
-        if not self.columns_meta:
-            self.notify("Column metadata not loaded yet.", severity="warning")
-            return
-        if not self.raw_rows:
+        if not self._ensure_writable_table() or not self.raw_rows:
             return
         grid = self.query_one(".data-grid", DataTable)
         row_idx = grid.cursor_row
         if not (0 <= row_idx < len(self.raw_rows)):
             return
-        pk_cols = set(self._pk_columns())
         initial_values: dict[str, Any] = {}
         skipped_binary = False
         for col in self.columns_meta:
-            if col.is_primary_key or col.name in pk_cols or col.name not in self.columns:
+            if col.is_primary_key or col.name not in self.columns:
                 continue
             val = self._effective_cell_value(row_idx, col.name)
             if val is None:

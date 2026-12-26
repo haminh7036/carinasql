@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -23,8 +23,7 @@ from carinasql.db import (
     TableObject,
     create_driver,
 )
-from carinasql.sql_complete import ForeignKeyRef, SchemaCatalog
-from carinasql.sql_utils import sanitize_dom_id
+from carinasql.sql_complete import SchemaCatalog
 from carinasql.state import (
     DEFAULT_QUERY_EDITOR_PERCENT,
     DEFAULT_SIDEBAR_WIDTH,
@@ -35,6 +34,8 @@ from carinasql.state import (
     WorkspaceState,
     WorkspaceStore,
 )
+from carinasql.ui.connection_manager import ConnectionManager, DbKey, close_unique_drivers
+from carinasql.ui.helpers import sanitize_dom_id
 from carinasql.ui.modals import (
     ConfirmSqlModal,
     ConnectionModal,
@@ -51,19 +52,7 @@ from carinasql.ui.splitter import PaneSplitter
 from carinasql.ui.tabs.query_tab import QueryTabPane
 from carinasql.ui.tabs.table_tab import TableTabPane
 
-DbKey = tuple[str, str]
-
-
-def _close_unique_drivers(drivers: Iterable[DatabaseDriver]) -> None:
-    seen: set[int] = set()
-    for driver in drivers:
-        if id(driver) in seen:
-            continue
-        seen.add(id(driver))
-        try:
-            driver.close()
-        except Exception:
-            pass
+_close_unique_drivers = close_unique_drivers
 
 
 class CarinaApp(App[None]):
@@ -124,18 +113,52 @@ class CarinaApp(App[None]):
             if history_store is not None
             else HistoryStore(config_dir / "history.json")
         )
-        self.drivers: dict[str, DatabaseDriver] = {}
-        self.db_drivers: dict[DbKey, DatabaseDriver] = {}
-        self.server_databases: dict[str, list[str]] = {}
-        self.profiles: dict[str, ConnectionProfile] = {}
-        self.catalogs: dict[DbKey, SchemaCatalog] = {}
-        self.schema_objects: dict[DbKey, dict[str, list[TableObject]]] = {}
-        self.extended_objects: dict[DbKey, dict[str, list[SchemaObject]]] = {}
-        self._opening_dbs: set[DbKey] = set()
+        self.conn_mgr = ConnectionManager()
+        self._opening_tabs: set[str] = set()
         self._tab_order: list[str] = []
         self._query_counter = 0
         self._sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
         self._query_editor_percent: int = DEFAULT_QUERY_EDITOR_PERCENT
+
+    @property
+    def drivers(self) -> dict[str, DatabaseDriver]:
+        return self.conn_mgr.drivers
+
+    @property
+    def db_drivers(self) -> dict[DbKey, DatabaseDriver]:
+        return self.conn_mgr.db_drivers
+
+    @property
+    def server_databases(self) -> dict[str, list[str]]:
+        return self.conn_mgr.server_databases
+
+    @property
+    def profiles(self) -> dict[str, ConnectionProfile]:
+        return self.conn_mgr.profiles
+
+    @property
+    def catalogs(self) -> dict[DbKey, SchemaCatalog]:
+        return self.conn_mgr.catalogs
+
+    @property
+    def schema_objects(self) -> dict[DbKey, dict[str, list[TableObject]]]:
+        return self.conn_mgr.schema_objects
+
+    @schema_objects.setter
+    def schema_objects(self, value: dict[DbKey, dict[str, list[TableObject]]]) -> None:
+        self.conn_mgr.schema_objects = value
+
+    @property
+    def extended_objects(self) -> dict[DbKey, dict[str, list[SchemaObject]]]:
+        return self.conn_mgr.extended_objects
+
+    @extended_objects.setter
+    def extended_objects(self, value: dict[DbKey, dict[str, list[SchemaObject]]]) -> None:
+        self.conn_mgr.extended_objects = value
+
+    @property
+    def _opening_dbs(self) -> set[DbKey]:
+        return self.conn_mgr.opening_dbs
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -183,6 +206,27 @@ class CarinaApp(App[None]):
                             )
         yield Footer()
 
+    def notify(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        severity: str = "information",
+        timeout: float | None = None,
+        markup: bool = False,
+    ) -> None:
+        # Never parse Rich markup in dynamic DB errors, identifiers, or paths.
+        super().notify(
+            message,
+            title=title,
+            severity=severity,  # type: ignore[arg-type]
+            timeout=timeout,
+            markup=False,
+        )
+
+    def on_resize(self) -> None:
+        self.set_sidebar_width(self._sidebar_width, persist=False)
+
     @property
     def _workspace_tabs(self) -> TabbedContent:
         return self.query_one("#workspace-tabs", TabbedContent)
@@ -207,7 +251,7 @@ class CarinaApp(App[None]):
 
         for profile in list(self.profiles.values()):
             if profile.dialect == "sqlite":
-                if profile.file_path == ":memory:" or Path(profile.file_path).exists():
+                if profile.file_path == ":memory:" or Path(profile.file_path).expanduser().exists():
                     await self.connect_profile(profile, persist=False, refresh=False)
             elif profile.id in referenced_ids and profile.save_password:
                 pw = await asyncio.to_thread(self.store.load_password, profile)
@@ -273,6 +317,7 @@ class CarinaApp(App[None]):
 
     def on_unmount(self) -> None:
         self.save_workspace()
+        self._cancel_running_tabs()
         sessions = self._detach_tab_sessions()
         _close_unique_drivers(sessions)
         _close_unique_drivers([*self.drivers.values(), *self.db_drivers.values()])
@@ -361,54 +406,37 @@ class CarinaApp(App[None]):
         self.save_workspace()
 
     def _resolve_database(self, connection_id: str, database: str = "") -> str:
-        primary = self.drivers.get(connection_id)
-        if primary is None or not primary.supports_multi_database:
-            return ""
-        return database or primary.current_database()
+        return self.conn_mgr.resolve_database(connection_id, database)
 
     def _get_driver(self, connection_id: str, database: str = "") -> DatabaseDriver | None:
-        primary = self.drivers.get(connection_id)
-        if primary is None:
-            return None
-        if not primary.supports_multi_database:
-            return primary
-        self.db_drivers.setdefault((connection_id, primary.current_database()), primary)
-        db = database or primary.current_database()
-        return self.db_drivers.get((connection_id, db))
+        return self.conn_mgr.get_driver(connection_id, database)
 
     def _pop_connection_state(self, connection_id: str) -> list[DatabaseDriver]:
-        old_drivers: list[DatabaseDriver] = []
-        primary = self.drivers.pop(connection_id, None)
-        if primary is not None:
-            old_drivers.append(primary)
-        for key in [k for k in self.db_drivers if k[0] == connection_id]:
-            old_drivers.append(self.db_drivers.pop(key))
-        for key in [k for k in self.catalogs if k[0] == connection_id]:
-            self.catalogs.pop(key, None)
-        for key in [k for k in self.schema_objects if k[0] == connection_id]:
-            self.schema_objects.pop(key, None)
-        for key in [k for k in self.extended_objects if k[0] == connection_id]:
-            self.extended_objects.pop(key, None)
-        self.server_databases.pop(connection_id, None)
-        return old_drivers
+        return self.conn_mgr.pop_connection_state(connection_id)
 
-    def _matching_query_tabs(
-        self,
-        connection_id: str | None = None,
-        database: str | None = None,
-    ) -> list[QueryTabPane]:
+    def _iter_workspace_panes(self) -> list[tuple[str, Widget]]:
         try:
             tabs = self._workspace_tabs
         except Exception:
             return []
-        matched: list[QueryTabPane] = []
-        for pane_id in self._tab_order:
+        panes: list[tuple[str, Widget]] = []
+        for pane_id in list(self._tab_order):
             if pane_id == "welcome-tab":
                 continue
             try:
                 pane = tabs.get_pane(pane_id)
             except Exception:
                 continue
+            panes.append((pane_id, pane))
+        return panes
+
+    def _matching_query_tabs(
+        self,
+        connection_id: str | None = None,
+        database: str | None = None,
+    ) -> list[QueryTabPane]:
+        matched: list[QueryTabPane] = []
+        for _, pane in self._iter_workspace_panes():
             if not isinstance(pane, QueryTabPane):
                 continue
             if connection_id is not None and pane.connection_id != connection_id:
@@ -501,6 +529,75 @@ class CarinaApp(App[None]):
             if not ok:
                 return
         on_proceed()
+
+    def _cancel_running_tabs(
+        self,
+        connection_id: str | None = None,
+        database: str | None = None,
+    ) -> None:
+        try:
+            tabs = self._workspace_tabs
+        except Exception:
+            return
+        for pane_id in list(self._tab_order):
+            if pane_id == "welcome-tab":
+                continue
+            try:
+                pane = tabs.get_pane(pane_id)
+            except Exception:
+                continue
+            if not isinstance(pane, QueryTabPane):
+                continue
+            if connection_id is not None and pane.connection_id != connection_id:
+                continue
+            if database is not None and pane.database != database:
+                continue
+            if pane._query_running:
+                target_drv = pane._active_exec_driver or pane.driver
+                target_drv.cancel_query()
+
+    def _staged_table_tabs(
+        self,
+        connection_id: str | None = None,
+        database: str | None = None,
+    ) -> list[TableTabPane]:
+        staged: list[TableTabPane] = []
+        for _, pane in self._iter_workspace_panes():
+            if not isinstance(pane, TableTabPane) or not pane.has_staged_changes():
+                continue
+            if connection_id is not None and pane.connection_id != connection_id:
+                continue
+            if database is not None and pane.database != database:
+                continue
+            staged.append(pane)
+        return staged
+
+    def _guard_staged_tabs(
+        self,
+        staged: list[TableTabPane],
+        *,
+        action_label: str,
+        on_proceed: Callable[[], None],
+    ) -> None:
+        if not staged:
+            on_proceed()
+            return
+        names = ", ".join(p.table_name for p in staged[:3])
+        if len(staged) > 3:
+            names += f" (+{len(staged) - 3})"
+
+        def _on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                on_proceed()
+
+        self.push_screen(
+            ConfirmSqlModal(
+                "Unsaved Changes",
+                f"Discard staged edits in {names} and {action_label.lower()}?",
+                confirm_label=f"Discard & {action_label}",
+            ),
+            _on_confirm,
+        )
 
     async def _close_tabs_matching(
         self,
@@ -621,13 +718,14 @@ class CarinaApp(App[None]):
             self.notify(f"Connection failed: {exc}", severity="error")
             return False
 
+        self._cancel_running_tabs(profile.id)
+        await self._close_tabs_matching(profile.id)
         old_sessions = self._detach_tab_sessions(profile.id)
         if old_sessions:
             await asyncio.to_thread(_close_unique_drivers, old_sessions)
         old_drivers = self._pop_connection_state(profile.id)
         if old_drivers:
             await asyncio.to_thread(_close_unique_drivers, old_drivers)
-            await self._close_tabs_matching(profile.id)
 
         self.drivers[profile.id] = driver
         if driver.supports_multi_database:
@@ -682,15 +780,17 @@ class CarinaApp(App[None]):
             if result is None:
                 return
             password, save_to_keyring, ssh_pw, save_ssh = result
-            profile.password = password
-            if save_to_keyring:
-                profile.save_password = True
-            if ssh_pw:
-                profile.ssh_passphrase = ssh_pw
-            if save_ssh:
-                profile.save_ssh_passphrase = True
+            from dataclasses import replace
+
+            candidate = replace(
+                profile,
+                password=password,
+                save_password=profile.save_password or save_to_keyring,
+                ssh_passphrase=ssh_pw or profile.ssh_passphrase,
+                save_ssh_passphrase=profile.save_ssh_passphrase or save_ssh,
+            )
             self.run_worker(
-                self.connect_profile(profile, persist=save_to_keyring or save_ssh),
+                self.connect_profile(candidate, persist=save_to_keyring or save_ssh),
                 exclusive=False,
             )
 
@@ -705,106 +805,20 @@ class CarinaApp(App[None]):
         driver: DatabaseDriver,
         schema_map: dict[str, list[TableObject]],
     ) -> None:
-        conn_id, _ = db_key
-        prev = self.catalogs.get(db_key)
-        tables: dict[str, list[str]] = {}
-        views: dict[str, list[str]] = {}
-        fk_refs: list[ForeignKeyRef] = []
-        seen_fks: set[tuple[str, str, str, str, str, str]] = set()
-        for schema_name, objects in schema_map.items():
-            try:
-                all_cols = await asyncio.to_thread(driver.list_all_columns, schema_name)
-            except DatabaseError:
-                all_cols = {}
-            try:
-                all_fks = await asyncio.to_thread(driver.list_all_foreign_keys, schema_name)
-            except DatabaseError:
-                all_fks = {}
-            for obj in objects:
-                target = tables if obj.object_type == "table" else views
-                if obj.name in all_cols:
-                    target[obj.name] = all_cols[obj.name]
-                elif prev is not None:
-                    prev_source = prev.tables if obj.object_type == "table" else prev.views
-                    target[obj.name] = list(prev_source.get(obj.name, []))
-                else:
-                    target[obj.name] = []
-            for table_name, fks in all_fks.items():
-                for fk in fks:
-                    if not fk.ref_column:
-                        continue
-                    ref_schema = fk.ref_schema or schema_name
-                    fk_key = (
-                        schema_name,
-                        table_name,
-                        fk.column,
-                        ref_schema,
-                        fk.ref_table,
-                        fk.ref_column,
-                    )
-                    if fk_key in seen_fks:
-                        continue
-                    seen_fks.add(fk_key)
-                    fk_refs.append(
-                        ForeignKeyRef(
-                            table=table_name,
-                            column=fk.column,
-                            ref_table=fk.ref_table,
-                            ref_column=fk.ref_column,
-                            schema=schema_name,
-                            ref_schema=ref_schema,
-                        )
-                    )
-        still_active = conn_id in self.drivers and (
-            not driver.supports_multi_database or db_key in self.db_drivers
-        )
-        if still_active:
-            self.catalogs[db_key] = SchemaCatalog(
-                tables=tables,
-                views=views,
-                schemas=list(schema_map.keys()),
-                foreign_keys=fk_refs,
-            )
+        await self.conn_mgr.load_catalog_columns(db_key, driver, schema_map)
 
     def _seed_catalog(
         self,
         db_key: DbKey,
         schema_map: dict[str, list[TableObject]],
     ) -> None:
-        prev = self.catalogs.get(db_key)
-        self.catalogs[db_key] = SchemaCatalog(
-            tables={
-                o.name: (prev.tables.get(o.name, []) if prev else [])
-                for objs in schema_map.values()
-                for o in objs
-                if o.object_type == "table"
-            },
-            views={
-                o.name: (prev.views.get(o.name, []) if prev else [])
-                for objs in schema_map.values()
-                for o in objs
-                if o.object_type == "view"
-            },
-            schemas=list(schema_map.keys()),
-            foreign_keys=list(prev.foreign_keys) if prev else [],
-        )
+        self.conn_mgr.seed_catalog(db_key, schema_map)
 
     async def _introspect_driver(
         self,
         driver: DatabaseDriver,
     ) -> tuple[dict[str, list[TableObject]], dict[str, list[SchemaObject]]]:
-        schema_names = await asyncio.to_thread(driver.list_schemas)
-        schema_map: dict[str, list[TableObject]] = {}
-        ext_map: dict[str, list[SchemaObject]] = {}
-        for schema_name in schema_names:
-            objs = await asyncio.to_thread(driver.list_objects, schema_name)
-            schema_map[schema_name] = objs
-            try:
-                ext_objs = await asyncio.to_thread(driver.list_extended_objects, schema_name)
-            except DatabaseError:
-                ext_objs = []
-            ext_map[schema_name] = ext_objs
-        return schema_map, ext_map
+        return await self.conn_mgr.introspect_driver(driver)
 
     async def refresh_sidebar(self, *, focus_key: NodeKey | None = None) -> None:
         snapshots: list[SchemaSnapshot] = []
@@ -822,27 +836,22 @@ class CarinaApp(App[None]):
                         (key, drv) for key, drv in list(self.db_drivers.items()) if key[0] == conn_id
                     ]
                     if databases:
-                        valid_dbs = set(databases)
-                        kept_entries: list[tuple[DbKey, DatabaseDriver]] = []
-                        for key, drv in open_entries:
-                            if key[1] in valid_dbs or len(open_entries) == 1:
-                                kept_entries.append((key, drv))
-                            else:
+                        kept_entries, removed_entries = self.conn_mgr.partition_missing_databases(
+                            conn_id, open_entries, databases
+                        )
+                        if removed_entries:
+                            for key, _ in removed_entries:
+                                self._cancel_running_tabs(conn_id, database=key[1])
+                                await self._close_tabs_matching(conn_id, database=key[1])
+                                old_sessions = self._detach_tab_sessions(conn_id, database=key[1])
+                                if old_sessions:
+                                    await asyncio.to_thread(close_unique_drivers, old_sessions)
                                 self.db_drivers.pop(key, None)
                                 self.catalogs.pop(key, None)
-                                replacement = (
-                                    kept_entries[0][1]
-                                    if kept_entries
-                                    else next(
-                                        (d for _, d in open_entries if d is not drv),
-                                        None,
-                                    )
-                                )
-                                if replacement is not None:
-                                    replacement.adopt_tunnel(drv)
-                                if self.drivers.get(conn_id) is drv and replacement is not None:
-                                    self.drivers[conn_id] = replacement
-                                await asyncio.to_thread(_close_unique_drivers, [drv])
+                            await asyncio.to_thread(
+                                close_unique_drivers,
+                                [drv for _, drv in removed_entries],
+                            )
                         open_entries = kept_entries
 
                     open_entries.sort(key=lambda item: item[0][1])
@@ -974,19 +983,20 @@ class CarinaApp(App[None]):
             else sanitize_dom_id("tbl", connection_id, schema, table_name)
         )
         tabs = self._workspace_tabs
-        if pane_id in self._tab_order:
-            tabs.active = pane_id
-            try:
-                existing = tabs.get_pane(pane_id)
-            except Exception:
-                existing = None
-            if isinstance(existing, TableTabPane):
-                if force_filter:
-                    existing.request_apply_filter(where_clause)
-                elif subtab_index is not None:
-                    existing.select_subtab(subtab_index)
-            if focus and not force_filter and subtab_index is None:
-                self.call_after_refresh(self._focus_active_pane)
+        if pane_id in self._tab_order or pane_id in self._opening_tabs:
+            if pane_id in self._tab_order:
+                tabs.active = pane_id
+                try:
+                    existing = tabs.get_pane(pane_id)
+                except Exception:
+                    existing = None
+                if isinstance(existing, TableTabPane):
+                    if force_filter:
+                        existing.request_apply_filter(where_clause)
+                    elif subtab_index is not None:
+                        existing.select_subtab(subtab_index)
+                if focus and not force_filter and subtab_index is None:
+                    self.call_after_refresh(self._focus_active_pane)
             return pane_id
 
         if driver.supports_multi_database and db:
@@ -1012,14 +1022,19 @@ class CarinaApp(App[None]):
             sort_dir=sort_dir,
             page=page,
             initial_subtab=subtab_index or 0,
+            focus_on_mount=focus,
             on_state_changed=self.save_workspace,
             on_open_table=self._handle_table_fk_open,
         )
-        await tabs.add_pane(pane)
-        self._tab_order.append(pane_id)
-        tabs.active = pane_id
+        self._opening_tabs.add(pane_id)
+        try:
+            await tabs.add_pane(pane)
+            self._tab_order.append(pane_id)
+        finally:
+            self._opening_tabs.discard(pane_id)
         if focus:
-            self.call_after_refresh(pane.focus_primary)
+            tabs.active = pane_id
+            pane.call_after_refresh(pane.focus_primary)
         if save:
             self.save_workspace()
         return pane_id
@@ -1070,9 +1085,9 @@ class CarinaApp(App[None]):
         tabs = self._workspace_tabs
         await tabs.add_pane(pane)
         self._tab_order.append(pane_id)
-        tabs.active = pane_id
         if focus:
-            self.call_after_refresh(pane.focus_primary)
+            tabs.active = pane_id
+            pane.call_after_refresh(pane.focus_primary)
         if save:
             self.save_workspace()
         return pane_id
@@ -1109,14 +1124,14 @@ class CarinaApp(App[None]):
         )
 
     async def _rebind_query_tab_database(self, pane: QueryTabPane, target_db: str) -> None:
-        was_manual = pane.is_manual_mode()
-        old_session = pane.take_session_driver()
-        if old_session is not None:
-            await asyncio.to_thread(_close_unique_drivers, [old_session])
         driver = await self.ensure_database_driver(pane.connection_id, target_db)
         if driver is None:
             pane._sync_transaction_ui()
             return
+        was_manual = pane.is_manual_mode()
+        old_session = pane.take_session_driver()
+        if old_session is not None:
+            await asyncio.to_thread(_close_unique_drivers, [old_session])
         new_session: DatabaseDriver | None = None
         if was_manual:
             try:
@@ -1217,11 +1232,18 @@ class CarinaApp(App[None]):
         await self._remove_tab_by_id(active_id)
 
     async def action_quit(self) -> None:
-        pending = self._pending_txn_tabs()
-        if not pending:
-            self.exit()
-            return
-        self._guard_pending_transactions(pending, action_label="Quit", on_proceed=self.exit)
+        def _after_staged() -> None:
+            pending = self._pending_txn_tabs()
+            if not pending:
+                self.exit()
+                return
+            self._guard_pending_transactions(pending, action_label="Quit", on_proceed=self.exit)
+
+        self._guard_staged_tabs(
+            self._staged_table_tabs(),
+            action_label="Quit",
+            on_proceed=_after_staged,
+        )
 
     def action_new_connection(self) -> None:
         def _on_saved(profile: ConnectionProfile | None) -> None:
@@ -1253,17 +1275,25 @@ class CarinaApp(App[None]):
         def _on_saved(updated: ConnectionProfile | None) -> None:
             if updated is None:
                 return
-            pending = self._pending_txn_tabs(profile.id)
-            if pending:
-                self._guard_pending_transactions(
-                    pending,
-                    action_label="Reconnect",
-                    on_proceed=lambda: self.run_worker(
-                        self.connect_profile(updated, persist=True), exclusive=False
-                    ),
-                )
-                return
-            self.run_worker(self.connect_profile(updated, persist=True), exclusive=False)
+
+            def _do_reconnect() -> None:
+                pending = self._pending_txn_tabs(profile.id)
+                if pending:
+                    self._guard_pending_transactions(
+                        pending,
+                        action_label="Reconnect",
+                        on_proceed=lambda: self.run_worker(
+                            self.connect_profile(updated, persist=True), exclusive=False
+                        ),
+                    )
+                    return
+                self.run_worker(self.connect_profile(updated, persist=True), exclusive=False)
+
+            self._guard_staged_tabs(
+                self._staged_table_tabs(profile.id),
+                action_label="Reconnect",
+                on_proceed=_do_reconnect,
+            )
 
         self.push_screen(
             ConnectionModal(
@@ -1316,7 +1346,7 @@ class CarinaApp(App[None]):
         next_region = regions[(current_idx + 1) % len(regions)]
         next_region.focus()
 
-    def action_prev_tab(self) -> None:
+    def _cycle_tab(self, delta: int) -> None:
         if len(self._tab_order) <= 1:
             return
         tabs = self._workspace_tabs
@@ -1324,19 +1354,14 @@ class CarinaApp(App[None]):
             idx = self._tab_order.index(tabs.active)
         except ValueError:
             idx = 0
-        tabs.active = self._tab_order[(idx - 1) % len(self._tab_order)]
+        tabs.active = self._tab_order[(idx + delta) % len(self._tab_order)]
         self.call_after_refresh(self._focus_active_pane)
 
+    def action_prev_tab(self) -> None:
+        self._cycle_tab(-1)
+
     def action_next_tab(self) -> None:
-        if len(self._tab_order) <= 1:
-            return
-        tabs = self._workspace_tabs
-        try:
-            idx = self._tab_order.index(tabs.active)
-        except ValueError:
-            idx = 0
-        tabs.active = self._tab_order[(idx + 1) % len(self._tab_order)]
-        self.call_after_refresh(self._focus_active_pane)
+        self._cycle_tab(1)
 
     def action_switch_tab_index(self, index: int) -> None:
         if 0 <= index < len(self._tab_order):
@@ -1368,30 +1393,45 @@ class CarinaApp(App[None]):
         if len(open_keys) <= 1:
             self.request_disconnect_connection(connection_id)
             return
-        pending = self._pending_txn_tabs(connection_id, database=database)
-        if pending:
-            self._guard_pending_transactions(
-                pending,
-                action_label="Disconnect",
-                on_proceed=lambda: self.run_worker(
-                    self.disconnect_database(connection_id, database), exclusive=False
-                ),
-            )
-            return
-        self.run_worker(self.disconnect_database(connection_id, database), exclusive=False)
+
+        def _do_disconnect() -> None:
+            pending = self._pending_txn_tabs(connection_id, database=database)
+            if pending:
+                self._guard_pending_transactions(
+                    pending,
+                    action_label="Disconnect",
+                    on_proceed=lambda: self.run_worker(
+                        self.disconnect_database(connection_id, database), exclusive=False
+                    ),
+                )
+                return
+            self.run_worker(self.disconnect_database(connection_id, database), exclusive=False)
+
+        self._guard_staged_tabs(
+            self._staged_table_tabs(connection_id, database=database),
+            action_label="Disconnect",
+            on_proceed=_do_disconnect,
+        )
 
     def request_disconnect_connection(self, connection_id: str) -> None:
-        pending = self._pending_txn_tabs(connection_id)
-        if pending:
-            self._guard_pending_transactions(
-                pending,
-                action_label="Disconnect",
-                on_proceed=lambda: self.run_worker(
-                    self.disconnect_connection(connection_id), exclusive=False
-                ),
-            )
-            return
-        self.run_worker(self.disconnect_connection(connection_id), exclusive=False)
+        def _do_disconnect() -> None:
+            pending = self._pending_txn_tabs(connection_id)
+            if pending:
+                self._guard_pending_transactions(
+                    pending,
+                    action_label="Disconnect",
+                    on_proceed=lambda: self.run_worker(
+                        self.disconnect_connection(connection_id), exclusive=False
+                    ),
+                )
+                return
+            self.run_worker(self.disconnect_connection(connection_id), exclusive=False)
+
+        self._guard_staged_tabs(
+            self._staged_table_tabs(connection_id),
+            action_label="Disconnect",
+            on_proceed=_do_disconnect,
+        )
 
     async def disconnect_database(self, connection_id: str, database: str) -> None:
         open_keys = [k for k in self.db_drivers if k[0] == connection_id]
@@ -1401,22 +1441,15 @@ class CarinaApp(App[None]):
         key = (connection_id, database)
         if key not in self.db_drivers:
             return
+        self._cancel_running_tabs(connection_id, database=database)
+        await self._close_tabs_matching(connection_id, database=database)
         old_sessions = self._detach_tab_sessions(connection_id, database=database)
         if old_sessions:
             await asyncio.to_thread(_close_unique_drivers, old_sessions)
-        drv = self.db_drivers.pop(key, None)
+        drv = self.conn_mgr.adopt_and_remove_database(connection_id, database)
         if drv is None:
             return
-        if self.drivers.get(connection_id) is drv:
-            remaining = [v for k, v in self.db_drivers.items() if k[0] == connection_id]
-            if remaining:
-                remaining[0].adopt_tunnel(drv)
-                self.drivers[connection_id] = remaining[0]
-        await asyncio.to_thread(_close_unique_drivers, [drv])
-        self.catalogs.pop(key, None)
-        self.schema_objects.pop(key, None)
-        self.extended_objects.pop(key, None)
-        await self._close_tabs_matching(connection_id, database=database)
+        await asyncio.to_thread(close_unique_drivers, [drv])
         await self.refresh_sidebar(focus_key=("database", connection_id, database, "", database))
         self.save_workspace()
         profile = self.profiles.get(connection_id)
@@ -1424,16 +1457,20 @@ class CarinaApp(App[None]):
             self.notify(f"Disconnected: {profile.name}/{database}")
 
     async def disconnect_connection(self, connection_id: str) -> None:
+        self._cancel_running_tabs(connection_id)
+        await self._close_tabs_matching(connection_id)
         old_sessions = self._detach_tab_sessions(connection_id)
         if old_sessions:
             await asyncio.to_thread(_close_unique_drivers, old_sessions)
         old_drivers = self._pop_connection_state(connection_id)
         if old_drivers:
             await asyncio.to_thread(_close_unique_drivers, old_drivers)
-        await self._close_tabs_matching(connection_id)
+        profile = self.profiles.get(connection_id)
+        if profile is not None:
+            profile.password = ""
+            profile.ssh_passphrase = ""
         await self.refresh_sidebar()
         self.save_workspace()
-        profile = self.profiles.get(connection_id)
         if profile is not None:
             self.notify(f"Disconnected: {profile.name}")
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -17,7 +20,11 @@ from carinasql.db.base import (
     TableObject,
     TransactionState,
 )
-from carinasql.sql_utils import build_cancel_session_statement, qualify_table, quote_ident
+from carinasql.sql_ddl import build_cancel_session_statement
+from carinasql.sql_script import strip_leading_comments
+from carinasql.sql_utils import qualify_table, quote_ident
+
+_STREAMABLE_START = frozenset({"SELECT", "WITH", "TABLE", "VALUES"})
 
 
 def _import_psycopg() -> Any:
@@ -193,68 +200,72 @@ class PostgresDriver(DatabaseDriver):
         return {str(r[0]) for r in cur.fetchall()}
 
     def list_schemas(self) -> list[str]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT schema_name FROM information_schema.schemata "
-                        "WHERE schema_name NOT IN ('pg_catalog', 'information_schema') "
-                        "AND schema_name NOT LIKE 'pg_toast%' "
-                        "AND schema_name NOT LIKE 'pg_temp_%' "
-                        "ORDER BY schema_name"
-                    )
-                    rows = [str(r[0]) for r in cur.fetchall()]
-                self._commit_after_select(conn)
-                return rows
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT schema_name FROM information_schema.schemata "
+                "WHERE schema_name NOT IN ('pg_catalog', 'information_schema') "
+                "AND schema_name NOT LIKE 'pg_toast%' "
+                "AND schema_name NOT LIKE 'pg_temp_%' "
+                "ORDER BY schema_name"
+            )
+            return [str(r[0]) for r in cur.fetchall()]
 
     def list_objects(self, schema: str) -> list[TableObject]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT table_name, table_type FROM information_schema.tables "
-                        "WHERE table_schema = %s "
-                        "ORDER BY table_type, table_name",
-                        (schema,),
-                    )
-                    objs = [
-                        TableObject(
-                            schema=schema,
-                            name=str(name),
-                            object_type="view" if "VIEW" in str(t_type).upper() else "table",
-                        )
-                        for name, t_type in cur.fetchall()
-                    ]
-                self._commit_after_select(conn)
-                return objs
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT table_name, table_type FROM information_schema.tables "
+                "WHERE table_schema = %s "
+                "ORDER BY table_type, table_name",
+                (schema,),
+            )
+            return [
+                TableObject(
+                    schema=schema,
+                    name=str(name),
+                    object_type="view" if "VIEW" in str(t_type).upper() else "table",
+                )
+                for name, t_type in cur.fetchall()
+            ]
 
     def list_all_columns(self, schema: str) -> dict[str, list[str]]:
-        with self._lock:
-            conn = self._require_conn()
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT table_name, column_name FROM information_schema.columns "
+                "WHERE table_schema = %s "
+                "ORDER BY table_name, ordinal_position",
+                (schema,),
+            )
+            result: dict[str, list[str]] = {}
+            for table_name, col_name in cur.fetchall():
+                result.setdefault(str(table_name), []).append(str(col_name))
+            return result
+
+    @contextmanager
+    def _stream_cursor(
+        self,
+        conn: Any,
+        *,
+        sql: str = "",
+        batch_size: int = 1000,
+    ) -> Iterator[Any]:
+        stripped = strip_leading_comments(sql, dialect=self.dialect)
+        first_word = stripped.split(None, 1)[0].upper() if stripped else ""
+        if first_word in _STREAMABLE_START:
             try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT table_name, column_name FROM information_schema.columns "
-                        "WHERE table_schema = %s "
-                        "ORDER BY table_name, ordinal_position",
-                        (schema,),
-                    )
-                    result: dict[str, list[str]] = {}
-                    for table_name, col_name in cur.fetchall():
-                        result.setdefault(str(table_name), []).append(str(col_name))
-                self._commit_after_select(conn)
-                return result
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+                cur = conn.cursor(name=f"carina_{uuid.uuid4().hex[:8]}")
+            except TypeError:
+                with self._cursor(conn) as fallback:
+                    yield fallback
+                return
+            try:
+                if hasattr(cur, "itersize"):
+                    cur.itersize = batch_size
+                yield cur
+            finally:
+                cur.close()
+            return
+        with self._cursor(conn) as cur:
+            yield cur
 
     def _query_foreign_keys(
         self,
@@ -262,153 +273,133 @@ class PostgresDriver(DatabaseDriver):
         table: str | None = None,
     ) -> dict[str, list[ForeignKeyInfo]]:
         sql = (
-            "SELECT tc.table_name, kcu.column_name, ccu.table_schema, "
-            "ccu.table_name, ccu.column_name, rc.update_rule, rc.delete_rule, "
-            "tc.constraint_name "
-            "FROM information_schema.table_constraints tc "
-            "JOIN information_schema.key_column_usage kcu "
-            "  ON tc.constraint_name = kcu.constraint_name "
-            "  AND tc.table_schema = kcu.table_schema "
-            "JOIN information_schema.referential_constraints rc "
-            "  ON tc.constraint_name = rc.constraint_name "
-            "  AND tc.table_schema = rc.constraint_schema "
-            "JOIN information_schema.constraint_column_usage ccu "
-            "  ON rc.unique_constraint_name = ccu.constraint_name "
-            "  AND rc.unique_constraint_schema = ccu.constraint_schema "
-            "WHERE tc.constraint_type = 'FOREIGN KEY' "
-            "  AND tc.table_schema = %s "
+            "SELECT src_tbl.relname, src_att.attname, ref_ns.nspname, "
+            "ref_tbl.relname, ref_att.attname, "
+            "CASE con.confupdtype "
+            "  WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' "
+            "  WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' "
+            "  WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END, "
+            "CASE con.confdeltype "
+            "  WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' "
+            "  WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' "
+            "  WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END, "
+            "con.conname "
+            "FROM pg_catalog.pg_constraint con "
+            "JOIN pg_catalog.pg_class src_tbl ON src_tbl.oid = con.conrelid "
+            "JOIN pg_catalog.pg_namespace src_ns ON src_ns.oid = src_tbl.relnamespace "
+            "JOIN pg_catalog.pg_class ref_tbl ON ref_tbl.oid = con.confrelid "
+            "JOIN pg_catalog.pg_namespace ref_ns ON ref_ns.oid = ref_tbl.relnamespace "
+            "JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS sk(attnum, ord) ON true "
+            "JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS rk(attnum, ord) "
+            "  ON rk.ord = sk.ord "
+            "JOIN pg_catalog.pg_attribute src_att "
+            "  ON src_att.attrelid = con.conrelid AND src_att.attnum = sk.attnum "
+            "JOIN pg_catalog.pg_attribute ref_att "
+            "  ON ref_att.attrelid = con.confrelid AND ref_att.attnum = rk.attnum "
+            "WHERE con.contype = 'f' "
+            "  AND src_ns.nspname = %s "
         )
         params: tuple[str, ...] = (schema,)
         if table is not None:
-            sql += "  AND tc.table_name = %s "
+            sql += "  AND src_tbl.relname = %s "
             params = (schema, table)
-        sql += "ORDER BY tc.table_name, kcu.ordinal_position"
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    result: dict[str, list[ForeignKeyInfo]] = {}
-                    for (
-                        tbl_name,
-                        col,
-                        ref_sch,
-                        ref_tbl,
-                        ref_col,
-                        on_upd,
-                        on_del,
-                        cname,
-                    ) in cur.fetchall():
-                        result.setdefault(str(tbl_name), []).append(
-                            ForeignKeyInfo(
-                                column=str(col),
-                                ref_table=str(ref_tbl),
-                                ref_column=str(ref_col),
-                                on_update=str(on_upd),
-                                on_delete=str(on_del),
-                                ref_schema=str(ref_sch),
-                                constraint_name=str(cname or ""),
-                            )
-                        )
-                self._commit_after_select(conn)
-                return result
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        sql += "ORDER BY src_tbl.relname, con.conname, sk.ord"
+        with self._locked_read() as cur:
+            cur.execute(sql, params)
+            result: dict[str, list[ForeignKeyInfo]] = {}
+            for (
+                tbl_name,
+                col,
+                ref_sch,
+                ref_tbl,
+                ref_col,
+                on_upd,
+                on_del,
+                cname,
+            ) in cur.fetchall():
+                result.setdefault(str(tbl_name), []).append(
+                    ForeignKeyInfo(
+                        column=str(col),
+                        ref_table=str(ref_tbl),
+                        ref_column=str(ref_col),
+                        on_update=str(on_upd),
+                        on_delete=str(on_del),
+                        ref_schema=str(ref_sch),
+                        constraint_name=str(cname or ""),
+                    )
+                )
+            return result
 
     def list_all_foreign_keys(self, schema: str) -> dict[str, list[ForeignKeyInfo]]:
         return self._query_foreign_keys(schema)
 
     def get_columns(self, schema: str, table: str) -> list[ColumnInfo]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT a.attname "
-                        "FROM pg_index i "
-                        "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
-                        "JOIN pg_class c ON c.oid = i.indrelid "
-                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                        "WHERE i.indisprimary AND n.nspname = %s AND c.relname = %s",
-                        (schema, table),
-                    )
-                    pk_cols = {str(r[0]) for r in cur.fetchall()}
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT a.attname "
+                "FROM pg_index i "
+                "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+                "JOIN pg_class c ON c.oid = i.indrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE i.indisprimary AND n.nspname = %s AND c.relname = %s",
+                (schema, table),
+            )
+            pk_cols = {str(r[0]) for r in cur.fetchall()}
 
-                    cur.execute(
-                        "SELECT column_name, data_type, is_nullable, column_default "
-                        "FROM information_schema.columns "
-                        "WHERE table_schema = %s AND table_name = %s "
-                        "ORDER BY ordinal_position",
-                        (schema, table),
-                    )
-                    cols = [
-                        ColumnInfo(
-                            name=str(name),
-                            data_type=str(dtype),
-                            nullable=str(nullable).upper() == "YES",
-                            default=None if default is None else str(default),
-                            is_primary_key=str(name) in pk_cols,
-                        )
-                        for name, dtype, nullable, default in cur.fetchall()
-                    ]
-                self._commit_after_select(conn)
-                return cols
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+            cur.execute(
+                "SELECT column_name, data_type, is_nullable, column_default "
+                "FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s "
+                "ORDER BY ordinal_position",
+                (schema, table),
+            )
+            return [
+                ColumnInfo(
+                    name=str(name),
+                    data_type=str(dtype),
+                    nullable=str(nullable).upper() == "YES",
+                    default=None if default is None else str(default),
+                    is_primary_key=str(name) in pk_cols,
+                )
+                for name, dtype, nullable, default in cur.fetchall()
+            ]
 
     def get_indexes(self, schema: str, table: str) -> list[IndexInfo]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT i.relname, ix.indisunique, "
-                        "ARRAY_AGG(a.attname ORDER BY array_position(ix.indkey::int2[], a.attnum)) "
-                        "FROM pg_class t "
-                        "JOIN pg_namespace n ON n.oid = t.relnamespace "
-                        "JOIN pg_index ix ON t.oid = ix.indrelid "
-                        "JOIN pg_class i ON i.oid = ix.indexrelid "
-                        "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) "
-                        "WHERE n.nspname = %s AND t.relname = %s "
-                        "GROUP BY i.relname, ix.indisunique "
-                        "ORDER BY i.relname",
-                        (schema, table),
-                    )
-                    idxs = [
-                        IndexInfo(
-                            name=str(name),
-                            unique=bool(is_unique),
-                            columns=[str(c) for c in (cols or [])],
-                        )
-                        for name, is_unique, cols in cur.fetchall()
-                    ]
-                self._commit_after_select(conn)
-                return idxs
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT i.relname, ix.indisunique, "
+                "ARRAY_AGG(a.attname ORDER BY array_position(ix.indkey::int2[], a.attnum)) "
+                "FROM pg_class t "
+                "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                "JOIN pg_index ix ON t.oid = ix.indrelid "
+                "JOIN pg_class i ON i.oid = ix.indexrelid "
+                "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) "
+                "WHERE n.nspname = %s AND t.relname = %s "
+                "GROUP BY i.relname, ix.indisunique "
+                "ORDER BY i.relname",
+                (schema, table),
+            )
+            return [
+                IndexInfo(
+                    name=str(name),
+                    unique=bool(is_unique),
+                    columns=[str(c) for c in (cols or [])],
+                )
+                for name, is_unique, cols in cur.fetchall()
+            ]
 
     def get_foreign_keys(self, schema: str, table: str) -> list[ForeignKeyInfo]:
         return self._query_foreign_keys(schema, table).get(table, [])
 
     def get_ddl(self, schema: str, table: str) -> str:
         qualified = qualify_table(schema, table, self.dialect)
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with self._cursor(conn) as cur:
-                    cur.execute(
-                        "SELECT definition FROM pg_views "
-                        "WHERE schemaname = %s AND viewname = %s",
-                        (schema, table),
-                    )
-                    view_row = cur.fetchone()
-                self._commit_after_select(conn)
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT definition FROM pg_views "
+                "WHERE schemaname = %s AND viewname = %s",
+                (schema, table),
+            )
+            view_row = cur.fetchone()
         if view_row and view_row[0]:
             definition = str(view_row[0]).strip().rstrip(";")
             return f"CREATE OR REPLACE VIEW {qualified} AS\n{definition};"
@@ -430,89 +421,83 @@ class PostgresDriver(DatabaseDriver):
         if pk_cols:
             lines.append(f"    PRIMARY KEY ({', '.join(pk_cols)})")
         for fk in fks:
+            ref_target = qualify_table(fk.ref_schema or None, fk.ref_table, self.dialect)
             lines.append(
                 f"    FOREIGN KEY ({quote_ident(fk.column, self.dialect)}) "
-                f"REFERENCES {quote_ident(fk.ref_table, self.dialect)}"
+                f"REFERENCES {ref_target}"
                 f"({quote_ident(fk.ref_column, self.dialect)}) "
                 f"ON UPDATE {fk.on_update} ON DELETE {fk.on_delete}"
             )
         return f"CREATE TABLE {qualified} (\n" + ",\n".join(lines) + "\n);"
 
     def list_extended_objects(self, schema: str) -> list[SchemaObject]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                objects: list[SchemaObject] = []
-                with self._cursor(conn) as cur:
-                    cur.execute(
-                        "SELECT matviewname FROM pg_matviews "
-                        "WHERE schemaname = %s ORDER BY matviewname",
-                        (schema,),
+        objects: list[SchemaObject] = []
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT matviewname FROM pg_matviews "
+                "WHERE schemaname = %s ORDER BY matviewname",
+                (schema,),
+            )
+            for (name,) in cur.fetchall():
+                objects.append(
+                    SchemaObject(
+                        schema=schema,
+                        name=str(name),
+                        object_type="materialized_view",
                     )
-                    for (name,) in cur.fetchall():
-                        objects.append(
-                            SchemaObject(
-                                schema=schema,
-                                name=str(name),
-                                object_type="materialized_view",
-                            )
-                        )
-                    cur.execute(
-                        "SELECT p.oid::text, p.proname, p.prokind, "
-                        "pg_get_function_identity_arguments(p.oid) "
-                        "FROM pg_proc p "
-                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
-                        "WHERE n.nspname = %s AND p.prokind IN ('f', 'p') "
-                        "ORDER BY p.prokind, p.proname, p.oid",
-                        (schema,),
+                )
+            cur.execute(
+                "SELECT p.oid::text, p.proname, p.prokind, "
+                "pg_get_function_identity_arguments(p.oid) "
+                "FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE n.nspname = %s AND p.prokind IN ('f', 'p') "
+                "ORDER BY p.prokind, p.proname, p.oid",
+                (schema,),
+            )
+            for oid, name, prokind, sig in cur.fetchall():
+                objects.append(
+                    SchemaObject(
+                        schema=schema,
+                        name=str(name),
+                        object_type="procedure" if str(prokind) == "p" else "function",
+                        signature=str(sig or ""),
+                        specific_name=str(oid),
                     )
-                    for oid, name, prokind, sig in cur.fetchall():
-                        objects.append(
-                            SchemaObject(
-                                schema=schema,
-                                name=str(name),
-                                object_type="procedure" if str(prokind) == "p" else "function",
-                                signature=str(sig or ""),
-                                specific_name=str(oid),
-                            )
-                        )
-                    cur.execute(
-                        "SELECT t.oid::text, t.tgname, c.relname "
-                        "FROM pg_trigger t "
-                        "JOIN pg_class c ON c.oid = t.tgrelid "
-                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                        "WHERE n.nspname = %s AND NOT t.tgisinternal "
-                        "ORDER BY t.tgname, c.relname",
-                        (schema,),
+                )
+            cur.execute(
+                "SELECT t.oid::text, t.tgname, c.relname "
+                "FROM pg_trigger t "
+                "JOIN pg_class c ON c.oid = t.tgrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND NOT t.tgisinternal "
+                "ORDER BY t.tgname, c.relname",
+                (schema,),
+            )
+            for oid, name, tbl_name in cur.fetchall():
+                objects.append(
+                    SchemaObject(
+                        schema=schema,
+                        name=str(name),
+                        object_type="trigger",
+                        table_name=str(tbl_name or ""),
+                        specific_name=str(oid),
                     )
-                    for oid, name, tbl_name in cur.fetchall():
-                        objects.append(
-                            SchemaObject(
-                                schema=schema,
-                                name=str(name),
-                                object_type="trigger",
-                                table_name=str(tbl_name or ""),
-                                specific_name=str(oid),
-                            )
-                        )
-                    cur.execute(
-                        "SELECT sequencename FROM pg_sequences "
-                        "WHERE schemaname = %s ORDER BY sequencename",
-                        (schema,),
+                )
+            cur.execute(
+                "SELECT sequencename FROM pg_sequences "
+                "WHERE schemaname = %s ORDER BY sequencename",
+                (schema,),
+            )
+            for (name,) in cur.fetchall():
+                objects.append(
+                    SchemaObject(
+                        schema=schema,
+                        name=str(name),
+                        object_type="sequence",
                     )
-                    for (name,) in cur.fetchall():
-                        objects.append(
-                            SchemaObject(
-                                schema=schema,
-                                name=str(name),
-                                object_type="sequence",
-                            )
-                        )
-                self._commit_after_select(conn)
-                return objects
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+                )
+        return objects
 
     def _ensure_semicolon(self, ddl: str) -> str:
         text = ddl.strip()
@@ -650,41 +635,33 @@ class PostgresDriver(DatabaseDriver):
                 raise DatabaseError(str(exc)) from exc
 
     def list_sessions(self) -> list[SessionInfo]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with self._cursor(conn) as cur:
-                    cur.execute(
-                        "SELECT pid, "
-                        "COALESCE(usename, ''), "
-                        "COALESCE(datname, ''), "
-                        "COALESCE(state, ''), "
-                        "COALESCE(date_trunc('second', clock_timestamp() - query_start)::text, ''), "
-                        "COALESCE(query, ''), "
-                        "COALESCE(client_addr::text, ''), "
-                        "(pid = pg_backend_pid()) "
-                        "FROM pg_stat_activity "
-                        "WHERE backend_type = 'client backend' "
-                        "ORDER BY (state = 'active') DESC, query_start ASC NULLS LAST, pid ASC"
-                    )
-                    sessions = [
-                        SessionInfo(
-                            pid=int(row[0]),
-                            user=str(row[1]),
-                            database=str(row[2]),
-                            state=str(row[3]),
-                            duration=str(row[4]),
-                            query=str(row[5]),
-                            client_addr=str(row[6]),
-                            is_current=bool(row[7]),
-                        )
-                        for row in cur.fetchall()
-                    ]
-                self._commit_after_select(conn)
-                return sessions
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT pid, "
+                "COALESCE(usename, ''), "
+                "COALESCE(datname, ''), "
+                "COALESCE(state, ''), "
+                "COALESCE(date_trunc('second', clock_timestamp() - query_start)::text, ''), "
+                "COALESCE(query, ''), "
+                "COALESCE(client_addr::text, ''), "
+                "(pid = pg_backend_pid()) "
+                "FROM pg_stat_activity "
+                "WHERE backend_type = 'client backend' "
+                "ORDER BY (state = 'active') DESC, query_start ASC NULLS LAST, pid ASC"
+            )
+            return [
+                SessionInfo(
+                    pid=int(row[0]),
+                    user=str(row[1]),
+                    database=str(row[2]),
+                    state=str(row[3]),
+                    duration=str(row[4]),
+                    query=str(row[5]),
+                    client_addr=str(row[6]),
+                    is_current=bool(row[7]),
+                )
+                for row in cur.fetchall()
+            ]
 
     def cancel_session(self, pid: int, *, terminate: bool = False) -> str:
         self._require_writable()

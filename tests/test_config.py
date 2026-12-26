@@ -7,30 +7,9 @@ import stat
 from pathlib import Path
 
 import pytest
+from tui_helpers import FakeSecretStore
 
-from carinasql.config import ConnectionProfile, ConnectionStore, SecretStore, profile_from_target
-
-
-class FakeSecretStore(SecretStore):
-    """In-memory keyring replacement for tests."""
-
-    def __init__(self, *, available: bool = True) -> None:
-        self.available = available
-        self.data: dict[str, str] = {}
-
-    def get_password(self, profile_id: str) -> str | None:
-        if not self.available:
-            return None
-        return self.data.get(profile_id)
-
-    def set_password(self, profile_id: str, password: str) -> bool:
-        if not self.available:
-            return False
-        self.data[profile_id] = password
-        return True
-
-    def delete_password(self, profile_id: str) -> None:
-        self.data.pop(profile_id, None)
+from carinasql.config import ConnectionProfile, ConnectionStore, profile_from_target
 
 
 def test_store_roundtrip_permissions_and_no_plaintext_password(tmp_path: Path) -> None:
@@ -285,3 +264,45 @@ def test_store_read_only_and_environment_roundtrip_and_fallback(tmp_path: Path) 
     assert by_id["leg"].environment == ""
     assert by_id["unk"].read_only is True
     assert by_id["unk"].environment == ""
+
+
+def test_security_profile_repr_port_sqlite_relative_url_and_atomic_write(tmp_path: Path) -> None:
+    import os
+
+    from carinasql.config import write_json_atomic
+
+    prof = ConnectionProfile(
+        name="secret-conn",
+        dialect="postgresql",
+        password="db-super-secret",
+        ssh_passphrase="ssh-super-secret",
+    )
+    rendered = repr(prof)
+    assert "db-super-secret" not in rendered
+    assert "ssh-super-secret" not in rendered
+
+    rel_sqlite = profile_from_target("sqlite://demo.db")
+    assert rel_sqlite.dialect == "sqlite"
+    assert rel_sqlite.file_path == "demo.db"
+
+    spaced_sqlite = profile_from_target("sqlite:///tmp/my%20data.db")
+    assert spaced_sqlite.file_path == "/tmp/my data.db"
+
+    loaded_bad_port = ConnectionProfile.from_dict(
+        {"name": "bad", "dialect": "postgresql", "port": "not-a-number"}
+    )
+    assert loaded_bad_port.port == 5432
+
+    private_dir = tmp_path / "secure"
+    target = private_dir / "data.json"
+    write_json_atomic(target, {"ok": True})
+    assert stat.S_IMODE(private_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    link_path = tmp_path / "link.json"
+    victim = tmp_path / "victim.json"
+    victim.write_text('{"keep": 1}', encoding="utf-8")
+    os.symlink(victim, link_path)
+    write_json_atomic(link_path, {"replaced": True})
+    assert json.loads(victim.read_text(encoding="utf-8")) == {"keep": 1}
+    assert not link_path.is_symlink()

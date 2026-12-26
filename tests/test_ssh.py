@@ -196,3 +196,84 @@ def test_ssh_tunnel_forwards_data_validates_keys_and_tears_down(tmp_path: Path) 
         with pytest.raises(OSError):
             with socket.create_connection((local_host, local_port), timeout=1.0):
                 pass
+
+
+def test_ssh_tunnel_clears_passphrase_and_handles_forward_timeout(tmp_path: Path, monkeypatch: Any) -> None:
+    with _LocalSshFixture(tmp_path) as fx:
+        # Successful start clears ssh_passphrase from memory
+        tunnel = SshTunnel(
+            ssh_host="127.0.0.1",
+            ssh_port=fx.ssh_port,
+            ssh_user="tester",
+            ssh_key_path=str(fx.client_key_path),
+            ssh_passphrase=fx.passphrase,
+            remote_host="127.0.0.1",
+            remote_port=fx.echo_port,
+            known_hosts=str(fx.known_hosts_path),
+        )
+        tunnel.start()
+        try:
+            assert tunnel.ssh_passphrase == ""
+            assert tunnel.is_running
+        finally:
+            tunnel.close()
+        assert not tunnel.is_running
+
+        # forward_local_port timeout cleans up connection and clears passphrase
+        class _TimeoutConn:
+            def __init__(self) -> None:
+                self.closed = False
+
+            async def forward_local_port(self, *args: Any, **kwargs: Any) -> Any:
+                raise TimeoutError("forward timed out")
+
+            def close(self) -> None:
+                self.closed = True
+
+            async def wait_closed(self) -> None:
+                return None
+
+            def is_closed(self) -> bool:
+                return self.closed
+
+        timeout_conn = _TimeoutConn()
+
+        async def _timeout_connect(*args: Any, **kwargs: Any) -> _TimeoutConn:
+            return timeout_conn
+
+        monkeypatch.setattr(asyncssh, "connect", _timeout_connect)
+        timeout_tunnel = SshTunnel(
+            ssh_host="127.0.0.1",
+            ssh_port=fx.ssh_port,
+            ssh_user="tester",
+            ssh_key_path=str(fx.client_key_path),
+            ssh_passphrase=fx.passphrase,
+            remote_host="127.0.0.1",
+            remote_port=fx.echo_port,
+            known_hosts=str(fx.known_hosts_path),
+        )
+        with pytest.raises(DatabaseError, match="SSH tunnel failed"):
+            timeout_tunnel.start()
+        assert timeout_conn.closed is True
+        assert not timeout_tunnel.is_running
+        assert timeout_tunnel.ssh_passphrase == ""
+
+        # CancelledError during connect cleans up and clears passphrase
+        async def _cancel_connect(*args: Any, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(asyncssh, "connect", _cancel_connect)
+        cancelled_tunnel = SshTunnel(
+            ssh_host="127.0.0.1",
+            ssh_port=fx.ssh_port,
+            ssh_user="tester",
+            ssh_key_path=str(fx.client_key_path),
+            ssh_passphrase=fx.passphrase,
+            remote_host="127.0.0.1",
+            remote_port=fx.echo_port,
+            known_hosts=str(fx.known_hosts_path),
+        )
+        with pytest.raises(DatabaseError, match="SSH tunnel failed"):
+            cancelled_tunnel.start()
+        assert not cancelled_tunnel.is_running
+        assert cancelled_tunnel.ssh_passphrase == ""

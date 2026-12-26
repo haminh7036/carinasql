@@ -83,3 +83,13 @@ def test_history_store_dedupe_cap_and_isolation(tmp_path: Path) -> None:
     store.record("c1", "SELECT 3")
     store.record("c1", "SELECT 4")
     assert store.list_for("c1") == ["SELECT 1", "SELECT 3", "SELECT 4"]
+
+
+def test_history_store_caps_oversized_entry(tmp_path: Path) -> None:
+    from carinasql.state import MAX_HISTORY_ENTRY_CHARS
+
+    store = HistoryStore(tmp_path / "history.json")
+    huge = "SELECT '" + ("x" * (MAX_HISTORY_ENTRY_CHARS + 500)) + "'"
+    store.record("c1", huge)
+    entries = store.list_for("c1")
+    assert entries == []

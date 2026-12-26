@@ -33,12 +33,12 @@ dependencies = [
     "tree-sitter>=0.25.0",
     "tree-sitter-sql>=0.3.11",
     "sqlglot>=25.0.0",
-    "asyncssh[bcrypt]>=2.14.0",
+    "asyncssh[bcrypt]>=2.24.2",
 ]
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2.0"]
-mysql = ["pymysql>=1.1.0"]
+mysql = ["pymysql>=1.1.1"]
 all = ["carinasql[postgres,mysql]"]
 dev = [
     "pytest>=8.0.0",

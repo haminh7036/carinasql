@@ -12,7 +12,8 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError, TokenError
 from sqlglot.tokens import Token, TokenType
 
-from carinasql.sql_utils import split_sql_statements, sqlglot_dialect_name
+from carinasql.sql_script import split_sql_statements
+from carinasql.sql_utils import sqlglot_dialect_name
 
 CompletionKind = Literal["keyword", "table", "view", "cte", "column", "schema", "join"]
 
@@ -201,9 +202,19 @@ class SchemaCatalog:
     views: dict[str, list[str]]
     schemas: list[str] = field(default_factory=list)
     foreign_keys: list[ForeignKeyRef] = field(default_factory=list)
+    schema_tables: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    schema_views: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
-    def canonical_name(self, name: str) -> str | None:
+    def canonical_name(self, name: str, schema: str = "") -> str | None:
         target = name.lower()
+        if schema:
+            s_low = schema.lower()
+            for mapping in (self.schema_tables, self.schema_views):
+                for s_name, objs in mapping.items():
+                    if s_name.lower() == s_low:
+                        for obj_name in objs:
+                            if obj_name.lower() == target:
+                                return obj_name
         for t in self.tables:
             if t.lower() == target:
                 return t
@@ -276,7 +287,13 @@ def _resolve_source_name(
     return None, False
 
 
-def _columns_for(catalog: SchemaCatalog, object_name: str) -> list[str]:
+def _columns_for(catalog: SchemaCatalog, object_name: str, schema: str = "") -> list[str]:
+    if schema:
+        s_low = schema.lower()
+        for mapping in (catalog.schema_tables, catalog.schema_views):
+            for s_name, objs in mapping.items():
+                if s_name.lower() == s_low and object_name in objs:
+                    return objs[object_name]
     if object_name in catalog.tables:
         return catalog.tables[object_name]
     if object_name in catalog.views:
@@ -288,6 +305,7 @@ def _columns_for_source(
     name: str,
     catalog: SchemaCatalog,
     ctx: _StatementContext,
+    schema: str = "",
 ) -> list[str]:
     cte_match = _canonical_cte(ctx.ctes, name)
     if cte_match is not None:
@@ -295,7 +313,7 @@ def _columns_for_source(
     derived = ctx.derived_columns.get(name.lower())
     if derived is not None:
         return derived
-    return _columns_for(catalog, name)
+    return _columns_for(catalog, name, schema)
 
 
 def _statement_slice(
@@ -419,7 +437,7 @@ def _extract_query_columns(
     except SqlglotError:
         return []
 
-    if isinstance(parsed, exp.Union):
+    while isinstance(parsed, exp.Union):
         parsed = parsed.this
     if not isinstance(parsed, exp.Select):
         return [c for c in getattr(parsed, "named_selects", []) if c and c != "*"]
@@ -517,12 +535,17 @@ def _analyze_statement(
     before_tokens: list[Token],
     catalog: SchemaCatalog,
     dialect: str,
+    *,
+    at_end: bool = False,
 ) -> _StatementContext:
     sg_name, sg_dialect = _sqlglot_dialect(dialect)
-    try:
-        tokens = sg_dialect.tokenize(stmt_sql)
-    except TokenError:
+    if at_end:
         tokens = before_tokens
+    else:
+        try:
+            tokens = sg_dialect.tokenize(stmt_sql)
+        except TokenError:
+            tokens = before_tokens
 
     ctes, header_indices = _parse_ctes(tokens, stmt_sql, catalog, sg_name)
     derived_columns: dict[str, list[str]] = {}
@@ -550,90 +573,103 @@ def _analyze_statement(
             depths.append(depth)
 
     n = len(tokens)
-    i = 0
-    while i < n:
-        if i in header_indices or tokens[i].token_type not in _SOURCE_CLAUSE_TYPES:
-            i += 1
-            continue
-        clause_type = tokens[i].token_type
-        clause_depth = depths[i]
-        i += 1
-        while i < n:
-            if tokens[i].token_type == TokenType.L_PAREN:
-                rp = _find_matching_rparen(tokens, i)
-                if rp is None:
-                    break
-                body_sql = stmt_sql[tokens[i].end + 1 : tokens[rp].start]
-                sub_cols = _extract_query_columns(body_sql, catalog, ctes, sg_name)
-                j = rp + 1
-                alias_name = ""
-                if j < n and tokens[j].text.upper() == "AS":
-                    j += 1
-                if j < n and _is_alias_token(tokens[j]):
-                    alias_name = tokens[j].text
-                    j += 1
-                if alias_name:
-                    derived_columns[alias_name.lower()] = sub_cols
-                    aliases[alias_name.lower()] = alias_name
-                    sources.append(
-                        _TableSource(
-                            canonical=alias_name,
-                            qualifier=alias_name,
-                            schema="",
-                            token_index=j - 1,
-                            paren_depth=clause_depth,
-                            is_derived=True,
-                        )
-                    )
-                i = j
-            elif _is_ident_token(tokens[i]):
-                schema_name = ""
-                raw_name = tokens[i].text
-                src_idx = i
-                j = i + 1
-                if (
-                    j + 1 < n
-                    and tokens[j].token_type == TokenType.DOT
-                    and _is_ident_token(tokens[j + 1])
-                ):
-                    schema_name = raw_name
-                    raw_name = tokens[j + 1].text
-                    src_idx = j + 1
-                    j += 2
-                alias_name = ""
-                if j < n and tokens[j].text.upper() == "AS":
-                    if j + 1 < n and _is_alias_token(tokens[j + 1]):
-                        alias_name = tokens[j + 1].text
-                        src_idx = j + 1
-                        j += 2
-                elif j < n and _is_alias_token(tokens[j]):
-                    alias_name = tokens[j].text
-                    src_idx = j
-                    j += 1
-
-                canonical, is_cte = _resolve_source_name(raw_name, catalog, ctes)
-                if canonical is not None:
-                    _add_ref(canonical)
-                    if alias_name:
-                        aliases[alias_name.lower()] = canonical
-                    sources.append(
-                        _TableSource(
-                            canonical=canonical,
-                            qualifier=alias_name or canonical,
-                            schema=schema_name,
-                            token_index=src_idx,
-                            paren_depth=clause_depth,
-                            is_cte=is_cte,
-                        )
-                    )
-                i = j
-            else:
-                break
-
-            if clause_type == TokenType.FROM and i < n and tokens[i].token_type == TokenType.COMMA:
+    def _scan_range(start_idx: int, end_idx: int) -> None:
+        i = start_idx
+        while i < end_idx:
+            if i in header_indices or tokens[i].token_type not in _SOURCE_CLAUSE_TYPES:
                 i += 1
                 continue
-            break
+            clause_type = tokens[i].token_type
+            clause_depth = depths[i]
+            i += 1
+            while i < end_idx:
+                if tokens[i].token_type == TokenType.L_PAREN:
+                    rp = _find_matching_rparen(tokens, i)
+                    if rp is None or rp >= end_idx:
+                        _scan_range(i + 1, end_idx)
+                        return
+                    _scan_range(i + 1, rp)
+                    body_sql = stmt_sql[tokens[i].end + 1 : tokens[rp].start]
+                    sub_cols = _extract_query_columns(body_sql, catalog, ctes, sg_name)
+                    j = rp + 1
+                    alias_name = ""
+                    if j < end_idx and tokens[j].text.upper() == "AS":
+                        j += 1
+                    if j < end_idx and _is_alias_token(tokens[j]):
+                        alias_name = tokens[j].text
+                        j += 1
+                    if alias_name:
+                        derived_columns[alias_name.lower()] = sub_cols
+                        aliases[alias_name.lower()] = alias_name
+                        sources.append(
+                            _TableSource(
+                                canonical=alias_name,
+                                qualifier=alias_name,
+                                schema="",
+                                token_index=j - 1,
+                                paren_depth=clause_depth,
+                                is_derived=True,
+                            )
+                        )
+                    i = j
+                elif _is_ident_token(tokens[i]):
+                    schema_name = ""
+                    raw_name = tokens[i].text
+                    src_idx = i
+                    j = i + 1
+                    if (
+                        j + 1 < end_idx
+                        and tokens[j].token_type == TokenType.DOT
+                        and _is_ident_token(tokens[j + 1])
+                    ):
+                        schema_name = raw_name
+                        raw_name = tokens[j + 1].text
+                        src_idx = j + 1
+                        j += 2
+                    alias_name = ""
+                    if j < end_idx and tokens[j].text.upper() == "AS":
+                        if j + 1 < end_idx and _is_alias_token(tokens[j + 1]):
+                            alias_name = tokens[j + 1].text
+                            src_idx = j + 1
+                            j += 2
+                    elif j < end_idx and _is_alias_token(tokens[j]):
+                        alias_name = tokens[j].text
+                        src_idx = j
+                        j += 1
+
+                    if schema_name:
+                        canonical = catalog.canonical_name(raw_name, schema=schema_name)
+                        is_cte = False
+                    else:
+                        canonical, is_cte = _resolve_source_name(raw_name, catalog, ctes)
+                    if canonical is not None:
+                        _add_ref(canonical)
+                        if alias_name:
+                            aliases[alias_name.lower()] = canonical
+                        sources.append(
+                            _TableSource(
+                                canonical=canonical,
+                                qualifier=alias_name or canonical,
+                                schema=schema_name,
+                                token_index=src_idx,
+                                paren_depth=clause_depth,
+                                is_cte=is_cte,
+                            )
+                        )
+                    i = j
+                else:
+                    break
+
+                if (
+                    clause_type == TokenType.FROM
+                    and i < end_idx
+                    and tokens[i].token_type == TokenType.COMMA
+                ):
+                    i += 1
+                    continue
+                break
+
+    _scan_range(0, n)
 
     return _StatementContext(
         ctes=ctes,
@@ -642,21 +678,6 @@ def _analyze_statement(
         referenced=referenced,
         sources=sources,
     )
-
-
-def extract_aliases(
-    sql: str,
-    catalog: SchemaCatalog,
-    *,
-    dialect: str = "sqlite",
-) -> dict[str, str]:
-    """Extract lowercase table/CTE/subquery alias -> canonical source name mappings."""
-    _, sg_dialect = _sqlglot_dialect(dialect)
-    try:
-        tokens = sg_dialect.tokenize(sql)
-    except TokenError:
-        tokens = []
-    return _analyze_statement(sql, tokens, catalog, dialect).aliases
 
 
 def _match_rank(label: str, prefix_lower: str, *, allow_substring: bool) -> int | None:
@@ -694,6 +715,7 @@ def _object_items(
     *,
     allow_substring: bool,
     ctes: dict[str, list[str]] | None = None,
+    schema: str = "",
 ) -> list[tuple[int, CompletionItem]]:
     out: list[tuple[int, CompletionItem]] = []
     if ctes:
@@ -701,11 +723,20 @@ def _object_items(
             rank = _match_rank(cte_name, prefix_lower, allow_substring=allow_substring)
             if rank is not None:
                 out.append((base_priority + rank, CompletionItem(cte_name, "cte")))
-    for name in catalog.tables:
+    tables = catalog.tables
+    views = catalog.views
+    if schema:
+        s_low = schema.lower()
+        s_tables = next((v for k, v in catalog.schema_tables.items() if k.lower() == s_low), None)
+        s_views = next((v for k, v in catalog.schema_views.items() if k.lower() == s_low), None)
+        if s_tables is not None or s_views is not None:
+            tables = s_tables or {}
+            views = s_views or {}
+    for name in tables:
         rank = _match_rank(name, prefix_lower, allow_substring=allow_substring)
         if rank is not None:
             out.append((base_priority + rank, CompletionItem(name, "table")))
-    for name in catalog.views:
+    for name in views:
         rank = _match_rank(name, prefix_lower, allow_substring=allow_substring)
         if rank is not None:
             out.append((base_priority + rank, CompletionItem(name, "view")))
@@ -865,6 +896,14 @@ def _extract_dot_context(
     return None
 
 
+def _resolve_qualifier_schema(qualifier: str, ctx: _StatementContext) -> str:
+    low = qualifier.lower()
+    for src in reversed(ctx.sources):
+        if src.qualifier.lower() == low or src.canonical.lower() == low:
+            return src.schema
+    return ""
+
+
 def _complete_dot_context(
     before_tokens: list[Token],
     dot_qual_idx: int,
@@ -883,11 +922,18 @@ def _complete_dot_context(
     if target is None:
         if any(s.lower() == qualifier.lower() for s in catalog.schemas):
             return replace_start, _dedupe_and_limit(
-                _object_items(catalog, prefix_lower, 0, allow_substring=explicit),
+                _object_items(
+                    catalog,
+                    prefix_lower,
+                    0,
+                    allow_substring=explicit,
+                    schema=qualifier,
+                ),
                 limit,
             )
         return replace_start, []
 
+    target_schema = _resolve_qualifier_schema(qualifier, ctx)
     scored: list[tuple[int, CompletionItem]] = []
     boosted_cols: set[str] = set()
     if dot_qual_idx >= 1 and before_tokens[dot_qual_idx - 1].token_type == TokenType.ON:
@@ -895,8 +941,17 @@ def _complete_dot_context(
         on_depth = _active_depth(before_tokens[:on_idx])
         joined, earlier = _join_sources_at(ctx.sources, on_idx, on_depth)
         if joined is not None:
+            qual_low = qualifier.lower()
             for j_col, other_q, other_col in _fk_pairs(joined, earlier, catalog):
-                label = f"{j_col} = {other_q}.{other_col}"
+                if qual_low in (joined.qualifier.lower(), joined.canonical.lower()):
+                    label = f"{j_col} = {other_q}.{other_col}"
+                elif qual_low == other_q.lower() or any(
+                    src.qualifier.lower() == other_q.lower() and src.canonical.lower() == qual_low
+                    for src in earlier
+                ):
+                    label = f"{other_col} = {joined.qualifier}.{j_col}"
+                else:
+                    continue
                 rank = _match_rank(label, prefix_lower, allow_substring=explicit)
                 if rank is not None:
                     scored.append((-1 + rank, CompletionItem(label, "join", detail="FK")))
@@ -913,7 +968,7 @@ def _complete_dot_context(
         if lhs_target is not None:
             boosted_cols = _matching_fk_columns(lhs_target, lhs_col, target, catalog)
 
-    for col in _columns_for_source(target, catalog, ctx):
+    for col in _columns_for_source(target, catalog, ctx, schema=target_schema):
         rank = _match_rank(col, prefix_lower, allow_substring=explicit)
         if rank is not None:
             prio = (-1 + rank) if col.lower() in boosted_cols else rank
@@ -1037,7 +1092,13 @@ def get_completions(
     if before_tokens is None:
         return clamped_col, []
 
-    ctx = _analyze_statement(stmt_sql, before_tokens, catalog, dialect)
+    ctx = _analyze_statement(
+        stmt_sql,
+        before_tokens,
+        catalog,
+        dialect,
+        at_end=(local_offset == len(stmt_sql)),
+    )
     local_len = len(before_cursor)
 
     dot = _extract_dot_context(before_tokens, local_len)

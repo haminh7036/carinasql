@@ -5,7 +5,6 @@ from __future__ import annotations
 from carinasql.sql_complete import (
     ForeignKeyRef,
     SchemaCatalog,
-    extract_aliases,
     get_completions,
     get_filter_completions,
 )
@@ -40,7 +39,6 @@ def test_from_context_prioritizes_tables_and_views() -> None:
 def test_dot_context_with_alias_and_table_name() -> None:
     catalog = _catalog()
     sql = "SELECT o. FROM orders o"
-    assert extract_aliases(sql, catalog) == {"o": "orders"}
 
     start, items = get_completions(sql, 0, len("SELECT o."), catalog)
     assert start == len("SELECT o.")
@@ -241,3 +239,45 @@ def test_join_on_fk_suggestions() -> None:
 
     # Empty ref_column FK entry must never produce broken predicates
     assert all("= ." not in i.label and ". =" not in i.label for i in items1 + items2 + items4)
+
+
+def test_self_join_multi_schema_derived_table_and_union_cte() -> None:
+    # Self-join / earlier alias dot completion resolves alias without self-mapping bug
+    cat = _catalog()
+    sql_on = "SELECT * FROM orders o JOIN customers c ON o."
+    _, items_on = get_completions(sql_on, 0, len(sql_on), cat, explicit=False)
+    labels_on = [i.label for i in items_on]
+    assert "customer_id" in labels_on
+    assert all(not lbl.startswith("o.") for lbl in labels_on)
+
+    # Multi-schema isolation via schema_tables
+    multi_cat = SchemaCatalog(
+        tables={"users": ["id"]},
+        views={},
+        schemas=["alpha", "beta"],
+        schema_tables={
+            "alpha": {"users": ["id", "alpha_col"]},
+            "beta": {"users": ["id", "beta_col"]},
+        },
+        schema_views={"alpha": {}, "beta": {}},
+    )
+    sql_alpha = "SELECT u. FROM alpha.users u"
+    _, items_alpha = get_completions(sql_alpha, 0, len("SELECT u."), multi_cat, explicit=True)
+    assert "alpha_col" in {i.label for i in items_alpha}
+    assert "beta_col" not in {i.label for i in items_alpha}
+
+    # Derived table subquery exposes projected columns on outer alias
+    sql_sub = "SELECT sub. FROM (SELECT id AS order_ref, total FROM orders) sub"
+    _, items_sub = get_completions(sql_sub, 0, len("SELECT sub."), cat, explicit=True)
+    assert "order_ref" in {i.label for i in items_sub}
+
+    # 3-way UNION CTE exposes projected columns from the leftmost SELECT
+    sql_union = (
+        "WITH all_ids AS ("
+        "SELECT id AS entity_id FROM customers "
+        "UNION SELECT id FROM orders "
+        "UNION SELECT id FROM order_items"
+        ") SELECT a. FROM all_ids a"
+    )
+    _, items_union = get_completions(sql_union, 0, len(sql_union) - len(" FROM all_ids a"), cat, explicit=True)
+    assert "entity_id" in {i.label for i in items_union}

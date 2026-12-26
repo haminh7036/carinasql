@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -18,7 +20,8 @@ from carinasql.db.base import (
     TableObject,
     TransactionState,
 )
-from carinasql.sql_utils import build_cancel_session_statement, qualify_table
+from carinasql.sql_ddl import build_cancel_session_statement
+from carinasql.sql_utils import qualify_table
 
 _MYSQL_SYSTEM_SCHEMAS = frozenset(
     {"information_schema", "mysql", "performance_schema", "sys"}
@@ -127,16 +130,51 @@ class MySQLDriver(DatabaseDriver):
         args = getattr(exc, "args", None)
         return super()._is_cancel_error(exc) or (bool(args) and args[0] in (1317, 3024, 1028))
 
+    @contextmanager
+    def _stream_cursor(
+        self,
+        conn: Any,
+        *,
+        sql: str = "",
+        batch_size: int = 1000,
+    ) -> Iterator[Any]:
+        try:
+            pymysql = _import_pymysql()
+            ss_cls = getattr(getattr(pymysql, "cursors", None), "SSCursor", None)
+        except DatabaseError:
+            ss_cls = None
+        if ss_cls is not None:
+            try:
+                cur = ss_cls(conn)
+            except Exception:
+                cur = None
+            if cur is not None:
+                try:
+                    yield cur
+                finally:
+                    cur.close()
+                return
+        with self._cursor(conn) as cur:
+            yield cur
+
     def cancel_query(self) -> bool:
         self._cancel_requested.set()
         tid = self._thread_id
         conn = self._conn
+        eff_host = self._effective_host
+        eff_port = self._effective_port
         if tid is None or conn is None or not bool(getattr(conn, "open", False)):
+            return False
+        if self.profile.uses_ssh_tunnel and eff_port <= 0:
             return False
         aux: Any = None
         try:
             pymysql = _import_pymysql()
             kwargs = self._connect_kwargs(include_database=False, connect_timeout=5)
+            if eff_host:
+                kwargs["host"] = eff_host
+            if eff_port > 0:
+                kwargs["port"] = eff_port
             kwargs["autocommit"] = True
             aux = pymysql.connect(**kwargs)
             with aux.cursor() as cur:
@@ -169,16 +207,9 @@ class MySQLDriver(DatabaseDriver):
         return {str(r[0]) for r in cur.fetchall()}
 
     def list_schemas(self) -> list[str]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute("SHOW DATABASES")
-                    raw = [str(r[0]) for r in cur.fetchall()]
-                self._commit_after_select(conn)
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute("SHOW DATABASES")
+            raw = [str(r[0]) for r in cur.fetchall()]
         return sorted(
             db
             for db in raw
@@ -186,65 +217,43 @@ class MySQLDriver(DatabaseDriver):
         )
 
     def connection_summary(self) -> str:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT CURRENT_USER(), DATABASE()")
-                    row = cur.fetchone()
-                self._commit_after_select(conn)
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute("SELECT CURRENT_USER(), DATABASE()")
+            row = cur.fetchone()
         user = str(row[0]) if row else ""
         db = str(row[1]) if row and row[1] else "server"
         schemas = self.list_schemas()
         return f"Connected: {db} as {user} ({len(schemas)} databases)"
 
     def list_objects(self, schema: str) -> list[TableObject]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES "
-                        "WHERE TABLE_SCHEMA = %s "
-                        "ORDER BY TABLE_TYPE, TABLE_NAME",
-                        (schema,),
-                    )
-                    objs = [
-                        TableObject(
-                            schema=schema,
-                            name=str(name),
-                            object_type="view" if "VIEW" in str(t_type).upper() else "table",
-                        )
-                        for name, t_type in cur.fetchall()
-                    ]
-                self._commit_after_select(conn)
-                return objs
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES "
+                "WHERE TABLE_SCHEMA = %s "
+                "ORDER BY TABLE_TYPE, TABLE_NAME",
+                (schema,),
+            )
+            return [
+                TableObject(
+                    schema=schema,
+                    name=str(name),
+                    object_type="view" if "VIEW" in str(t_type).upper() else "table",
+                )
+                for name, t_type in cur.fetchall()
+            ]
 
     def list_all_columns(self, schema: str) -> dict[str, list[str]]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
-                        "WHERE TABLE_SCHEMA = %s "
-                        "ORDER BY TABLE_NAME, ORDINAL_POSITION",
-                        (schema,),
-                    )
-                    result: dict[str, list[str]] = {}
-                    for table_name, col_name in cur.fetchall():
-                        result.setdefault(str(table_name), []).append(str(col_name))
-                self._commit_after_select(conn)
-                return result
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = %s "
+                "ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                (schema,),
+            )
+            result: dict[str, list[str]] = {}
+            for table_name, col_name in cur.fetchall():
+                result.setdefault(str(table_name), []).append(str(col_name))
+            return result
 
     def _query_foreign_keys(
         self,
@@ -268,163 +277,132 @@ class MySQLDriver(DatabaseDriver):
             sql += "  AND kcu.TABLE_NAME = %s "
             params = (schema, table)
         sql += "ORDER BY kcu.TABLE_NAME, kcu.ORDINAL_POSITION"
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    result: dict[str, list[ForeignKeyInfo]] = {}
-                    for (
-                        tbl_name,
-                        col,
-                        ref_sch,
-                        ref_tbl,
-                        ref_col,
-                        on_upd,
-                        on_del,
-                        cname,
-                    ) in cur.fetchall():
-                        result.setdefault(str(tbl_name), []).append(
-                            ForeignKeyInfo(
-                                column=str(col),
-                                ref_table=str(ref_tbl),
-                                ref_column=str(ref_col),
-                                on_update=str(on_upd or ""),
-                                on_delete=str(on_del or ""),
-                                ref_schema=str(ref_sch or ""),
-                                constraint_name=str(cname or ""),
-                            )
-                        )
-                self._commit_after_select(conn)
-                return result
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(sql, params)
+            result: dict[str, list[ForeignKeyInfo]] = {}
+            for (
+                tbl_name,
+                col,
+                ref_sch,
+                ref_tbl,
+                ref_col,
+                on_upd,
+                on_del,
+                cname,
+            ) in cur.fetchall():
+                result.setdefault(str(tbl_name), []).append(
+                    ForeignKeyInfo(
+                        column=str(col),
+                        ref_table=str(ref_tbl),
+                        ref_column=str(ref_col),
+                        on_update=str(on_upd or ""),
+                        on_delete=str(on_del or ""),
+                        ref_schema=str(ref_sch or ""),
+                        constraint_name=str(cname or ""),
+                    )
+                )
+            return result
 
     def list_all_foreign_keys(self, schema: str) -> dict[str, list[ForeignKeyInfo]]:
         return self._query_foreign_keys(schema)
 
     def get_columns(self, schema: str, table: str) -> list[ColumnInfo]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY "
-                        "FROM information_schema.COLUMNS "
-                        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s "
-                        "ORDER BY ORDINAL_POSITION",
-                        (schema, table),
-                    )
-                    cols = [
-                        ColumnInfo(
-                            name=str(name),
-                            data_type=str(ctype),
-                            nullable=str(nullable).upper() == "YES",
-                            default=None if default is None else str(default),
-                            is_primary_key=str(col_key).upper() == "PRI",
-                        )
-                        for name, ctype, nullable, default, col_key in cur.fetchall()
-                    ]
-                self._commit_after_select(conn)
-                return cols
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY "
+                "FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s "
+                "ORDER BY ORDINAL_POSITION",
+                (schema, table),
+            )
+            return [
+                ColumnInfo(
+                    name=str(name),
+                    data_type=str(ctype),
+                    nullable=str(nullable).upper() == "YES",
+                    default=None if default is None else str(default),
+                    is_primary_key=str(col_key).upper() == "PRI",
+                )
+                for name, ctype, nullable, default, col_key in cur.fetchall()
+            ]
 
     def get_indexes(self, schema: str, table: str) -> list[IndexInfo]:
-        with self._lock:
-            conn = self._require_conn()
-            qualified = qualify_table(schema, table, self.dialect)
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(f"SHOW INDEX FROM {qualified}")
-                    grouped: dict[str, tuple[bool, list[tuple[int, str]]]] = {}
-                    for row in cur.fetchall():
-                        non_unique = int(row[1])
-                        key_name = str(row[2])
-                        seq_in_index = int(row[3])
-                        col_name = str(row[4])
-                        if key_name not in grouped:
-                            grouped[key_name] = (non_unique == 0, [])
-                        grouped[key_name][1].append((seq_in_index, col_name))
-                    idxs = [
-                        IndexInfo(
-                            name=name,
-                            unique=is_unique,
-                            columns=[c for _, c in sorted(cols)],
-                        )
-                        for name, (is_unique, cols) in grouped.items()
-                    ]
-                self._commit_after_select(conn)
-                return idxs
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        qualified = qualify_table(schema, table, self.dialect)
+        with self._locked_read() as cur:
+            cur.execute(f"SHOW INDEX FROM {qualified}")
+            grouped: dict[str, tuple[bool, list[tuple[int, str]]]] = {}
+            for row in cur.fetchall():
+                non_unique = int(row[1])
+                key_name = str(row[2])
+                seq_in_index = int(row[3])
+                raw_col = row[4]
+                if raw_col is not None:
+                    col_name = str(raw_col)
+                elif len(row) > 13 and row[13]:
+                    col_name = str(row[13])
+                else:
+                    col_name = "<expr>"
+                if key_name not in grouped:
+                    grouped[key_name] = (non_unique == 0, [])
+                grouped[key_name][1].append((seq_in_index, col_name))
+            return [
+                IndexInfo(
+                    name=name,
+                    unique=is_unique,
+                    columns=[c for _, c in sorted(cols)],
+                )
+                for name, (is_unique, cols) in grouped.items()
+            ]
 
     def get_foreign_keys(self, schema: str, table: str) -> list[ForeignKeyInfo]:
         return self._query_foreign_keys(schema, table).get(table, [])
 
     def get_ddl(self, schema: str, table: str) -> str:
-        with self._lock:
-            conn = self._require_conn()
-            qualified = qualify_table(schema, table, self.dialect)
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(f"SHOW CREATE TABLE {qualified}")
-                    row = cur.fetchone()
-                self._commit_after_select(conn)
-                if not row or len(row) < 2:
-                    return f"-- No DDL available for {qualified}"
-                return str(row[1]).strip() + ";"
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        qualified = qualify_table(schema, table, self.dialect)
+        with self._locked_read() as cur:
+            cur.execute(f"SHOW CREATE TABLE {qualified}")
+            row = cur.fetchone()
+        if not row or len(row) < 2:
+            return f"-- No DDL available for {qualified}"
+        return str(row[1]).strip() + ";"
 
     def list_extended_objects(self, schema: str) -> list[SchemaObject]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                objects: list[SchemaObject] = []
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE "
-                        "FROM information_schema.TRIGGERS "
-                        "WHERE TRIGGER_SCHEMA = %s "
-                        "ORDER BY TRIGGER_NAME",
-                        (schema,),
+        objects: list[SchemaObject] = []
+        with self._locked_read() as cur:
+            cur.execute(
+                "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE "
+                "FROM information_schema.TRIGGERS "
+                "WHERE TRIGGER_SCHEMA = %s "
+                "ORDER BY TRIGGER_NAME",
+                (schema,),
+            )
+            for name, tbl_name in cur.fetchall():
+                objects.append(
+                    SchemaObject(
+                        schema=schema,
+                        name=str(name),
+                        object_type="trigger",
+                        table_name=str(tbl_name or ""),
                     )
-                    for name, tbl_name in cur.fetchall():
-                        objects.append(
-                            SchemaObject(
-                                schema=schema,
-                                name=str(name),
-                                object_type="trigger",
-                                table_name=str(tbl_name or ""),
-                            )
-                        )
-                    cur.execute(
-                        "SELECT ROUTINE_NAME, ROUTINE_TYPE "
-                        "FROM information_schema.ROUTINES "
-                        "WHERE ROUTINE_SCHEMA = %s "
-                        "AND ROUTINE_TYPE IN ('FUNCTION', 'PROCEDURE') "
-                        "ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
-                        (schema,),
+                )
+            cur.execute(
+                "SELECT ROUTINE_NAME, ROUTINE_TYPE "
+                "FROM information_schema.ROUTINES "
+                "WHERE ROUTINE_SCHEMA = %s "
+                "AND ROUTINE_TYPE IN ('FUNCTION', 'PROCEDURE') "
+                "ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
+                (schema,),
+            )
+            for name, rtype in cur.fetchall():
+                is_proc = str(rtype).upper() == "PROCEDURE"
+                objects.append(
+                    SchemaObject(
+                        schema=schema,
+                        name=str(name),
+                        object_type="procedure" if is_proc else "function",
                     )
-                    for name, rtype in cur.fetchall():
-                        is_proc = str(rtype).upper() == "PROCEDURE"
-                        objects.append(
-                            SchemaObject(
-                                schema=schema,
-                                name=str(name),
-                                object_type="procedure" if is_proc else "function",
-                            )
-                        )
-                self._commit_after_select(conn)
-                return objects
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+                )
+        return objects
 
     def get_object_ddl(self, obj: SchemaObject) -> str:
         kind_map = {
@@ -436,16 +414,9 @@ class MySQLDriver(DatabaseDriver):
         if kind is None:
             return super().get_object_ddl(obj)
         qualified = qualify_table(obj.schema, obj.name, self.dialect)
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(f"SHOW CREATE {kind} {qualified}")
-                    row = cur.fetchone()
-                self._commit_after_select(conn)
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            cur.execute(f"SHOW CREATE {kind} {qualified}")
+            row = cur.fetchone()
         if not row or len(row) < 3 or not row[2]:
             return (
                 f"-- DDL not accessible for {qualified} "
@@ -455,21 +426,14 @@ class MySQLDriver(DatabaseDriver):
         return text if text.endswith(";") else f"{text};"
 
     def list_sessions(self) -> list[SessionInfo]:
-        with self._lock:
-            conn = self._require_conn()
-            try:
-                current_tid = self._thread_id
-                with conn.cursor() as cur:
-                    if current_tid is None:
-                        cur.execute("SELECT CONNECTION_ID()")
-                        cid_row = cur.fetchone()
-                        current_tid = int(cid_row[0]) if cid_row and cid_row[0] is not None else None
-                    cur.execute("SHOW FULL PROCESSLIST")
-                    raw_rows = cur.fetchall()
-                self._commit_after_select(conn)
-            except Exception as exc:
-                self._rollback_quietly()
-                raise DatabaseError(str(exc)) from exc
+        with self._locked_read() as cur:
+            current_tid = self._thread_id
+            if current_tid is None:
+                cur.execute("SELECT CONNECTION_ID()")
+                cid_row = cur.fetchone()
+                current_tid = int(cid_row[0]) if cid_row and cid_row[0] is not None else None
+            cur.execute("SHOW FULL PROCESSLIST")
+            raw_rows = cur.fetchall()
 
         entries: list[tuple[bool, int, int, SessionInfo]] = []
         for row in raw_rows:

@@ -308,22 +308,6 @@ Sidebar > .sidebar--readonly {
     text-style: bold;
 }
 
-.env-dev {
-    color: $success;
-}
-
-.env-stg {
-    color: $warning;
-}
-
-.env-prod {
-    color: $danger;
-}
-
-.env-ro {
-    color: $warning;
-}
-
 .conn-env-badge.env-prod {
     background: $danger-bg;
     color: $danger;
@@ -371,6 +355,8 @@ Sidebar > .sidebar--readonly {
 #welcome-pane {
     padding: 2 4;
     height: 1fr;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
 }
 
 .welcome-title {
@@ -395,25 +381,29 @@ Sidebar > .sidebar--readonly {
     width: 1fr;
 }
 
-.table-subtabs > ContentTabs {
+.table-subtabs > ContentTabs,
+.td-tabs > ContentTabs {
     background: $surface;
     border-bottom: solid $border;
     height: 2;
 }
 
-.table-subtabs > ContentTabs Tab {
+.table-subtabs > ContentTabs Tab,
+.td-tabs > ContentTabs Tab {
     color: $text-muted;
     padding: 0 2;
     height: 2;
 }
 
-.table-subtabs > ContentTabs Tab.-active {
+.table-subtabs > ContentTabs Tab.-active,
+.td-tabs > ContentTabs Tab.-active {
     color: $text;
     background: $surface-elevated;
     text-style: bold;
 }
 
-.table-subtabs > ContentTabs Underline > .underline--bar {
+.table-subtabs > ContentTabs Underline > .underline--bar,
+.td-tabs > ContentTabs Underline > .underline--bar {
     color: $teal;
     background: $border;
 }
@@ -559,11 +549,46 @@ TableTabPane > .table--cell-deleted {
 .query-toolbar .btn-query-db.-style-default,
 .query-toolbar .btn-query-db.-style-flat {
     width: auto;
+    max-width: 1fr;
     min-width: 0;
     padding: 0;
     margin-right: 1;
     color: $accent;
     background: $surface-elevated;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
+}
+
+.env-dev,
+.query-conn-label.env-dev,
+.query-toolbar .btn-query-db.env-dev,
+.query-toolbar .btn-query-db.-style-default.env-dev,
+.query-toolbar .btn-query-db.-style-flat.env-dev {
+    color: $success;
+}
+
+.env-ro,
+.query-conn-label.env-ro,
+.query-toolbar .btn-query-db.env-ro,
+.query-toolbar .btn-query-db.-style-default.env-ro,
+.query-toolbar .btn-query-db.-style-flat.env-ro {
+    color: $warning;
+}
+
+.env-stg,
+.query-conn-label.env-stg,
+.query-toolbar .btn-query-db.env-stg,
+.query-toolbar .btn-query-db.-style-default.env-stg,
+.query-toolbar .btn-query-db.-style-flat.env-stg {
+    color: $warning;
+}
+
+.env-prod,
+.query-conn-label.env-prod,
+.query-toolbar .btn-query-db.env-prod,
+.query-toolbar .btn-query-db.-style-default.env-prod,
+.query-toolbar .btn-query-db.-style-flat.env-prod {
+    color: $danger;
 }
 
 .query-status {
@@ -878,7 +903,7 @@ ModalScreen {
     color: #f8fafc;
 }
 
-#history-list {
+.filter-list {
     height: 14;
     margin-top: 1;
     background: $bg;
@@ -887,31 +912,13 @@ ModalScreen {
     scrollbar-size: 1 1;
 }
 
-#history-list > .option-list--option-highlighted,
-#jump-list > .option-list--option-highlighted,
-#db-picker-list > .option-list--option-highlighted,
-#actions-list > .option-list--option-highlighted {
+.filter-list > .option-list--option-highlighted {
     background: $accent-soft;
     color: #f8fafc;
 }
 
-#jump-list,
-#db-picker-list {
-    height: 14;
-    margin-top: 1;
-    background: $bg;
-    border: round $border;
-    color: $text;
-    scrollbar-size: 1 1;
-}
-
 #actions-list {
     height: 10;
-    margin-top: 1;
-    background: $bg;
-    border: round $border;
-    color: $text;
-    scrollbar-size: 1 1;
 }
 
 #cell-detail-text {
@@ -1027,14 +1034,16 @@ ModalScreen {
     height: 1;
 }
 
-#csv-mapping-list Select > SelectCurrent {
+#csv-mapping-list Select > SelectCurrent,
+.td-compact-select > SelectCurrent {
     height: 1;
     border: none;
     padding: 0 1;
     background: $surface-elevated;
 }
 
-#csv-mapping-list Select:focus > SelectCurrent {
+#csv-mapping-list Select:focus > SelectCurrent,
+.td-compact-select:focus > SelectCurrent {
     border: none;
     background: $accent-soft;
 }
@@ -1095,29 +1104,6 @@ ModalScreen {
 .td-tabs {
     height: 13;
     width: 1fr;
-}
-
-.td-tabs > ContentTabs {
-    background: $surface;
-    border-bottom: solid $border;
-    height: 2;
-}
-
-.td-tabs > ContentTabs Tab {
-    color: $text-muted;
-    padding: 0 2;
-    height: 2;
-}
-
-.td-tabs > ContentTabs Tab.-active {
-    color: $text;
-    background: $surface-elevated;
-    text-style: bold;
-}
-
-.td-tabs > ContentTabs Underline > .underline--bar {
-    color: $teal;
-    background: $border;
 }
 
 .td-tabs TabPane {
@@ -1186,14 +1172,8 @@ ModalScreen {
     width: 20;
 }
 
-.td-w-default {
-    width: 1fr;
-}
-
-.td-w-cols {
-    width: 1fr;
-}
-
+.td-w-default,
+.td-w-cols,
 .td-w-fk {
     width: 1fr;
 }
@@ -1206,18 +1186,6 @@ ModalScreen {
     width: 1fr;
     height: 1;
     margin-right: 1;
-}
-
-.td-compact-select > SelectCurrent {
-    height: 1;
-    border: none;
-    padding: 0 1;
-    background: $surface-elevated;
-}
-
-.td-compact-select:focus > SelectCurrent {
-    border: none;
-    background: $accent-soft;
 }
 
 #td-fk-unsupported {

@@ -14,9 +14,9 @@ from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, OptionList, Static, TabPane, TextArea
-from textual.widgets.option_list import Option
 
 from carinasql.db import (
     DEFAULT_QUERY_ROW_LIMIT,
@@ -28,14 +28,14 @@ from carinasql.db import (
     ScriptResult,
     TransactionState,
 )
-from carinasql.sql_complete import CompletionItem, SchemaCatalog, get_completions
-from carinasql.sql_utils import (
-    LEADING_COMMENTS_RE,
+from carinasql.sql_complete import SchemaCatalog, get_completions
+from carinasql.sql_script import (
+    DDL_STATEMENT_RE,
     build_explain_statement,
-    format_cell,
     format_sql,
     split_sql_statements,
     statement_at_offset,
+    strip_leading_comments,
 )
 from carinasql.state import (
     DEFAULT_QUERY_EDITOR_PERCENT,
@@ -47,6 +47,7 @@ from carinasql.ui.helpers import (
     copy_cell_value,
     detect_sql_language,
     export_rows,
+    format_cell,
     format_env_tags,
     prompt_export,
     selected_grid_cell,
@@ -61,21 +62,33 @@ from carinasql.ui.modals import (
     TransactionPromptModal,
 )
 from carinasql.ui.splitter import PaneSplitter
+from carinasql.ui.tabs.autocomplete import AutocompletePopup
 
 _NAV_HIDE_KEYS = frozenset(
     {"left", "right", "home", "end", "up", "down", "pageup", "pagedown", "enter"}
 )
-_DDL_START_RE = re.compile(r"^(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
 _ROLLBACK_START_RE = re.compile(r"^ROLLBACK\b(?!\s+TO\b)", re.IGNORECASE)
+_READ_ONLY_QUERY_START_RE = re.compile(r"^(?:SELECT|TABLE|VALUES|SHOW|EXPLAIN)\b", re.IGNORECASE)
+_WRITE_DML_RE = re.compile(r"\b(?:INSERT|UPDATE|DELETE|MERGE|REPLACE)\b", re.IGNORECASE)
+_MAX_OPEN_SQL_BYTES = 5 * 1024 * 1024
 QUERY_ROW_LIMITS: tuple[int, ...] = (1000, 5000, 10000, 0)
 _ENV_CLASSES = ("env-dev", "env-stg", "env-prod", "env-ro")
 
 
 def _contains_ddl(sql: str, dialect: str) -> bool:
     for _, _, stmt in split_sql_statements(sql, dialect=dialect):
-        stripped = LEADING_COMMENTS_RE.sub("", stmt)
-        if _DDL_START_RE.match(stripped):
+        stripped = strip_leading_comments(stmt, dialect=dialect)
+        if DDL_STATEMENT_RE.match(stripped):
             return True
+    return False
+
+
+def _is_streamable_read_query(sql: str, dialect: str) -> bool:
+    stripped = strip_leading_comments(sql, dialect=dialect)
+    if _READ_ONLY_QUERY_START_RE.match(stripped):
+        return True
+    if re.match(r"^WITH\b", stripped, re.IGNORECASE):
+        return not _WRITE_DML_RE.search(stripped)
     return False
 
 
@@ -229,7 +242,7 @@ class QueryTabPane(TabPane):
         editor_percent: int = DEFAULT_QUERY_EDITOR_PERCENT,
         on_editor_resized: Callable[[int], None] | None = None,
     ) -> None:
-        super().__init__(title, id=pane_id)
+        super().__init__(Content(title), id=pane_id)
         self.pane_id = pane_id
         self.title_text = title
         self.connection_id = connection_id
@@ -238,6 +251,7 @@ class QueryTabPane(TabPane):
         self.driver = driver
         self.database = database
         self._autocommit: bool = True
+        self._txn_switching: bool = False
         self._pending_schema_refresh: bool = False
         self._initial_sql = initial_sql
         self._history_store = history_store
@@ -261,8 +275,7 @@ class QueryTabPane(TabPane):
             history_store.list_for(connection_id) if history_store is not None else []
         )
         self._history_index: int = len(self._history)
-        self._completions: list[CompletionItem] = []
-        self._replace_start_col: int = 0
+        self._popup = AutocompletePopup(self, ".sql-autocomplete", include_detail=True)
         self._file_path: Path | None = None
         self._row_limit: int = DEFAULT_QUERY_ROW_LIMIT
 
@@ -444,10 +457,23 @@ class QueryTabPane(TabPane):
     async def enable_manual_mode(self) -> bool:
         if not self._autocommit:
             return True
+        if self._txn_switching or self._query_running:
+            return False
+        self._txn_switching = True
         try:
             cloned = await asyncio.to_thread(self._shared_driver.clone_session)
         except DatabaseError as exc:
-            self.notify(f"Could not start manual transaction session: {exc}", severity="error")
+            if self.is_mounted:
+                self.notify(
+                    f"Could not start manual transaction session: {exc}",
+                    severity="error",
+                )
+            return False
+        finally:
+            self._txn_switching = False
+        if not self.is_mounted:
+            if cloned is not self._shared_driver:
+                await asyncio.to_thread(cloned.close)
             return False
         self._session_driver = cloned if cloned is not self._shared_driver else None
         self.driver = cloned
@@ -458,14 +484,24 @@ class QueryTabPane(TabPane):
         return True
 
     async def disable_manual_mode(self) -> None:
-        old = self.take_session_driver()
-        if old is not None:
-            await asyncio.to_thread(old.close)
-        self._sync_transaction_ui()
-        self.notify("Auto-commit enabled")
+        if self._txn_switching:
+            return
+        self._txn_switching = True
+        try:
+            old = self.take_session_driver()
+            if old is not None:
+                await asyncio.to_thread(old.close)
+        finally:
+            self._txn_switching = False
+        if self.is_mounted:
+            self._sync_transaction_ui()
+            self.notify("Auto-commit enabled")
 
     async def commit_transaction(self) -> bool:
-        if self._query_running or self._autocommit:
+        if self._query_running:
+            self.notify("Wait for or cancel the running query (Alt+C) first.", severity="warning")
+            return False
+        if self._autocommit:
             return False
         error_box = self.query_one(".query-error", Static)
         status = self.query_one(".query-status", Static)
@@ -491,7 +527,10 @@ class QueryTabPane(TabPane):
         return True
 
     async def rollback_transaction(self) -> bool:
-        if self._query_running or self._autocommit:
+        if self._query_running:
+            self.notify("Wait for or cancel the running query (Alt+C) first.", severity="warning")
+            return False
+        if self._autocommit:
             return False
         error_box = self.query_one(".query-error", Static)
         status = self.query_one(".query-status", Static)
@@ -517,7 +556,7 @@ class QueryTabPane(TabPane):
             await self.disable_manual_mode()
 
     def action_toggle_autocommit(self) -> None:
-        if self._query_running:
+        if self._query_running or self._txn_switching:
             return
         if self._autocommit:
             self.run_worker(self.enable_manual_mode(), exclusive=False)
@@ -616,26 +655,13 @@ class QueryTabPane(TabPane):
             self._on_state_changed()
 
     def completion_active(self) -> bool:
-        try:
-            popup = self.query_one(".sql-autocomplete", OptionList)
-        except Exception:
-            return False
-        return bool(self._completions) and popup.display
+        return self._popup.is_active()
 
     def hide_completion(self) -> None:
-        self._completions = []
-        try:
-            popup = self.query_one(".sql-autocomplete", OptionList)
-        except Exception:
-            return
-        popup.display = False
+        self._popup.hide()
 
     def move_completion(self, delta: int) -> None:
-        if not self._completions:
-            return
-        popup = self.query_one(".sql-autocomplete", OptionList)
-        current = popup.highlighted if popup.highlighted is not None else 0
-        popup.highlighted = (current + delta) % len(self._completions)
+        self._popup.move(delta)
 
     def trigger_completion(self, *, explicit: bool) -> None:
         if self._catalog_provider is None:
@@ -652,46 +678,26 @@ class QueryTabPane(TabPane):
             dialect=self.driver.dialect,
             explicit=explicit,
         )
-        if not items:
-            self.hide_completion()
-            return
-
-        self._replace_start_col = replace_start
-        self._completions = items
-        popup = self.query_one(".sql-autocomplete", OptionList)
-        popup.clear_options()
-        for idx, item in enumerate(items):
-            detail = f" {item.detail}" if item.detail else ""
-            popup.add_option(Option(Text(f"{item.label} [{item.kind}]{detail}"), id=str(idx)))
-        popup.highlighted = 0
-
         cursor_offset = editor.cursor_screen_offset
-        popup_width = 42
-        popup_height = min(10, len(items) + 2)
         container = self.query_one(".query-layout", Vertical).content_region
-        screen_w = self.app.size.width
-        screen_h = self.app.size.height
-        abs_x = max(0, min(cursor_offset.x, max(0, screen_w - popup_width)))
-        abs_y = cursor_offset.y + 1
-        if abs_y + popup_height > screen_h and cursor_offset.y - popup_height >= 0:
-            abs_y = cursor_offset.y - popup_height
-        popup.styles.offset = (abs_x - container.x, max(0, abs_y - container.y))
-        popup.display = True
+        self._popup.show(
+            replace_start,
+            items,
+            container=container,
+            anchor_x=cursor_offset.x,
+            anchor_y=cursor_offset.y + 1,
+            flip_above_y=cursor_offset.y,
+        )
 
     def accept_completion(self) -> None:
-        if not self._completions:
-            return
-        popup = self.query_one(".sql-autocomplete", OptionList)
-        idx = popup.highlighted if popup.highlighted is not None else 0
-        if not (0 <= idx < len(self._completions)):
-            self.hide_completion()
-            return
-        item = self._completions[idx]
         editor = self.query_one(".query-editor", SqlTextArea)
-        row, col = editor.cursor_location
-        editor.replace(item.label, (row, self._replace_start_col), (row, col))
-        self.hide_completion()
-        editor.focus()
+
+        def _apply(item, replace_start: int) -> None:
+            row, col = editor.cursor_location
+            editor.replace(item.label, (row, replace_start), (row, col))
+            editor.focus()
+
+        self._popup.take_selected(_apply)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.has_class("sql-autocomplete"):
@@ -862,10 +868,10 @@ class QueryTabPane(TabPane):
         self.raw_rows = rs.rows
         grid = self.query_one(".query-grid", DataTable)
         grid.clear(columns=True)
-        for col in rs.columns:
-            grid.add_column(col, key=col)
+        for col_idx, col in enumerate(rs.columns):
+            grid.add_column(Text(col), key=str(col_idx))
         for row_idx, row in enumerate(rs.rows):
-            grid.add_row(*(format_cell(v) for v in row), key=str(row_idx))
+            grid.add_row(*(Text(format_cell(v)) for v in row), key=str(row_idx))
         for btn in self.query(".btn-result-set"):
             if btn.name == str(index):
                 btn.add_class("btn-result-active")
@@ -982,7 +988,9 @@ class QueryTabPane(TabPane):
                 self._pending_schema_refresh = True
             if self._pending_schema_refresh and result.transaction_state == "idle":
                 stmts = [s for _, _, s in split_sql_statements(sql, dialect=self.driver.dialect)]
-                last_clean = LEADING_COMMENTS_RE.sub("", stmts[-1]) if stmts else ""
+                last_clean = (
+                    strip_leading_comments(stmts[-1], dialect=self.driver.dialect) if stmts else ""
+                )
                 self._pending_schema_refresh = False
                 if not _ROLLBACK_START_RE.match(last_clean) and self._on_schema_changed is not None:
                     self._on_schema_changed()
@@ -1009,6 +1017,7 @@ class QueryTabPane(TabPane):
     def action_open_history(self) -> None:
         if self._history_store is not None:
             self._history = self._history_store.list_for(self.connection_id)
+            self._history_index = len(self._history)
         if not self._history:
             self.notify("No query history for this connection yet.", severity="warning")
             return
@@ -1050,8 +1059,15 @@ class QueryTabPane(TabPane):
             if path is None:
                 return
             try:
-                content = path.read_text(encoding="utf-8")
-            except OSError as exc:
+                size = path.stat().st_size
+                if size > _MAX_OPEN_SQL_BYTES:
+                    self.notify(
+                        f"File exceeds 5 MB ({size / (1024 * 1024):.1f} MB); use Alt+X to stream it.",
+                        severity="warning",
+                    )
+                    return
+                content = path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
                 self.notify(f"Open failed: {exc}", severity="error")
                 return
             self._file_path = path
@@ -1149,12 +1165,18 @@ class QueryTabPane(TabPane):
         self._set_running(True)
         filename = config.path.name
         status.update(Text(f"Running {filename}... (Alt+C to cancel)"))
+        app = self.app
 
         try:
             def _progress(stmts: int, _affected: int, pos_bytes: int, total_bytes: int) -> None:
-                self.app.call_from_thread(
-                    self._on_script_progress, filename, stmts, pos_bytes, total_bytes
-                )
+                if not self.is_mounted:
+                    return
+                try:
+                    app.call_from_thread(
+                        self._on_script_progress, filename, stmts, pos_bytes, total_bytes
+                    )
+                except RuntimeError:
+                    pass
 
             result: ScriptResult = await asyncio.to_thread(
                 exec_driver.execute_script_file,
@@ -1209,7 +1231,10 @@ class QueryTabPane(TabPane):
             else None
         )
         can_stream_full = bool(
-            active_rs is not None and active_rs.truncated and active_rs.statement_sql
+            active_rs is not None
+            and active_rs.truncated
+            and active_rs.statement_sql
+            and _is_streamable_read_query(active_rs.statement_sql, self.driver.dialect)
         )
         subtitle_parts: list[str] = []
         if len(self._result_sets) > 1:
@@ -1242,28 +1267,45 @@ class QueryTabPane(TabPane):
             else None
         )
         if cfg.scope == "all" and active_rs is not None and active_rs.statement_sql:
+            if self._query_running:
+                self.notify("Query is already running. Press Alt+C to cancel.", severity="warning")
+                return
+            exec_driver = self.driver
+            self._active_exec_driver = exec_driver
+            self._set_running(True)
+
             def _writer(cols: list[str], rows_iter: Any) -> int:
                 return export_rows(
                     cfg.path,
                     cols,
                     rows_iter,
                     fmt=cfg.fmt,
-                    dialect=self.driver.dialect,
+                    dialect=exec_driver.dialect,
                     table=cfg.table_name,
                 )
 
             try:
                 count = await asyncio.to_thread(
-                    self.driver.export_query,
+                    exec_driver.export_query,
                     active_rs.statement_sql,
                     _writer,
                     autocommit=self._autocommit,
                 )
+            except QueryCancelledError:
+                if self.is_mounted:
+                    self._sync_transaction_ui()
+                self.notify("Export cancelled.", severity="warning")
+                return
             except (OSError, ValueError, DatabaseError) as exc:
-                self._sync_transaction_ui()
+                if self.is_mounted:
+                    self._sync_transaction_ui()
                 self.notify(f"Export failed: {exc}", severity="error")
                 return
-            self._sync_transaction_ui()
+            finally:
+                self._active_exec_driver = None
+                self._set_running(False)
+            if self.is_mounted:
+                self._sync_transaction_ui()
             self.notify(f"Exported {count} rows ({cfg.fmt.upper()}) to {cfg.path}")
             return
 
