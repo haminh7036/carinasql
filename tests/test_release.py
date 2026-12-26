@@ -156,17 +156,37 @@ def test_detect_distribution_license() -> None:
 
     pyi_dist = _FakeDist(
         "pyinstaller",
-        "6.0",
+        "6.22.3",
         _FakeMetadata(
             {
                 "License": (
                     "GPLv2-or-later with a special exception which allows to use "
-                    "PyInstaller to build and distribute non-free programs"
+                    "PyInstaller to build and distribute non-free programs (including commercial ones)"
                 )
-            }
+            },
+            ["License :: OSI Approved :: GNU General Public License v2 (GPLv2)"],
         ),
     )
     assert release._detect_distribution_license(pyi_dist) == "GPL-2.0-or-later"
+    assert release.is_gpl3_compatible(release._detect_distribution_license(pyi_dist))
+
+    multiline_dist = _FakeDist(
+        "pkg-multi",
+        "1.0",
+        _FakeMetadata(
+            {"License": "Copyright (c) 2026 Author\nAll rights reserved."},
+            ["License :: OSI Approved :: MIT License"],
+        ),
+    )
+    assert release._detect_distribution_license(multiline_dist) == "MIT"
+
+    gpl2_only_dist = _FakeDist(
+        "pkg-gpl2",
+        "1.0",
+        _FakeMetadata({}, ["License :: OSI Approved :: GNU General Public License v2 (GPLv2)"]),
+    )
+    assert release._detect_distribution_license(gpl2_only_dist) == "GPL-2.0-only"
+    assert not release.is_gpl3_compatible(release._detect_distribution_license(gpl2_only_dist))
 
     bad_dist = _FakeDist("pkg-c", "1.0", _FakeMetadata({"License": "UNKNOWN"}))
     assert release._detect_distribution_license(bad_dist) == "UNKNOWN"

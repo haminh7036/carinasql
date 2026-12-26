@@ -201,6 +201,15 @@ def _detect_distribution_license(dist: importlib_metadata.Distribution) -> str:
     if expr and expr.upper() != "UNKNOWN":
         return expr
 
+    legacy = (dist.metadata.get("License") or "").strip()
+    if legacy and legacy.upper() != "UNKNOWN":
+        first_line = legacy.splitlines()[0].strip()
+        if first_line in GPL3_COMPATIBLE_LICENSES:
+            return first_line
+        for pattern, spdx in _LEGACY_LICENSE_PATTERNS:
+            if pattern.match(first_line):
+                return spdx
+
     classifiers = [
         c.strip()
         for c in (dist.metadata.get_all("Classifier") or [])
@@ -214,16 +223,8 @@ def _detect_distribution_license(dist: importlib_metadata.Distribution) -> str:
                 mapped.append(spdx)
         return " AND ".join(mapped)
 
-    legacy = (dist.metadata.get("License") or "").strip()
-    if legacy and legacy.upper() != "UNKNOWN":
-        first_line = legacy.splitlines()[0].strip()
-        if first_line in GPL3_COMPATIBLE_LICENSES:
-            return first_line
-        for pattern, spdx in _LEGACY_LICENSE_PATTERNS:
-            if pattern.match(first_line):
-                return spdx
-        if len(legacy.splitlines()) == 1:
-            return first_line
+    if legacy and legacy.upper() != "UNKNOWN" and len(legacy.splitlines()) == 1:
+        return legacy.splitlines()[0].strip()
     return "UNKNOWN"
 
 
