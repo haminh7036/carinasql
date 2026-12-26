@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Main Textual application for CarinaSQL."""
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from carinasql.state import (
 from carinasql.ui.connection_manager import ConnectionManager, DbKey, close_unique_drivers
 from carinasql.ui.helpers import sanitize_dom_id
 from carinasql.ui.modals import (
+    AboutModal,
     ConfirmSqlModal,
     ConnectionModal,
     DatabasePickerModal,
@@ -85,6 +88,7 @@ class CarinaApp(App[None]):
         Binding("alt+7", "switch_tab_index(6)", "Tab 7", show=False, priority=True),
         Binding("alt+8", "switch_tab_index(7)", "Tab 8", show=False, priority=True),
         Binding("alt+9", "switch_tab_index(8)", "Tab 9", show=False, priority=True),
+        Binding("f1", "show_about", "About", show=False, priority=True),
         Binding("ctrl+q", "quit", "Quit"),
     ]
 
@@ -204,6 +208,7 @@ class CarinaApp(App[None]):
                                 id="btn-welcome-conn",
                                 classes="btn-primary",
                             )
+                            yield Button("About / License", id="btn-welcome-about")
         yield Footer()
 
     def notify(
@@ -1676,6 +1681,11 @@ class CarinaApp(App[None]):
     ) -> None:
         open_sidebar_actions(self, event.target)
 
+    def action_show_about(self) -> None:
+        self.push_screen(AboutModal())
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-welcome-conn":
             self.action_new_connection()
+        elif event.button.id == "btn-welcome-about":
+            self.action_show_about()

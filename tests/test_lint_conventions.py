@@ -153,5 +153,51 @@ def test_check_version_consistency(tmp_path: Path) -> None:
     assert any("version-mismatch" in item for item in mismatch)
 
 
+def test_check_spdx_headers(tmp_path: Path) -> None:
+    target = tmp_path / "mod.py"
+    missing = lint_conventions.check_spdx_headers(tmp_path, target, '"""Docstring."""\n')
+    assert len(missing) == 1
+    assert "missing-spdx-header" in missing[0]
+
+    valid = lint_conventions.check_spdx_headers(
+        tmp_path,
+        target,
+        "# Copyright (C) 2026 Minh Ha\n"
+        "# SPDX-License-Identifier: GPL-3.0-or-later\n"
+        '"""Docstring."""\n',
+    )
+    assert valid == []
+
+
+def test_check_pyproject_license(tmp_path: Path) -> None:
+    assert lint_conventions.check_pyproject_license(tmp_path) == []
+
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\n'
+        'name = "carinasql"\n'
+        'license = "GPL-3.0-or-later"\n'
+        'license-files = ["LICENSE"]\n'
+        'classifiers = [\n'
+        '    "Intended Audience :: Developers",\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    assert lint_conventions.check_pyproject_license(tmp_path) == []
+
+    pyproject.write_text(
+        '[project]\n'
+        'name = "carinasql"\n'
+        'license = "GPL-3.0-or-later"\n'
+        'classifiers = [\n'
+        '    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    issues = lint_conventions.check_pyproject_license(tmp_path)
+    assert any("pyproject-license-files" in item for item in issues)
+    assert any("pep639-license-classifier" in item for item in issues)
+
+
 def test_lint_conventions_passes_on_repository_root() -> None:
     assert lint_conventions.main(REPO_ROOT) == 0

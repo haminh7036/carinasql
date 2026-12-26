@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from textual.widgets import DataTable, Input, TabbedContent, TextArea, Tree
+from textual.widgets import DataTable, Input, Static, TabbedContent, TextArea, Tree
 from tui_helpers import FakeSecretStore, make_demo_app
 
 from carinasql.config import ConnectionProfile, ConnectionStore
 from carinasql.db.demo import ensure_demo_db
 from carinasql.ui.app import CarinaApp
-from carinasql.ui.modals import ConfirmSqlModal, QueryHistoryModal, QuickJumpModal
+from carinasql.ui.modals import AboutModal, ConfirmSqlModal, QueryHistoryModal, QuickJumpModal
 from carinasql.ui.splitter import PaneSplitter
 from carinasql.ui.tabs.query_tab import QueryTabPane
 from carinasql.ui.tabs.table_tab import TableTabPane
@@ -331,3 +331,30 @@ async def test_resizable_sidebar_and_query_editor_persist_in_workspace(tmp_path:
         assert app2._query_editor_percent == saved_pct
         q_pane2 = app2.query_one("#workspace-tabs", TabbedContent).query_one(QueryTabPane)
         assert q_pane2._editor_percent == saved_pct
+
+
+async def test_about_modal_keybinding_and_welcome_button(tmp_path: Path) -> None:
+    store = ConnectionStore(tmp_path / "connections.json", FakeSecretStore())
+    app = CarinaApp(store=store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.2)
+
+        await pilot.press("f1")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, AboutModal)
+        body_text = "\n".join(str(w.render()) for w in app.screen.query(Static))
+        assert "Copyright (C)" in body_text
+        assert "GPL-3.0-or-later" in body_text
+        assert "NO WARRANTY" in body_text
+
+        await pilot.click("#btn-about-close")
+        await pilot.pause(0.1)
+        assert not isinstance(app.screen, AboutModal)
+
+        await pilot.click("#btn-welcome-about")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, AboutModal)
+
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+        assert not isinstance(app.screen, AboutModal)

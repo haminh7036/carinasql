@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Visual CREATE TABLE / ALTER TABLE designer dialog and pure DDL state machine."""
 
 from __future__ import annotations

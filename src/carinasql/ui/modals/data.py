@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Cell inspection, DDL viewer, inline cell editor, and row insertion dialogs."""
 
 from __future__ import annotations

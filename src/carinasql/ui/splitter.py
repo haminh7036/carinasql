@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Draggable 1-cell splitter bar for resizing adjacent workspace panes."""
 
 from __future__ import annotations

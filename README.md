@@ -89,6 +89,10 @@ See [KEYBINDINGS.md](KEYBINDINGS.md) for the full keybinding reference.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and contribution guidelines. Engineering and UI template rules live in [AGENTS.md](AGENTS.md).
 
+## Acknowledgments
+
+Thanks to the maintainers and contributors of Python and the open-source libraries that CarinaSQL is built on.
+
 ## License
 
 GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).

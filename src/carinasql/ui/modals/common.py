@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """General confirmation, prompt, file-picker, name, and filter-list dialogs."""
 
 from __future__ import annotations
@@ -11,7 +13,44 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.widgets import Button, Input, Label, Static
 
+from carinasql import (
+    APP_COPYRIGHT,
+    APP_LICENSE_SPDX,
+    APP_LICENSE_URL,
+    APP_NAME,
+    APP_REPO_URL,
+    __version__,
+)
 from carinasql.ui.modals.base import BaseModal, _FilterListModal, validate_file_path
+
+
+class AboutModal(BaseModal[None]):
+    """Dialog displaying version, copyright, license, and warranty notices."""
+
+    dialog_classes = "modal-dialog modal-wide"
+
+    def __init__(self) -> None:
+        super().__init__(f"About {APP_NAME}")
+
+    def compose_body(self) -> ComposeResult:
+        text = (
+            f"{APP_NAME} v{__version__}\n"
+            f"{APP_COPYRIGHT}\n\n"
+            f"License: GNU General Public License v3.0 or later ({APP_LICENSE_SPDX})\n"
+            "This program comes with ABSOLUTELY NO WARRANTY, to the extent permitted by law.\n"
+            "This is free software; you are welcome to redistribute and modify it under the "
+            "terms of the GNU GPLv3 or later.\n\n"
+            f"Full license text: LICENSE file or {APP_LICENSE_URL}\n"
+            f"Source code: {APP_REPO_URL}"
+        )
+        yield Static(Text(text), classes="modal-preview")
+
+    def compose_buttons(self) -> ComposeResult:
+        yield Button("Close", id="btn-about-close", classes="btn-primary")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-about-close":
+            self.dismiss(None)
 
 
 class ConfirmSqlModal(BaseModal[bool]):

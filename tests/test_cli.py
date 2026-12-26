@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from carinasql import APP_NAME, __version__
+from carinasql import APP_COPYRIGHT, APP_NAME, __version__
 from carinasql.cli import build_parser, main
 
 
@@ -27,7 +27,11 @@ def test_main_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
         main(["--version"])
     assert exc.value.code == 0
     captured = capsys.readouterr()
-    assert f"{APP_NAME} {__version__}" in captured.out
+    lines = captured.out.splitlines()
+    assert lines[0] == f"{APP_NAME} {__version__}"
+    assert APP_COPYRIGHT in captured.out
+    assert "GPL" in captured.out
+    assert "NO WARRANTY" in captured.out
 
 
 def test_main_demo_launches_app_without_persisting(tmp_path: Path) -> None:

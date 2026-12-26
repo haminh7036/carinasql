@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared OptionList autocomplete popup controller for SQL and filter inputs."""
 
 from __future__ import annotations

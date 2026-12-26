@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Workspace session and per-connection query history persistence."""
 
 from __future__ import annotations

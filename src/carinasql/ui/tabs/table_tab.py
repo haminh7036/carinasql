@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Table/View tab pane with Data, Columns, Indexes, Foreign Keys, and DDL sub-tabs."""
 
 from __future__ import annotations

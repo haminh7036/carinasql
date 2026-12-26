@@ -1,9 +1,12 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Modal dialogs package re-exporting all public CarinaSQL dialog classes."""
 
 from __future__ import annotations
 
 from carinasql.ui.modals.base import BaseModal
 from carinasql.ui.modals.common import (
+    AboutModal,
     ActionOption,
     ConfirmSqlModal,
     DatabasePickerModal,
@@ -36,6 +39,7 @@ from carinasql.ui.modals.table_designer import (
 )
 
 __all__ = [
+    "AboutModal",
     "ActionOption",
     "BaseModal",
     "CellDetailModal",

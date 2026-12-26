@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared UI helpers for DOM IDs, cell formatting, SQL highlighting, and tabular export."""
 
 from __future__ import annotations

@@ -18,7 +18,7 @@ Engineering conventions and architecture reference for CarinaSQL.
 - `src/carinasql/db/demo.py`: sample SQLite DB generator for `carinasql --demo`.
 - `src/carinasql/ui/app.tcss`: single source of truth for colors, spacing, borders, and global widget overrides.
 - `src/carinasql/ui/connection_manager.py`: `ConnectionManager` and `close_unique_drivers()` owning active drivers, multi-DB handles, catalog snapshots, and SSH tunnel handoff.
-- `src/carinasql/ui/modals/{base,common,connection,data,io,sessions,table_designer}.py`: `BaseModal` template, `_FilterListModal`, domain-grouped dialogs, and pure `TableDesignState` (re-exported by `carinasql.ui.modals`).
+- `src/carinasql/ui/modals/{base,common,connection,data,io,sessions,table_designer}.py`: `BaseModal` template, `_FilterListModal`, `AboutModal`, domain-grouped dialogs, and pure `TableDesignState` (re-exported by `carinasql.ui.modals`).
 - `src/carinasql/ui/sidebar.py`: schema tree (`guide_depth = 2`) and connection actions.
 - `src/carinasql/ui/sidebar_actions.py`: sidebar object action menu, DDL/table designer, CSV import, and script runner workflows operating on `CarinaApp`.
 - `src/carinasql/ui/splitter.py`: `PaneSplitter` draggable 1-cell divider for resizing adjacent panes.
@@ -42,6 +42,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for cross-cutting lifecycles and invarian
 - Never silently swallow errors. Raise or catch `DatabaseError` for DB failures and keep rollback behavior intact.
 - Do not mix unrelated formatting changes with behavioral edits.
 - Follow ZeroVer (`0.<minor>.<patch>`): keep major version at `0` in `pyproject.toml` and `src/carinasql/__init__.py`, and tag releases as `v0.<minor>.<patch>` (`scripts/lint_conventions.py` and `scripts/release.py verify-version` enforce this).
+- Keep `# SPDX-License-Identifier: GPL-3.0-or-later` headers in `src/carinasql/*.py` and PEP 639 `license` / `license-files` metadata (without `License ::` classifiers) in `pyproject.toml` (`scripts/lint_conventions.py` enforces both).
 
 ## Database & Threading
 
@@ -72,7 +73,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for cross-cutting lifecycles and invarian
 
 ## Verification
 
-- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/lint_conventions.py`, and `.venv/bin/pytest -v` and confirm 0 lint errors, 0 convention errors, 0 test failures, and 0 warnings before finishing.
+- Run `.venv/bin/ruff check src tests scripts`, `.venv/bin/python scripts/lint_conventions.py`, `.venv/bin/python scripts/release.py audit-licenses --extras postgres,mysql`, and `.venv/bin/pytest -v` and confirm 0 lint errors, 0 convention errors, 0 license audit failures, 0 test failures, and 0 warnings before finishing.
 - Update `AGENTS.md` / `ARCHITECTURE.md` in the same change when adding modules or changing lifecycles (`scripts/lint_conventions.py` validates paths, symbols, and module coverage).
 - Add or update a focused regression test for every bug fix and new non-trivial branch, parser, or data-write path.
 - For UI or TCSS changes, inspect rendered output (live terminal or `app.export_screenshot()` rendered via `rsvg-convert`) for clipping, wrapping, alignment, and border consistency.

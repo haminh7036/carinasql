@@ -51,6 +51,9 @@ jobs:
       - name: Run convention lint
         run: python scripts/lint_conventions.py
 
+      - name: Audit dependency licenses
+        run: python scripts/release.py audit-licenses --extras postgres,mysql
+
       - name: Run pytest
         run: pytest -v
 
@@ -87,13 +90,20 @@ jobs:
 
           install -m755 dist/carinasql "$STAGE/carinasql"
           install -m644 LICENSE "$STAGE/LICENSE"
+          python scripts/release.py generate-notices \
+            --version "$VERSION" \
+            --extras postgres,mysql \
+            --include-pkg pyinstaller \
+            --output "$STAGE/THIRD_PARTY_LICENSES.txt" \
+            --manifest-output "dist/carinasql-${VERSION}-linux-x86_64.manifest.txt"
           TARBALL="dist/carinasql-${VERSION}-linux-x86_64.tar.gz"
-          tar -C "$STAGE" -czf "$TARBALL" carinasql LICENSE
+          tar -C "$STAGE" -czf "$TARBALL" carinasql LICENSE THIRD_PARTY_LICENSES.txt
 
           # Keep only release artifacts in dist/.
           rm -f dist/carinasql
 
           tar -C "$UNPACK" -xzf "$TARBALL"
+          test -s "$UNPACK/THIRD_PARTY_LICENSES.txt"
           python scripts/release.py smoke-test-binary \
             --binary "$UNPACK/carinasql" \
             --expected-version "$VERSION"
@@ -109,6 +119,7 @@ jobs:
             "carinasql-${VERSION}-py3-none-any.whl" \
             "carinasql-${VERSION}.tar.gz" \
             "carinasql-${VERSION}-linux-x86_64.tar.gz" \
+            "carinasql-${VERSION}-linux-x86_64.manifest.txt" \
             > SHA256SUMS
           sha256sum -c SHA256SUMS
           TAR_SHA="$(sha256sum "carinasql-${VERSION}-linux-x86_64.tar.gz" | awk '{print $1}')"
@@ -168,10 +179,12 @@ jobs:
               cp /home/builder/pkg/.SRCINFO /aur/.SRCINFO
 
               pacman -U --noconfirm /home/builder/pkg/carinasql-bin-*.pkg.tar.zst
-              test "$(/usr/bin/carinasql --version)" = "CarinaSQL ${VERSION}"
-              test "$(/usr/bin/csql --version)" = "CarinaSQL ${VERSION}"
+              test "$(/usr/bin/carinasql --version | head -n1)" = "CarinaSQL ${VERSION}"
+              test "$(/usr/bin/csql --version | head -n1)" = "CarinaSQL ${VERSION}"
+              /usr/bin/carinasql --version | grep -q "NO WARRANTY"
               /usr/bin/carinasql --help | grep -q "usage: carinasql"
               test -f /usr/share/licenses/carinasql-bin/LICENSE
+              test -s /usr/share/licenses/carinasql-bin/THIRD_PARTY_LICENSES.txt
             '
 
       - uses: actions/upload-artifact@v6
@@ -217,6 +230,7 @@ jobs:
             "dist/carinasql-${VERSION}-py3-none-any.whl"
             "dist/carinasql-${VERSION}.tar.gz"
             "dist/carinasql-${VERSION}-linux-x86_64.tar.gz"
+            "dist/carinasql-${VERSION}-linux-x86_64.manifest.txt"
             "dist/SHA256SUMS"
           )
 

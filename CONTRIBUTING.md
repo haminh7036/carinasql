@@ -59,7 +59,7 @@ To cut a release:
    git push origin master v0.x.y
    ```
 
-The pipeline runs `verify` (ZeroVer/tag check, `ruff`, `lint_conventions.py`, `pytest`), `build` (wheel, sdist, PyInstaller Linux `x86_64` tarball, smoke test, `SHA256SUMS`), `validate-aur` (`PKGBUILD` + `.SRCINFO` + `makepkg` + `pacman -U` inside `archlinux:base-devel`), `publish-release` (GitHub Release with changelog notes and assets), and `publish-aur` (`carinasql-bin`).
+The pipeline runs `verify` (ZeroVer/tag check, `ruff`, `lint_conventions.py`, `audit-licenses`, `pytest`), `build` (wheel, sdist, PyInstaller Linux `x86_64` tarball with `LICENSE` and `THIRD_PARTY_LICENSES.txt`, `.manifest.txt`, smoke test, `SHA256SUMS`), `validate-aur` (`PKGBUILD` + `.SRCINFO` + `makepkg` + `pacman -U` inside `archlinux:base-devel`), `publish-release` (GitHub Release with changelog notes and assets), and `publish-aur` (`carinasql-bin`).
 
 ### GitHub Secrets for AUR Publishing
 

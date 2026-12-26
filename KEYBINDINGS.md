@@ -16,6 +16,7 @@
 | `Ctrl+Left` / `Ctrl+Right` | Switch previous / next workspace tab |
 | `Ctrl+PageUp` / `Ctrl+PageDown` | Switch previous / next workspace tab |
 | `Alt+1` .. `Alt+9` | Jump to workspace tab 1..9 |
+| `F1` | Show about, copyright, and license dialog |
 | `Ctrl+Q` | Quit and close active connections |
 
 ## Schema Sidebar

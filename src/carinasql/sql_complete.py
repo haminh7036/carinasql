@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Schema-aware SQL autocomplete engine backed by sqlglot tokenization."""
 
 from __future__ import annotations

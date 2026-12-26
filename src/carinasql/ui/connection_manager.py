@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Connection, multi-DB driver, SSH tunnel ownership, and catalog state manager."""
 
 from __future__ import annotations

@@ -375,6 +375,10 @@ Sidebar > .sidebar--readonly {
     margin-top: 1;
 }
 
+.welcome-actions Button {
+    margin-right: 1;
+}
+
 /* Table Tab & Sub-tabs */
 .table-subtabs {
     height: 1fr;

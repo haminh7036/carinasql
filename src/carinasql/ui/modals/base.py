@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared BaseModal frame, filterable OptionList modal, and path validation helpers."""
 
 from __future__ import annotations

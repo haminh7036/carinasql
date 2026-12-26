@@ -17,6 +17,9 @@ ARCH_BULLET_RE = re.compile(r"^-\s+`(src/carinasql/[A-Za-z0-9_./-]+\.py)`:")
 FUNC_TOKEN_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)\(\)`")
 ZEROVER_RE = re.compile(r"^0\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 PYPROJECT_VERSION_RE = re.compile(r'(?m)^version\s*=\s*"([^"]+)"\s*$')
+PYPROJECT_LICENSE_RE = re.compile(r'^license\s*=\s*"GPL-3\.0-or-later"\s*$')
+PYPROJECT_LICENSE_FILES_RE = re.compile(r"^license-files\s*=\s*\[")
+SPDX_HEADER_LINE = "# SPDX-License-Identifier: GPL-3.0-or-later"
 FORBIDDEN_VARIANTS = frozenset({"primary", "error"})
 
 
@@ -365,12 +368,96 @@ def check_version_consistency(root: Path) -> list[str]:
     return issues
 
 
+def check_spdx_headers(root: Path, path: Path, text: str) -> list[str]:
+    header_lines = [line.strip() for line in text.splitlines()[:5]]
+    if SPDX_HEADER_LINE in header_lines:
+        return []
+    return [
+        _fmt(
+            root,
+            path,
+            1,
+            "missing-spdx-header",
+            f"missing '{SPDX_HEADER_LINE}' in first 5 lines",
+        )
+    ]
+
+
+def check_pyproject_license(root: Path) -> list[str]:
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+
+    issues: list[str] = []
+    has_license = False
+    has_license_files = False
+    license_classifier_lines: list[int] = []
+    in_project = False
+    in_classifiers = False
+
+    for lineno, raw in enumerate(pyproject.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_project = stripped == "[project]"
+            in_classifiers = False
+            continue
+        if not in_project:
+            continue
+        if PYPROJECT_LICENSE_RE.match(stripped):
+            has_license = True
+        elif PYPROJECT_LICENSE_FILES_RE.match(stripped):
+            has_license_files = True
+        elif stripped.startswith("classifiers") and "[" in stripped:
+            in_classifiers = "]" not in stripped
+            if '"License ::' in stripped or "'License ::" in stripped:
+                license_classifier_lines.append(lineno)
+        elif in_classifiers:
+            if '"License ::' in stripped or "'License ::" in stripped:
+                license_classifier_lines.append(lineno)
+            if "]" in stripped:
+                in_classifiers = False
+
+    if not has_license:
+        issues.append(
+            _fmt(
+                root,
+                pyproject,
+                1,
+                "pyproject-license",
+                'missing \'license = "GPL-3.0-or-later"\' in [project]',
+            )
+        )
+    if not has_license_files:
+        issues.append(
+            _fmt(
+                root,
+                pyproject,
+                1,
+                "pyproject-license-files",
+                "missing 'license-files' declaration in [project]",
+            )
+        )
+    if has_license:
+        for lineno in license_classifier_lines:
+            issues.append(
+                _fmt(
+                    root,
+                    pyproject,
+                    lineno,
+                    "pep639-license-classifier",
+                    "remove 'License ::' classifier when using SPDX 'license' (PEP 639)",
+                )
+            )
+    return issues
+
+
 def main(root: Path | None = None) -> int:
     repo_root = (root or Path(__file__).resolve().parent.parent).resolve()
     symbol_cache: dict[Path, tuple[set[str], dict[str, set[str]], set[str]]] = {}
     issues: list[str] = []
 
     issues.extend(check_version_consistency(repo_root))
+    issues.extend(check_pyproject_license(repo_root))
 
     src_files = sorted((repo_root / "src").rglob("*.py"))
     test_files = sorted((repo_root / "tests").rglob("*.py"))
@@ -379,6 +466,7 @@ def main(root: Path | None = None) -> int:
     for path in src_files:
         text = path.read_text(encoding="utf-8")
         issues.extend(check_emoji(repo_root, path, text))
+        issues.extend(check_spdx_headers(repo_root, path, text))
         issues.extend(check_python_ui_rules(repo_root, path, text))
 
     for path in test_files:

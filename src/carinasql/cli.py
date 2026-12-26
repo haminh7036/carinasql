@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Minh Ha
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Command-line entry point for CarinaSQL."""
 
 from __future__ import annotations
@@ -6,7 +8,12 @@ import argparse
 import sys
 from collections.abc import Sequence
 
-from carinasql import APP_NAME, __version__
+from carinasql import (
+    APP_COPYRIGHT,
+    APP_LICENSE_URL,
+    APP_NAME,
+    __version__,
+)
 from carinasql.config import ConnectionProfile, profile_from_target
 from carinasql.db.demo import ensure_demo_db
 from carinasql.ui.app import CarinaApp
@@ -16,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="carinasql",
         description=f"{APP_NAME} - Terminal SQL database client for SQLite, PostgreSQL, and MySQL.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "target",
@@ -30,7 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"{APP_NAME} {__version__}",
+        version=(
+            f"{APP_NAME} {__version__}\n"
+            f"{APP_COPYRIGHT}\n"
+            f"License GPLv3+: GNU GPL version 3 or later <{APP_LICENSE_URL}>.\n"
+            "This is free software; there is NO WARRANTY, to the extent permitted by law."
+        ),
     )
     return parser
 
